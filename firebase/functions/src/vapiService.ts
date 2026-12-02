@@ -220,77 +220,83 @@ export const createVapiAssistant = functions.https.onCall(async (data, context) 
     }
 
     const systemPrompt = buildSystemPrompt(config);
-    const voiceConfig = VAPI_VOICES[config.voiceId || "elliot"] || VAPI_VOICES["elliot"];
+    const voiceConfig = VAPI_VOICES[config.voiceId || "shimmer"] || VAPI_VOICES["shimmer"];
     const greeting = config.greeting || `Thank you for calling ${config.businessName}. How can I help you today?`;
+    const now = admin.firestore.Timestamp.now();
+
+    let assistantId = existingDoc.data()?.vapiAssistantId || "";
+    if (VAPI_API_KEY) {
+        try {
+            const assistant = await vapiRequest("POST", "/assistant", {
+                name: `DispatchBox - ${config.businessName}`,
+                model: {
+                    provider: "google",
+                    model: await getLatestFlashModelName(),
+                    messages: [{
+                        role: "system",
+                        content: systemPrompt
+                    }],
+                    tools: [
+                        {
+                            type: "function",
+                            messages: [
+                                { type: "request-start", content: "Let me check the calendar for that time." }
+                            ],
+                            function: {
+                                name: "checkCalendarAvailability",
+                                description: "Checks if there is a technician available for a requested date and time for an organization. Returns 'Available' or explains conflicts.",
+                                parameters: {
+                                    type: "object",
+                                    properties: {
+                                        date: { type: "string", description: "The requested date in YYYY-MM-DD format" },
+                                        timeContext: { type: "string", description: "The time of day requested, e.g. 'Morning', 'Afternoon', '2:00 PM'" }
+                                    },
+                                    required: ["date", "timeContext"]
+                                }
+                            }
+                        },
+                        ...(config.forwardingPhoneNumber ? [{
+                            type: "transferCall",
+                            destinations: [{
+                                type: "number",
+                                number: config.forwardingPhoneNumber,
+                                message: "Please hold while I transfer you to a specialist."
+                            }]
+                        }] : [])
+                    ]
+                },
+                voice: {
+                    provider: voiceConfig.provider,
+                    voiceId: voiceConfig.voiceId
+                },
+                firstMessage: greeting,
+                transcriber: {
+                    provider: "deepgram",
+                    model: "nova-2",
+                    language: "en-US",
+                    endpointing: 150
+                },
+                serverUrl: `${WEBHOOK_BASE_URL}/handleVapiWebhook`,
+                maxDurationSeconds: 600, // 10 min max call
+                silenceTimeoutSeconds: 30,
+                endCallMessage: "Thank you for calling. Have a great day!",
+                endCallFunctionEnabled: true,
+                metadata: {
+                    orgId: orgId,
+                    platform: "dispatchbox"
+                }
+            });
+            assistantId = assistant.id;
+            console.log(`[Vapi] Created assistant ${assistantId} for org ${orgId}`);
+        } catch (vapiErr: any) {
+            // Non-fatal: live calls run on Twilio + Gemini 3.8 Flash using Firestore org_vapi_config
+            console.warn("[Vapi] Optional external Vapi assistant creation failed; saving native Twilio/Gemini config:", vapiErr?.message);
+        }
+    }
 
     try {
-        // 1. Create the Vapi assistant
-        const assistant = await vapiRequest("POST", "/assistant", {
-            name: `DispatchBox - ${config.businessName}`,
-            model: {
-                provider: "google",
-                model: await getLatestFlashModelName(),
-                messages: [{
-                    role: "system",
-                    content: systemPrompt
-                }],
-                tools: [
-                    {
-                        type: "function",
-                        messages: [
-                            { type: "request-start", content: "Let me check the calendar for that time." }
-                        ],
-                        function: {
-                            name: "checkCalendarAvailability",
-                            description: "Checks if there is a technician available for a requested date and time for an organization. Returns 'Available' or explains conflicts.",
-                            parameters: {
-                                type: "object",
-                                properties: {
-                                    date: { type: "string", description: "The requested date in YYYY-MM-DD format" },
-                                    timeContext: { type: "string", description: "The time of day requested, e.g. 'Morning', 'Afternoon', '2:00 PM'" }
-                                },
-                                required: ["date", "timeContext"]
-                            }
-                        }
-                    },
-                    ...(config.forwardingPhoneNumber ? [{
-                        type: "transferCall",
-                        destinations: [{
-                            type: "number",
-                            number: config.forwardingPhoneNumber,
-                            message: "Please hold while I transfer you to a specialist."
-                        }]
-                    }] : [])
-                ]
-            },
-            voice: {
-                provider: voiceConfig.provider,
-                voiceId: voiceConfig.voiceId
-            },
-            firstMessage: greeting,
-            transcriber: {
-                provider: "deepgram",
-                model: "nova-2",
-                language: "en-US",
-                endpointing: 150
-            },
-            serverUrl: `${WEBHOOK_BASE_URL}/handleVapiWebhook`,
-            maxDurationSeconds: 600, // 10 min max call
-            silenceTimeoutSeconds: 30,
-            endCallMessage: "Thank you for calling. Have a great day!",
-            endCallFunctionEnabled: true,
-            metadata: {
-                orgId: orgId,
-                platform: "dispatchbox"
-            }
-        });
-
-        console.log(`[Vapi] Created assistant ${assistant.id} for org ${orgId}`);
-
-        // 2. Save config to Firestore
-        const now = admin.firestore.Timestamp.now();
         await db.collection("org_vapi_config").doc(orgId).set({
-            vapiAssistantId: assistant.id,
+            ...(assistantId ? { vapiAssistantId: assistantId } : {}),
             businessName: config.businessName,
             businessDescription: config.businessDescription || "",
             greeting,
@@ -299,33 +305,32 @@ export const createVapiAssistant = functions.https.onCall(async (data, context) 
             businessHours: config.businessHours || "",
             serviceArea: config.serviceArea || "",
             specialInstructions: config.specialInstructions || "",
-            voiceId: config.voiceId || "elliot",
+            voiceId: config.voiceId || "shimmer",
             workflows: config.workflows || [],
             forwardingPhoneNumber: config.forwardingPhoneNumber || "",
             autoFollowUp: config.autoFollowUp || "none",
             status: "active",
-            createdAt: now,
+            createdAt: existingDoc.data()?.createdAt || now,
             updatedAt: now,
             createdBy: context.auth.uid
-        });
+        }, { merge: true });
 
         return {
             success: true,
-            assistantId: assistant.id,
-            message: `AI phone agent created for ${config.businessName}`
+            assistantId: assistantId || null,
+            message: `AI phone agent saved for ${config.businessName}`
         };
-
     } catch (error) {
-        console.error("[Vapi] Error creating assistant:", error);
+        console.error("[Vapi] Error saving agent config:", error);
         throw new functions.https.HttpsError(
             "internal",
-            `Failed to create AI phone agent: ${(error as Error).message}`
+            `Failed to save AI phone agent: ${(error as Error).message}`
         );
     }
 });
 
 /**
- * Update an existing Vapi assistant with new training data.
+ * Update an existing AI phone agent (Firestore org_vapi_config + best-effort Vapi sync).
  */
 export const updateAgentTraining = functions.https.onCall(async (data, context) => {
     if (!context.auth) {
@@ -338,108 +343,111 @@ export const updateAgentTraining = functions.https.onCall(async (data, context) 
         throw new functions.https.HttpsError("invalid-argument", "Missing orgId");
     }
 
-    // Get existing config
-    const configDoc = await db.collection("org_vapi_config").doc(orgId).get();
-    if (!configDoc.exists || !configDoc.data()?.vapiAssistantId) {
-        throw new functions.https.HttpsError("not-found", "No AI phone agent found for this organization");
-    }
-
-    const existingConfig = configDoc.data()!;
+    const configRef = db.collection("org_vapi_config").doc(orgId);
+    const configDoc = await configRef.get();
+    const existingConfig = configDoc.exists ? configDoc.data()! : {};
     const assistantId = existingConfig.vapiAssistantId;
 
     // Merge new config with existing
     const mergedConfig: VapiAgentConfig = {
-        businessName: config.businessName || existingConfig.businessName,
-        businessDescription: config.businessDescription ?? existingConfig.businessDescription,
-        greeting: config.greeting ?? existingConfig.greeting,
-        services: config.services ?? existingConfig.services,
-        faqs: config.faqs ?? existingConfig.faqs,
-        businessHours: config.businessHours ?? existingConfig.businessHours,
-        serviceArea: config.serviceArea ?? existingConfig.serviceArea,
-        specialInstructions: config.specialInstructions ?? existingConfig.specialInstructions,
-        voiceId: config.voiceId ?? existingConfig.voiceId,
-        workflows: config.workflows ?? existingConfig.workflows,
-        forwardingPhoneNumber: config.forwardingPhoneNumber ?? existingConfig.forwardingPhoneNumber,
-        autoFollowUp: config.autoFollowUp ?? existingConfig.autoFollowUp
+        businessName: config.businessName ?? existingConfig.businessName ?? "",
+        businessDescription: config.businessDescription ?? existingConfig.businessDescription ?? "",
+        greeting: config.greeting ?? existingConfig.greeting ?? "",
+        services: config.services ?? existingConfig.services ?? [],
+        faqs: config.faqs ?? existingConfig.faqs ?? [],
+        businessHours: config.businessHours ?? existingConfig.businessHours ?? "",
+        serviceArea: config.serviceArea ?? existingConfig.serviceArea ?? "",
+        specialInstructions: config.specialInstructions ?? existingConfig.specialInstructions ?? "",
+        voiceId: config.voiceId ?? existingConfig.voiceId ?? "shimmer",
+        workflows: config.workflows ?? existingConfig.workflows ?? [],
+        forwardingPhoneNumber: config.forwardingPhoneNumber ?? existingConfig.forwardingPhoneNumber ?? "",
+        autoFollowUp: config.autoFollowUp ?? existingConfig.autoFollowUp ?? "none"
     };
 
-    const systemPrompt = buildSystemPrompt(mergedConfig);
-    const voiceConfig = VAPI_VOICES[mergedConfig.voiceId || "elliot"] || VAPI_VOICES["elliot"];
-
     try {
-        // Update Vapi assistant
-        const updatePayload: any = {
-            model: {
-                provider: "google",
-                model: await getLatestFlashModelName(),
-                messages: [{
-                    role: "system",
-                    content: systemPrompt
-                }],
-                tools: [
-                    {
-                        type: "function",
-                        messages: [
-                            { type: "request-start", content: "Let me check the calendar for that time." }
-                        ],
-                        function: {
-                            name: "checkCalendarAvailability",
-                            description: "Checks if there is a technician available for a requested date and time for an organization. Returns 'Available' or explains conflicts.",
-                            parameters: {
-                                type: "object",
-                                properties: {
-                                    date: { type: "string", description: "The requested date in YYYY-MM-DD format" },
-                                    timeContext: { type: "string", description: "The time of day requested, e.g. 'Morning', 'Afternoon', '2:00 PM'" }
-                                },
-                                required: ["date", "timeContext"]
-                            }
-                        }
-                    },
-                    ...(mergedConfig.forwardingPhoneNumber ? [{
-                        type: "transferCall",
-                        destinations: [{
-                            type: "number",
-                            number: mergedConfig.forwardingPhoneNumber,
-                            message: "Please hold while I transfer you to a specialist."
-                        }]
-                    }] : [])
-                ]
-            },
-            voice: {
-                provider: voiceConfig.provider,
-                voiceId: voiceConfig.voiceId
-            },
-            transcriber: {
-                provider: "deepgram",
-                model: "nova-2",
-                language: "en-US",
-                endpointing: 150
-            },
-            endCallFunctionEnabled: true,
-            endCallMessage: "Thank you for calling. Have a great day!"
-        };
-
-        if (config.greeting) {
-            updatePayload.firstMessage = config.greeting;
-        }
-
-        if (config.businessName) {
-            updatePayload.name = `DispatchBox - ${config.businessName}`;
-        }
-
-        await vapiRequest("PATCH", `/assistant/${assistantId}`, updatePayload);
-        console.log(`[Vapi] Updated assistant ${assistantId} for org ${orgId}`);
-
-        // Update Firestore
-        await db.collection("org_vapi_config").doc(orgId).update({
+        // Always persist to Firestore first so Twilio + Gemini live calls reflect changes immediately
+        const now = admin.firestore.Timestamp.now();
+        await configRef.set({
             ...mergedConfig,
-            updatedAt: admin.firestore.Timestamp.now()
-        });
+            status: existingConfig.status || "active",
+            createdAt: existingConfig.createdAt || now,
+            updatedAt: now
+        }, { merge: true });
+
+        // Best-effort sync to external Vapi assistant when both VAPI_API_KEY and assistantId exist
+        if (VAPI_API_KEY && assistantId) {
+            try {
+                const systemPrompt = buildSystemPrompt(mergedConfig);
+                const voiceConfig = VAPI_VOICES[mergedConfig.voiceId || "shimmer"] || VAPI_VOICES["shimmer"];
+                const updatePayload: any = {
+                    model: {
+                        provider: "google",
+                        model: await getLatestFlashModelName(),
+                        messages: [{
+                            role: "system",
+                            content: systemPrompt
+                        }],
+                        tools: [
+                            {
+                                type: "function",
+                                messages: [
+                                    { type: "request-start", content: "Let me check the calendar for that time." }
+                                ],
+                                function: {
+                                    name: "checkCalendarAvailability",
+                                    description: "Checks if there is a technician available for a requested date and time for an organization. Returns 'Available' or explains conflicts.",
+                                    parameters: {
+                                        type: "object",
+                                        properties: {
+                                            date: { type: "string", description: "The requested date in YYYY-MM-DD format" },
+                                            timeContext: { type: "string", description: "The time of day requested, e.g. 'Morning', 'Afternoon', '2:00 PM'" }
+                                        },
+                                        required: ["date", "timeContext"]
+                                    }
+                                }
+                            },
+                            ...(mergedConfig.forwardingPhoneNumber ? [{
+                                type: "transferCall",
+                                destinations: [{
+                                    type: "number",
+                                    number: mergedConfig.forwardingPhoneNumber,
+                                    message: "Please hold while I transfer you to a specialist."
+                                }]
+                            }] : [])
+                        ]
+                    },
+                    voice: {
+                        provider: voiceConfig.provider,
+                        voiceId: voiceConfig.voiceId
+                    },
+                    transcriber: {
+                        provider: "deepgram",
+                        model: "nova-2",
+                        language: "en-US",
+                        endpointing: 150
+                    },
+                    endCallFunctionEnabled: true,
+                    endCallMessage: "Thank you for calling. Have a great day!"
+                };
+
+                if (mergedConfig.greeting) {
+                    updatePayload.firstMessage = mergedConfig.greeting;
+                }
+                if (mergedConfig.businessName) {
+                    updatePayload.name = `DispatchBox - ${mergedConfig.businessName}`;
+                }
+
+                await vapiRequest("PATCH", `/assistant/${assistantId}`, updatePayload);
+                console.log(`[Vapi] Synced assistant ${assistantId} for org ${orgId}`);
+            } catch (vapiErr: any) {
+                console.warn(`[Vapi] Optional external sync skipped/failed for org ${orgId}:`, vapiErr?.message);
+            }
+        }
 
         return { success: true, message: "AI phone agent updated successfully" };
 
     } catch (error) {
-        console.error("[Vapi] Error updating assistant:", error);
+        console.error("[Vapi] Error saving agent training:", error);
         throw new functions.https.HttpsError(
             "internal",
             `Failed to update AI phone agent: ${(error as Error).message}`

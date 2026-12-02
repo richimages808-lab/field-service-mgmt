@@ -1,6 +1,6 @@
 import * as functions from 'firebase-functions';
 import * as admin from 'firebase-admin';
-import { genAI, getFlashModel, getLatestFlashModelName } from './ai/aiConfig';
+import { getFlashModel, getLatestFlashModelName, getSyncFlashModel } from './ai/aiConfig';
 import { logGeminiUsage } from './billing';
 import { createAccessTokenBatch } from './accessTokens';
 import { sanitizeForFirestore } from './utils/sanitize';
@@ -1787,12 +1787,9 @@ export async function searchVendorsForMaterial(
                 }
             }
 
-            // Cache miss — use Gemini + Google Search to find products
+            // Cache miss — use Gemini via Vertex AI + Google Search tool to find products
             const modelName = await getLatestFlashModelName();
-            const model = genAI.getGenerativeModel({
-                model: modelName,
-                tools: [{ googleSearch: {} }] as any
-            });
+            const model = getSyncFlashModel(modelName);
 
             const prompt = `You are a procurement search assistant. Find a product and its current price.
 
@@ -1811,7 +1808,11 @@ Return ONLY a JSON array:
 
 If no products found, return [].`;
 
-            const result = await model.generateContent(prompt);
+            const result = await model.generateContent({
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                tools: [{ googleSearch: {} }],
+                generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+            });
             const response = await result.response;
 
             if (response.usageMetadata?.totalTokenCount) {

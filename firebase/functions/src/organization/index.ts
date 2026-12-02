@@ -2,6 +2,7 @@ import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import { getFlashModel, getLatestFlashModelName } from "../ai/aiConfig";
 import { logGeminiUsage } from "../billing";
+import { buildStarterVoiceConfig, syncOrgDetailsToVoiceConfig } from "../twilio/voiceConfig";
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -143,6 +144,8 @@ export const registerOrganization = functions.https.onCall(async (data, context)
             hasDispatcherConsole: selectedPlan !== "individual"
         },
         businessProfile: businessProfile || 'general',
+        aiVoiceProfileId: 'standard-intake',
+        callbackMode: 'with_quote',
         inventorySettings: inventorySettings || null,
         communicationServices: {
             enabled: !skipCommsProvisioning,
@@ -176,6 +179,18 @@ export const registerOrganization = functions.https.onCall(async (data, context)
     }
 
     const orgRef = await db.collection("organizations").add(orgData);
+
+    // Seed starter AI Phone Agent config & workflows immediately so inbound calls work out of the box
+    const starterServiceArea = businessDetails?.city
+        ? `${businessDetails.city}${businessDetails.state ? `, ${businessDetails.state}` : ""}`
+        : "";
+    await db.collection("org_vapi_config").doc(orgRef.id).set(
+        buildStarterVoiceConfig({
+            businessName: name,
+            serviceArea: starterServiceArea,
+            createdBy: context.auth.uid,
+        })
+    );
 
     // Update the user's profile with their org_id
     // Individual plan users are technicians, others start as admin
@@ -453,3 +468,24 @@ Please return your response in strictly valid JSON format with no markdown block
         };
     }
 });
+
+/**
+ * Automatically keep AI Phone Agent configuration (`org_vapi_config/{orgId}`) synchronized
+ * whenever company profile, industry, catalog services, hours, or service areas change on `organizations/{orgId}`.
+ */
+export const onOrganizationUpdatedSyncVoice = functions.firestore
+    .document("organizations/{orgId}")
+    .onUpdate(async (change, context) => {
+        const orgId = context.params.orgId;
+        const beforeData = change.before.data() || {};
+        const afterData = change.after.data() || {};
+        try {
+            const changed = await syncOrgDetailsToVoiceConfig(db, orgId, beforeData, afterData);
+            if (changed) {
+                console.log(`[OrgSyncVoice] Automatically synced organization changes into org_vapi_config/${orgId}`);
+            }
+        } catch (err) {
+            console.warn(`[OrgSyncVoice] Non-fatal sync warning for org ${orgId}:`, (err as Error).message);
+        }
+        return null;
+    });

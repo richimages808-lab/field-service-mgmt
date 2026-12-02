@@ -1,6 +1,7 @@
 import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 const twilio = require("twilio");
+import { deactivateDuplicatePhoneSubscriptions, ensureStarterOrgVoiceConfig } from "./twilio/voiceConfig";
 
 // Initialize Firebase Admin
 if (!admin.apps.length) {
@@ -192,7 +193,8 @@ export const provisionPhoneNumber = functions.https.onCall(async (data, context)
             }
         }
 
-        // 3. Create subscription in Firestore with verified A2P campaign status
+        // 3. Ensure no stale doc for another org claims this phone, then create subscription in Firestore
+        await deactivateDuplicatePhoneSubscriptions(db, phoneNumber, orgId);
         const now = admin.firestore.Timestamp.now();
         await db.collection("org_texting_subscriptions").doc(orgId).set({
             phoneNumber: phoneNumber,
@@ -212,7 +214,7 @@ export const provisionPhoneNumber = functions.https.onCall(async (data, context)
             currentPeriodStart: now
         });
 
-        // 4. Update organization document
+        // 4. Update organization document & ensure starter AI voice config exists
         await db.collection("organizations").doc(orgId).set({
             phoneNumber: phoneNumber,
             twilioPhoneNumber: phoneNumber,
@@ -220,6 +222,7 @@ export const provisionPhoneNumber = functions.https.onCall(async (data, context)
             smsTier: planId,
             updatedAt: now
         }, { merge: true });
+        await ensureStarterOrgVoiceConfig(db, orgId, orgDoc.exists ? orgDoc.data() : undefined, context.auth.uid);
 
         // 5. Initialize usage tracking for current month
         const monthKey = new Date().toISOString().substring(0, 7);

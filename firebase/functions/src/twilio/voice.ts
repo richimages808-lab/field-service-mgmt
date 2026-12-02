@@ -3,6 +3,12 @@ import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
 import { createAccessToken } from "../accessTokens";
 import { evaluateDepositRequirement, sendDepositPaymentLink } from "../depositEvaluator";
+import {
+    buildKnowledgeAndWorkflowPromptSection,
+    isLowConfidenceNoise,
+    resolveVoiceAgentSettings,
+    ResolvedVoiceSettings,
+} from "./voiceConfig";
 
 // Initialize Firebase Admin
 if (!admin.apps.length) {
@@ -29,20 +35,20 @@ const addressCache = new Map<string, { result: AddressValidationResult; ts: numb
 const ADDRESS_CACHE_TTL = 1000 * 60 * 30; // 30 minutes
 const ADDRESS_CACHE_MAX = 200;
 
-// Org knowledge cache — these rarely change, no need to re-fetch every turn
-const orgKnowledgeCache = new Map<string, { data: any; ts: number }>();
-const ORG_CACHE_TTL = 1000 * 60 * 10; // 10 minutes
+// Org knowledge & voice config cache — keep short (60s) so UI edits apply right away
+const orgKnowledgeCache = new Map<string, { data: ResolvedVoiceSettings; ts: number }>();
+const ORG_CACHE_TTL = 1000 * 60; // 1 minute
 
 // Voice profile cache
 const voiceProfileCache = new Map<string, { data: any; ts: number }>();
-const PROFILE_CACHE_TTL = 10 * 60 * 1000;  // 10 minutes
+const PROFILE_CACHE_TTL = 1000 * 60;  // 1 minute
 
 // ━━━ Enhanced STT Helpers ━━━
-// Twilio Gather attributes for improved speech recognition accuracy
+// Twilio Gather attributes for improved speech recognition accuracy & fast turnaround
 const STT_BASE_ATTRS = 'enhanced="true" speechModel="phone_call" language="en-US"';
-function buildGatherAttrs(action: string, timeout: number = 4, hints?: string): string {
-    const base = `input="speech" action="${action}" timeout="${timeout}" speechTimeout="auto" ${STT_BASE_ATTRS}`;
-    return hints ? `${base} hints="${hints}"` : base;
+function buildGatherAttrs(action: string, timeout: number = 10, hints?: string, speechTimeout: string | number = 1): string {
+    const base = `input="speech" action="${action}" timeout="${timeout}" speechTimeout="${speechTimeout}" ${STT_BASE_ATTRS}`;
+    return hints ? `${base} hints="${escapeXml(hints)}"` : base;
 }
 // Context-specific hint sets for common voice intake fields
 const HINTS_GREETING = 'quote, estimate, service, repair, fix, schedule, appointment, change, cancel, plumbing, electrical, HVAC, water heater, toilet, faucet, drain, leak, shower, talk to someone, voicemail';
@@ -228,7 +234,6 @@ function expandAddressForSpeech(address: string): string {
         [/\bHwy\.?\b/gi, "Highway"],
         [/\bTrl\.?\b/gi, "Trail"],
         [/\bTer\.?\b/gi, "Terrace"],
-        [/\bWay\b/gi, "Way"],
 
         // Unit / suite types
         [/\bApt\.?\b/gi, "Apartment"],
@@ -251,12 +256,16 @@ function expandAddressForSpeech(address: string): string {
         // Misc
         [/\bMt\.?\b/gi, "Mount"],
         [/\bFt\.?\b/gi, "Fort"],
+        [/,\s*HI(?=\s+\d{5}|\s*,|\s*$)/g, ", Hawaii"],
     ];
 
     let expanded = address;
     for (const [pattern, replacement] of expansions) {
         expanded = expanded.replace(pattern, replacement);
     }
+
+    // Strip trailing country code ", USA" / ", US" for smoother speech readback
+    expanded = expanded.replace(/,\s*(?:USA|US)\s*$/i, "");
 
     // Add a comma before unit designators for a natural pause
     // "123 Main Street Apartment 4B" → "123 Main Street, Apartment 4B"
@@ -331,14 +340,10 @@ async function sendPortalLinkToCustomer(
             }
         }
 
-        // Also send email if we have one
+        // Also send email if we have one (using internal SendGrid helper directly, not onCallV2 wrapper)
         if (customerEmail) {
             try {
-                const { sendCustomEmail } = require("../email/outbound");
-                await sendCustomEmail({
-                    to: customerEmail,
-                    subject: `Your Customer Portal - ${orgName}`,
-                    html: `
+                const emailHtml = `
                         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
                             <h2 style="color: #3B82F6;">Your Customer Portal</h2>
                             <p>Hi there! Thanks for calling ${orgName}.</p>
@@ -351,8 +356,14 @@ async function sendPortalLinkToCustomer(
                             <p style="color: #666; font-size: 14px;">If you have any questions, just reply to this email or give us a call.</p>
                             <p style="color: #999; font-size: 12px;">&copy; ${new Date().getFullYear()} ${orgName}. All rights reserved.</p>
                         </div>
-                    `
-                });
+                    `;
+                await sendVoiceEmail(
+                    customerEmail,
+                    `Your Customer Portal - ${orgName}`,
+                    smsBody,
+                    emailHtml,
+                    orgId || undefined
+                );
                 console.log(`[Voice] Portal link email sent to ${customerEmail}`);
             } catch (emailErr) {
                 console.warn("[Voice] Portal link email failed (non-fatal):", (emailErr as Error).message);
@@ -368,65 +379,151 @@ async function sendPortalLinkToCustomer(
  * Look up which organization owns the called phone number.
  * Returns org data or null if using the platform default number.
  */
-async function getOrgForNumber(calledNumber: string): Promise<{ orgId: string; orgName: string; callForwardNumber?: string; callbackMode?: string; aiVoiceProfileId?: string } | null> {
+/**
+ * Load unified resolved voice configuration for an org by merging:
+ * - `organizations/{orgId}` (name, businessProfile, settings, callbackMode, aiVoiceProfileId)
+ * - `org_vapi_config/{orgId}` (AI Phone Agent custom greeting, training, workflows, FAQs, services)
+ * - `ai_agent_config/{orgId}` (legacy fallback if present)
+ * - `ai_voice_profiles/{profileId}` (greeting fallback, intake steps, required fields, timeouts)
+ */
+async function loadResolvedOrgVoiceConfig(
+    orgId: string,
+    orgDataOverride?: Record<string, any> | null,
+    forceRefresh: boolean = false
+): Promise<ResolvedVoiceSettings> {
+    const cached = orgKnowledgeCache.get(orgId);
+    if (!forceRefresh && cached && (Date.now() - cached.ts) < ORG_CACHE_TTL && !orgDataOverride) {
+        return cached.data;
+    }
+
+    let orgData = orgDataOverride || null;
+    let voiceConfigData: any = null;
+    let legacyAgentData: any = null;
+
+    try {
+        const [orgSnap, vapiSnap, legacySnap] = await Promise.all([
+            orgData ? Promise.resolve(null) : db.collection("organizations").doc(orgId).get(),
+            db.collection("org_vapi_config").doc(orgId).get(),
+            db.collection("ai_agent_config").doc(orgId).get(),
+        ]);
+
+        if (!orgData && orgSnap && orgSnap.exists) {
+            orgData = orgSnap.data() || null;
+        }
+        if (vapiSnap.exists) {
+            voiceConfigData = vapiSnap.data() || null;
+        }
+        if (legacySnap.exists) {
+            legacyAgentData = legacySnap.data() || null;
+        }
+    } catch (e) {
+        console.warn("[Voice] Error loading org voice config:", (e as Error).message);
+    }
+
+    const profileId = String(orgData?.aiVoiceProfileId || "standard-intake").trim();
+    let profileData: any = null;
+
+    if (profileId) {
+        const cachedProfile = voiceProfileCache.get(profileId);
+        if (cachedProfile && (Date.now() - cachedProfile.ts) < PROFILE_CACHE_TTL) {
+            profileData = cachedProfile.data;
+        } else {
+            try {
+                const profileDoc = await db.collection("ai_voice_profiles").doc(profileId).get();
+                if (profileDoc.exists) {
+                    profileData = profileDoc.data();
+                    voiceProfileCache.set(profileId, { data: profileData, ts: Date.now() });
+                }
+            } catch (e) {
+                console.warn("[Voice] Error loading voice profile:", (e as Error).message);
+            }
+        }
+    }
+
+    const resolved = resolveVoiceAgentSettings({
+        orgId,
+        orgData,
+        voiceConfigData,
+        legacyAgentData,
+        profileData,
+    });
+
+    orgKnowledgeCache.set(orgId, { data: resolved, ts: Date.now() });
+    return resolved;
+}
+
+async function getOrgForNumber(calledNumber: string, forceRefresh: boolean = false): Promise<{
+    orgId: string;
+    orgName: string;
+    callForwardNumber?: string;
+    callbackMode?: string;
+    aiVoiceProfileId?: string;
+    resolved?: ResolvedVoiceSettings;
+} | null> {
     if (!calledNumber) return null;
     try {
         const digits = calledNumber.replace(/\D/g, '');
+        if (digits.length < 10) return null;
+        const last10 = digits.slice(-10);
+
         const snapshot = await db.collection("org_texting_subscriptions")
             .where("status", "==", "active")
             .get();
 
+        const candidates: { docId: string; data: any }[] = [];
         for (const doc of snapshot.docs) {
             const data = doc.data();
             const subDigits = (data.phoneNumber || '').replace(/\D/g, '');
-            if (subDigits && digits.endsWith(subDigits.slice(-10))) {
-                // Found the org Ã¢â‚¬â€ get the org name + call settings
-                const orgDoc = await db.collection("organizations").doc(doc.id).get();
-                const orgData = orgDoc.exists ? orgDoc.data() : null;
-                const orgName = orgData?.name || "our company";
-                return {
-                    orgId: doc.id,
-                    orgName,
-                    callForwardNumber: orgData?.callForwardNumber || undefined,
-                    callbackMode: orgData?.callbackMode || "with_quote",
-                    aiVoiceProfileId: orgData?.aiVoiceProfileId || undefined
-                };
+            if (subDigits && subDigits.slice(-10) === last10) {
+                candidates.push({ docId: doc.id, data });
             }
         }
+
+        if (candidates.length === 0) return null;
+
+        let chosen = candidates[0];
+        let chosenOrgData: any = null;
+        let bestScore = -1;
+
+        const orgSnaps = await Promise.all(
+            candidates.map((c) => db.collection("organizations").doc(c.docId).get())
+        );
+
+        candidates.forEach((candidate, idx) => {
+            const orgSnap = orgSnaps[idx];
+            const orgExists = orgSnap.exists;
+            const orgData = orgExists ? orgSnap.data() : null;
+            const orgTwilioDigits = String(orgData?.twilioPhoneNumber || orgData?.phoneNumber || '').replace(/\D/g, '');
+            const subUpdatedMs = candidate.data.updatedAt?.toDate
+                ? candidate.data.updatedAt.toDate().getTime()
+                : (candidate.data.updatedAt ? new Date(candidate.data.updatedAt).getTime() : 0);
+
+            let score = 0;
+            if (orgExists) score += 1000;
+            if (orgTwilioDigits && orgTwilioDigits.slice(-10) === last10) score += 500;
+            if (orgData?.slug === 'hitopplumbers' || orgData?.aiVoiceProfileId) score += 50;
+            if (Number.isFinite(subUpdatedMs)) score += Math.min(subUpdatedMs / 1e12, 40);
+
+            if (score > bestScore) {
+                bestScore = score;
+                chosen = candidate;
+                chosenOrgData = orgData;
+            }
+        });
+
+        const resolved = await loadResolvedOrgVoiceConfig(chosen.docId, chosenOrgData, forceRefresh);
+        return {
+            orgId: chosen.docId,
+            orgName: resolved.companyName,
+            callForwardNumber: resolved.callForwardNumber,
+            callbackMode: resolved.callbackMode,
+            aiVoiceProfileId: resolved.aiVoiceProfileId,
+            resolved,
+        };
     } catch (e) {
         console.warn("[Voice] Error looking up org for number:", (e as Error).message);
     }
     return null;
-}
-
-/**
- * Load the org's AI agent knowledge base (FAQs, services, hours, etc.)
- * from ai_agent_config. This is what the business owner trains.
- */
-async function loadOrgKnowledge(orgId: string): Promise<{ faqs: { question: string; answer: string }[]; services: { name: string; description: string; priceRange: string }[]; businessHours: string; serviceArea: string; specialInstructions: string } | null> {
-    // Check in-memory cache first
-    const cached = orgKnowledgeCache.get(orgId);
-    if (cached && (Date.now() - cached.ts) < ORG_CACHE_TTL) {
-        return cached.data;
-    }
-
-    try {
-        const configDoc = await db.collection("ai_agent_config").doc(orgId).get();
-        if (!configDoc.exists) return null;
-        const data = configDoc.data()!;
-        const result = {
-            faqs: data.faqs || [],
-            services: data.services || [],
-            businessHours: data.businessHours || '',
-            serviceArea: data.serviceArea || '',
-            specialInstructions: data.specialInstructions || ''
-        };
-        orgKnowledgeCache.set(orgId, { data: result, ts: Date.now() });
-        return result;
-    } catch (e) {
-        console.warn("[Voice] Error loading org knowledge:", (e as Error).message);
-        return null;
-    }
 }
 
 /**
@@ -435,7 +532,7 @@ async function loadOrgKnowledge(orgId: string): Promise<{ faqs: { question: stri
  */
 async function logCustomerQuestion(orgId: string, question: string, callerPhone: string, sessionId: string): Promise<void> {
     try {
-        // Deduplicate Ã¢â‚¬â€ don't log the same question twice within 24 hours
+        // Deduplicate - don't log the same question twice within 24 hours
         const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         const existing = await db.collection("customer_questions")
             .where("orgId", "==", orgId)
@@ -463,49 +560,55 @@ async function logCustomerQuestion(orgId: string, question: string, callerPhone:
  * Handles inbound Voice calls from Twilio.
  * Creates a session in Firestore for multi-turn intake conversation.
  */
-export const handleInboundCall = functions.https.onRequest(async (req: any, res: any) => {
+export const handleInboundCall = functions.runWith({ minInstances: 1, timeoutSeconds: 60 }).https.onRequest(async (req: any, res: any) => {
     const from = req.body?.From || "";
     const to = req.body?.To || "";
 
     console.log(`[Voice] Inbound call from ${from} to ${to}`);
 
-    // Generate session ID upfront so org lookup + session write can run in parallel
     const sessionId = `voice_${from}_${Date.now()}`;
-    const orgPromise = getOrgForNumber(to);
+    const [org, rawCallerRecords] = await Promise.all([
+        getOrgForNumber(to, true),
+        from ? fetchRawCallerRecords(from) : Promise.resolve(null),
+    ]);
+    const resolved = org?.resolved || null;
+    const preloadedCallerContext = rawCallerRecords
+        ? resolveCallerContextFromSnaps(from, org?.orgId, rawCallerRecords.customersDocs, rawCallerRecords.jobsDocs)
+        : null;
+    const companyName = resolved?.companyName || org?.orgName || "DispatchBox";
+    const greeting = resolved?.greeting || `Hi, this is Amy with ${companyName}, how can I help you? For example, I can schedule a service, get you a quote, change an appointment, or answer a question.`;
+    const ttsVoice = resolved?.voice || "Google.en-US-Neural2-F";
+    const gatherTimeout = resolved?.gatherTimeout || 10;
+    const greetingHints = resolved?.dynamicHints || HINTS_GREETING;
 
-    // Start session creation optimistically with placeholder — update after org resolves
-    const sessionWritePromise = orgPromise.then(org => {
-        const companyName = org?.orgName || "DispatchBox";
-        return db.collection("voice_sessions").doc(sessionId).set({
-            callerPhone: from,
-            calledNumber: to,
-            orgId: org?.orgId || null,
-            orgName: companyName,
-            callForwardNumber: org?.callForwardNumber || null,
-            transcript: [],
-            collected: { name: null, address: null, description: null, urgency: null, availability: null, email: null, contactPreference: null },
-            intent: null, // service_request | status_check | voicemail | other
-            turn: 0,
-            status: "active",
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-        }).then(() => org);
+    await db.collection("voice_sessions").doc(sessionId).set({
+        callerPhone: from,
+        calledNumber: to,
+        orgId: org?.orgId || null,
+        orgName: companyName,
+        aiVoiceProfileId: resolved?.aiVoiceProfileId || org?.aiVoiceProfileId || null,
+        callForwardNumber: resolved?.callForwardNumber || org?.callForwardNumber || null,
+        ...(preloadedCallerContext ? { callerContext: preloadedCallerContext } : {}),
+        greetingSpoken: greeting,
+        transcript: [],
+        collected: { name: null, address: null, description: null, urgency: null, availability: null, email: null, contactPreference: null },
+        intent: null, // service_request | quote_request | status_check | voicemail | other
+        turn: 0,
+        status: "active",
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
 
-    const org = await sessionWritePromise;
-    const companyName = org?.orgName || "DispatchBox";
-
-    // Build the initial greeting
+    // Build the initial greeting from the org's configured greeting & voice profile
     // If no speech after greeting, redirect to gather handler with nsc=1 to start retry loop
-    const gatherAction = buildGatherAction(sessionId, from, to, 1);
-    const retryAction = buildGatherAction(sessionId, from, to, 1, 1);
+    const gatherAction = buildGatherAction(sessionId, from, to, 1, 0, true);
+    const retryAction = buildGatherAction(sessionId, from, to, 1, 1, true);
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(gatherAction, 4, HINTS_GREETING)}>
-        <Say voice="Google.en-US-Neural2-F">Hi, this is Amy with ${escapeXml(companyName)}, how can I help you? For example, I can schedule a service, get you a quote, change an appointment, or answer a question.</Say>
+    <Gather ${buildGatherAttrs(gatherAction, gatherTimeout, greetingHints, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(greeting))}</Say>
     </Gather>
     <Redirect>${retryAction}</Redirect>
 </Response>`;
-
 
     res.set("Content-Type", "text/xml");
     res.status(200).send(twiml);
@@ -514,31 +617,36 @@ export const handleInboundCall = functions.https.onRequest(async (req: any, res:
  * Handles speech input from the caller with session-based multi-turn intake.
  * Loads conversation history from Firestore, feeds it to Gemini, and saves updated state.
  */
-export const handleVoiceGather = functions.https.onRequest(async (req: any, res: any) => {
+export const handleVoiceGather = functions.runWith({ minInstances: 1, timeoutSeconds: 60 }).https.onRequest(async (req: any, res: any) => {
     const speechResult = req.body?.SpeechResult || "";
+    const speechConfidence = req.body?.Confidence;
     const from = req.query?.from || req.body?.From || "";
     const to = req.query?.to || req.body?.To || "";
     const sessionId = req.query?.session || "";
     const turn = parseInt(req.query?.turn || "1");
     const noSpeechCount = parseInt(req.query?.nsc || "0");
 
-    console.log(`[Voice] Gather turn ${turn}: "${speechResult}" (noSpeechCount: ${noSpeechCount})`);
+    console.log(`[Voice] Gather turn ${turn}: "${speechResult}" (confidence: ${speechConfidence ?? 'n/a'}, noSpeechCount: ${noSpeechCount})`);
 
     if (!speechResult) {
-        // Retry up to 3 times (10s each = 30s total silence before giving up)
+        const retryOrg = to ? await getOrgForNumber(to) : null;
+        const ttsVoice = retryOrg?.resolved?.voice || "Google.en-US-Neural2-F";
+        const gatherTimeout = retryOrg?.resolved?.gatherTimeout || 10;
+        const retryHints = retryOrg?.resolved?.dynamicHints || HINTS_GREETING;
+
+        // Retry up to 3 times before scheduling a callback
         const retryPrompts = [
             "I'm still here! Take your time. What can I help you with today?",
-            "Are you still there? I'd love to help Ã¢â‚¬â€ just let me know what you need.",
-            "It sounds like we may be having some connection trouble. No worries at all Ã¢â‚¬â€ we'll give you a call right back in about 5 minutes to pick up where we left off."
+            "Are you still there? I'd love to help - just let me know what you need.",
+            "It sounds like we may be having some connection trouble. No worries at all - we'll give you a call right back in about 5 minutes to pick up where we left off."
         ];
 
         if (noSpeechCount < 2) {
-            // Retry Ã¢â‚¬â€ ask again with a friendly prompt
-            const retryAction = buildGatherAction(sessionId, from, to, turn, noSpeechCount + 1);
+            const retryAction = buildGatherAction(sessionId, from, to, turn, noSpeechCount + 1, true);
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(retryAction, 4, HINTS_GREETING)}>
-        <Say voice="Google.en-US-Neural2-F">${retryPrompts[noSpeechCount]}</Say>
+    <Gather ${buildGatherAttrs(retryAction, gatherTimeout, retryHints, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${escapeXml(retryPrompts[noSpeechCount])}</Say>
     </Gather>
     <Redirect>${retryAction}</Redirect>
 </Response>`;
@@ -546,35 +654,92 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
             return res.status(200).send(twiml);
         }
 
-        // 3rd failure Ã¢â‚¬â€ schedule a callback in 5 minutes and hang up
+        // 3rd failure - schedule a callback in 5 minutes and hang up
         console.log(`[Voice] No speech after 3 attempts. Scheduling callback for ${from}`);
         await scheduleRetryCallback(sessionId, from, to);
 
         const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">${retryPrompts[2]}</Say>
+    <Say voice="${escapeXml(ttsVoice)}">${escapeXml(retryPrompts[2])}</Say>
     <Hangup/>
 </Response>`;
         res.set("Content-Type", "text/xml");
         return res.status(200).send(twiml);
     }
 
+    let resolvedTtsVoice = "Google.en-US-Neural2-F";
     try {
-        // Load session state + caller context in parallel to reduce latency
+        const turnPrepStart = Date.now();
+        // Load session doc first — skips full org_texting_subscriptions scan whenever session.orgId already exists
         const sessionRef = db.collection("voice_sessions").doc(sessionId);
-        const [sessionDoc, callerInfo] = await Promise.all([
-            sessionRef.get(),
-            getCallerContext(from)
-        ]);
+        const sessionDoc = await sessionRef.get();
         const session = sessionDoc.exists ? sessionDoc.data()! : {
             callerPhone: from, calledNumber: to, orgId: null, orgName: "DispatchBox",
             transcript: [], collected: {}, intent: null
         };
 
-        const org = session.orgId ? { orgId: session.orgId, orgName: session.orgName } : await getOrgForNumber(to);
+        let resolvedOrgId: string | null = session.orgId || null;
+        let resolvedConfig: ResolvedVoiceSettings | null = null;
+        if (!resolvedOrgId && to) {
+            const toOrg = await getOrgForNumber(to);
+            resolvedOrgId = toOrg?.orgId || null;
+            resolvedConfig = toOrg?.resolved || null;
+        }
 
-        // Add caller's speech to transcript
+        // Load org voice config (cached) + caller context (preloaded on Turn 0 / cached after Turn 1) in parallel
+        const cachedSessionCaller: CallerContext | null = session.callerContext || null;
+        const [hydratedConfig, fetchedCallerInfo] = await Promise.all([
+            resolvedConfig
+                ? Promise.resolve(resolvedConfig)
+                : (resolvedOrgId ? loadResolvedOrgVoiceConfig(resolvedOrgId) : Promise.resolve(null)),
+            cachedSessionCaller
+                ? Promise.resolve(cachedSessionCaller)
+                : getCallerContext(from, resolvedOrgId || undefined),
+        ]);
+        resolvedConfig = hydratedConfig;
+        const callerInfo = fetchedCallerInfo;
+        if (!session.callerContext && callerInfo) {
+            session.callerContext = callerInfo;
+        }
+        const turnPrepMs = Date.now() - turnPrepStart;
+        if (turnPrepMs > 500) {
+            console.log(`[Voice] Turn ${turn} prep took ${turnPrepMs}ms (cachedCaller=${Boolean(cachedSessionCaller)})`);
+        }
+
+        const org = resolvedOrgId ? {
+            orgId: resolvedOrgId,
+            orgName: resolvedConfig?.companyName || session.orgName || "DispatchBox",
+            callForwardNumber: resolvedConfig?.callForwardNumber || session.callForwardNumber || undefined,
+            callbackMode: resolvedConfig?.callbackMode || undefined,
+            aiVoiceProfileId: resolvedConfig?.aiVoiceProfileId || session.aiVoiceProfileId || undefined,
+            resolved: resolvedConfig || undefined,
+        } : null;
+
+        const ttsVoice = resolvedConfig?.voice || "Google.en-US-Neural2-F";
+        resolvedTtsVoice = ttsVoice;
+        const gatherTimeout = resolvedConfig?.gatherTimeout || 10;
+        const defaultHints = resolvedConfig?.dynamicHints || HINTS_GREETING;
+
+        // Guard low/zero-confidence STT noise before writing to transcript
         const transcript: { role: string; text: string; timestamp?: string }[] = session.transcript || [];
+        if (isLowConfidenceNoise(turn, transcript.length, speechResult, speechConfidence)) {
+            console.log(`[Voice] Ignoring low-confidence noise on turn ${turn} "${speechResult}" (confidence: ${speechConfidence}). Re-prompting.`);
+            const retryNoiseAction = buildGatherAction(sessionId, from, to, turn, 0, true);
+            const fallbackPrompt = transcript.length === 0
+                ? "Sorry, I didn't quite catch that. How can I help you today? I can schedule a service, get you a quote, change an appointment, or answer a question."
+                : "Sorry, I didn't quite catch that. Could you repeat that for me?";
+            const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Gather ${buildGatherAttrs(retryNoiseAction, gatherTimeout, defaultHints, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${escapeXml(fallbackPrompt)}</Say>
+    </Gather>
+    <Redirect>${buildGatherAction(sessionId, from, to, turn, noSpeechCount + 1, true)}</Redirect>
+</Response>`;
+            res.set("Content-Type", "text/xml");
+            return res.status(200).send(twiml);
+        }
+
+        const lastAssistantMsg = [...transcript].reverse().find((t) => t.role === "assistant")?.text || session.greetingSpoken || resolvedConfig?.greeting || "";
         transcript.push({ role: "caller", text: speechResult, timestamp: new Date().toISOString() });
 
         // ━━━ Monitor customer corrections and rebukes ━━━
@@ -587,39 +752,72 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
         const isConfirmRebuke = isAmbiguousNegative && previousAction === 'confirm';
 
         let correctionsCount = session.collected?._correctionsCount || 0;
-        if ((isRebuke || isConfirmRebuke) && previousAction !== 'confirm_address') {
+        if ((isRebuke || isConfirmRebuke) && previousAction !== 'confirm_address' && previousAction !== 'confirm_new_address') {
             correctionsCount += 1;
             console.log(`[Voice] Detected customer rebuke/correction: "${speechResult}". New corrections count: ${correctionsCount}`);
         }
 
-        // Intercept address confirmation responses
+        // Intercept address confirmation responses (both on-file address & newly geocoded address)
         if (previousAction === 'confirm_address') {
-            const isAffirmative = /\b(yes|yeah|yep|correct|right|that's right|that is right|sounds good|go ahead|perfect|ok|okay|sure|absolutely|yup)\b/.test(inputLowerSpeech);
-            
+            const isAffirmative = /\b(yes|yeah|yep|correct|right|that's right|that is right|sounds good|go ahead|perfect|ok|okay|sure|absolutely|yup)\b/.test(inputLowerSpeech)
+                && !/\b(no|nope|different|another|other|not)\b/.test(inputLowerSpeech);
+
             if (!session.collected) {
                 session.collected = {};
             }
             if (isAffirmative) {
                 console.log("[Voice] Caller confirmed the address on file.");
                 session.collected._addressChecked = true;
+                session.collected._addressValidated = true;
+                session.collected._addressRejected = false;
             } else {
                 console.log("[Voice] Caller rejected the address on file or requested a different one.");
-                // User rejected it or provided a different address. Clear it.
                 delete session.collected.address;
                 session.collected._addressChecked = false;
                 session.collected._addressValidated = false;
+                session.collected._addressRejected = true;
+            }
+        } else if (previousAction === 'confirm_new_address') {
+            const isAffirmative = /\b(yes|yeah|yep|correct|right|that's right|that is right|sounds good|go ahead|perfect|ok|okay|sure|absolutely|yup)\b/.test(inputLowerSpeech)
+                && !/\b(no|nope|not|wrong|different)\b/.test(inputLowerSpeech);
+
+            if (!session.collected) {
+                session.collected = {};
+            }
+            if (isAffirmative) {
+                console.log("[Voice] Caller confirmed newly geocoded address.");
+                session.collected._addressValidated = true;
+                session.collected._addressChecked = true;
+                session.collected._pendingNewAddressConfirm = false;
+            } else {
+                console.log("[Voice] Caller rejected newly geocoded address — requesting correction.");
+                delete session.collected.address;
+                session.collected._addressValidated = false;
+                session.collected._addressChecked = false;
+                session.collected._pendingNewAddressConfirm = false;
             }
         }
 
         // ━━━ Quick Response Engine ━━━
-        // Skip the Gemini API call for common, predictable responses (saves 2-4 seconds)
+        // Skip the Gemini API call only for clear predictable turns (deferring custom workflows/FAQs to Gemini)
         const sessionStatus = session.status || 'active';
-        const quickResponse = tryQuickResponse(speechResult, session.collected || {}, turn, callerInfo, session.intent || null, previousAction, sessionStatus);
+        const quickResponse = tryQuickResponse(
+            speechResult,
+            session.collected || {},
+            turn,
+            callerInfo,
+            session.intent || null,
+            previousAction,
+            sessionStatus,
+            lastAssistantMsg,
+            Boolean(resolvedConfig?.hasCustomTraining),
+            resolvedConfig
+        );
 
         // Use quick response if available, otherwise fall back to AI
         const aiResponse = quickResponse
             ? quickResponse
-            : await processVoiceWithAI(speechResult, callerInfo, org, turn, session.collected, transcript);
+            : await processVoiceWithAI(speechResult, callerInfo, org, turn, session.collected, transcript, sessionStatus);
 
         // Merge any newly collected fields
         const collected = { 
@@ -631,7 +829,7 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
         // ━━━ Auto-fill known caller data into collected ━━━
         // Ensures callerInfo fields are always in the collected object for ticket creation,
         // even when the quick-response engine skipped asking about them.
-        if (callerInfo?.address && !collected.address) {
+        if (callerInfo?.address && !collected.address && !collected._addressRejected && !collected._pendingNewAddressConfirm) {
             collected.address = callerInfo.address;
             collected._addressSource = 'caller_record';
         }
@@ -643,71 +841,66 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
             collected.intent = aiResponse.intent || session.intent;
         }
 
-        // â€”â€”â€” Address Validation via Google Maps â€”â€”â€”
-        // If a NEW address was just collected this turn, validate it
+        // ——— Address Validation & Explicit Customer Confirmation ———
+        // Whenever a caller gives a new street address, resolve via Maps and ALWAYS confirm it before advancing.
         const newAddress = aiResponse.collectedFields?.address;
         const previousAddress = session.collected?.address;
-        if (newAddress && newAddress !== previousAddress) {
+        if (newAddress && newAddress !== previousAddress && previousAction !== 'confirm_address') {
             const addressAttempts = (session.collected?._addressAttempts || 0) + 1;
             collected._addressAttempts = addressAttempts;
 
             const validation = await validateAddress(newAddress);
 
             if (validation.valid && validation.formattedAddress) {
-                // High/partial confidence â€” use the corrected address
                 collected.address = validation.formattedAddress;
-                collected._addressValidated = true;
-                console.log(`[Voice] Address validated on attempt ${addressAttempts}: "${newAddress}" -> "${validation.formattedAddress}"`);
+                collected._addressValidated = false;
+                collected._pendingNewAddressConfirm = true;
+                collected._addressRejected = false;
+                console.log(`[Voice] Address validated on attempt ${addressAttempts} (awaiting customer confirmation): "${newAddress}" -> "${validation.formattedAddress}"`);
 
-                // If the corrected address is meaningfully different, override the AI response
-                // to read back the corrected version for confirmation
-                if (validation.formattedAddress.toLowerCase() !== newAddress.toLowerCase() && 
-                    aiResponse.action === 'continue') {
-                    aiResponse.message = `I found that address as ${expandAddressForSpeech(validation.formattedAddress)}. ${aiResponse.message}`;
-                }
+                aiResponse.message = `I found that address as ${expandAddressForSpeech(validation.formattedAddress)}. Is that correct?`;
+                aiResponse.action = 'continue';
             } else if (addressAttempts >= 2) {
-                // 2nd failed attempt â€” stop asking, tell them we'll send a portal link
+                // 2nd failed attempt — stop asking, tell them we'll send a portal link
                 console.log(`[Voice] Address failed validation ${addressAttempts} times. Sending portal link.`);
                 collected._addressSkipped = true;
                 collected._addressValidated = false;
-                // Keep the raw address for dispatcher review
+                collected._pendingNewAddressConfirm = false;
                 collected.address = newAddress;
                 collected._correctionsCount = (collected._correctionsCount || 0) + 1;
 
-                // Fire-and-forget: send portal link via SMS (and email if available)
                 const customerEmail = collected.email || '';
                 sendPortalLinkToCustomer(from, org?.orgId, customerEmail || undefined)
                     .then(() => console.log(`[Voice] Portal link sent to ${from}`))
                     .catch((e: Error) => console.warn(`[Voice] Portal link send failed: ${e.message}`));
 
-                // Override the AI response to tell the caller about the link
                 aiResponse.message = "No worries at all! I'm sending you a text right now with a link to your customer portal. You can verify your address, view your service request, check quotes, and more from there. Now let me continue with your request.";
                 aiResponse.action = 'continue';
             } else {
-                // 1st failed attempt â€” ask to repeat the address
+                // 1st failed attempt — ask to repeat the address
                 console.log(`[Voice] Address validation failed (attempt ${addressAttempts}): "${newAddress}"`);
-                delete collected.address; // Remove the bad address so AI asks again
+                delete collected.address;
                 collected._addressAttempts = addressAttempts;
-                collected._correctionsCount = (collected._correctionsCount || 0) + 1;
+                collected._pendingNewAddressConfirm = false;
 
-                const suggestion = validation.formattedAddress 
+                const suggestion = validation.formattedAddress
                     ? `I found something close: ${expandAddressForSpeech(validation.formattedAddress)}. Is that right, or could you repeat your full street address?`
-                    : "I wasn't able to verify that address. Could you repeat your full street address including the street number?";
+                    : "I wasn't able to verify that address. Could you repeat your full street address including the street number and city?";
                 aiResponse.message = suggestion;
                 aiResponse.action = 'continue';
             }
         }
 
-        // Save updated session (including lastAction for confirmation detection)
-        await sessionRef.set({
+        // Prepare base session state — persisted in a single Firestore write at the end of the turn
+        const effectiveLastAction = collected._pendingNewAddressConfirm ? 'confirm_new_address' : (aiResponse.action || null);
+        const baseSessionState: Record<string, any> = {
             ...session,
-            transcript,
             collected,
             intent: aiResponse.intent || session.intent,
-            lastAction: aiResponse.action || null,
+            lastAction: effectiveLastAction,
             turn,
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
+        };
 
         // ━━━ Check for Representative Callback Handoff (correctionsCount >= 2) ━━━
         if (collected._correctionsCount >= 2) {
@@ -715,22 +908,13 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
             collected._requiresHumanFollowup = true;
             collected._representativeCallback = true;
 
-            const ticketRef = await createTicketFromVoice(from, collected, org?.orgId, transcript);
-
             const handoffMsg = "I want to make sure we get all of your details exactly right, so I'm going to have a representative call you directly at this number shortly to get everything finalized and schedule your service. Thank you so much for your patience, and have a wonderful day!";
-
             transcript.push({ role: "assistant", text: handoffMsg, timestamp: new Date().toISOString() });
 
-            // Mark session as completed/ended
-            await sessionRef.set({
-                ...session,
-                transcript,
-                collected,
-                status: "completed",
-                lastAction: "end_call",
-                turn,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp()
-            }, { merge: true });
+            const [ticketRef] = await Promise.all([
+                createTicketFromVoice(from, collected, org?.orgId, transcript),
+                sessionRef.set({ ...baseSessionState, transcript, collected, status: "completed", ticketCreated: true, lastAction: "end_call" }, { merge: true }),
+            ]);
 
             if (ticketRef) {
                 await db.collection("tickets").doc(ticketRef.id).update({
@@ -741,30 +925,27 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
 
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(handoffMsg))}</Say>
+    <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(handoffMsg))}</Say>
     <Hangup/>
 </Response>`;
             res.set("Content-Type", "text/xml");
             return res.status(200).send(twiml);
         }
 
-        const maxTurns = 12;
-        // ━━━ Confirmation → Ticket Creation Flow ━━━
-        // If the PREVIOUS turn was a "confirm" and the caller just said "yes/yeah/correct",
-        // immediately create the ticket — don't let the AI re-confirm.
+        const maxTurns = resolvedConfig?.maxTurns || 12;
         const lowerSpeech = speechResult.toLowerCase().trim();
         const isAffirmative = /\b(yes|yeah|yep|correct|right|that's right|that is right|sounds good|go ahead|perfect|ok|okay|sure|absolutely|yup)\b/.test(lowerSpeech);
 
-        if (previousAction === "confirm" && isAffirmative) {
-            console.log(`[Voice] Caller confirmed after confirm turn Ã¢â‚¬â€ creating ticket immediately.`);
-            collected._confirmed = true;
-            const ticketRef1 = await createTicketFromVoice(from, collected, org?.orgId, transcript);
+        const alreadyCreatedTicket = Boolean(session.ticketCreated || sessionStatus === "completed");
 
-            // Build a closing message that tells them about the follow-up
+        if (previousAction === "confirm" && isAffirmative && !alreadyCreatedTicket) {
+            console.log(`[Voice] Caller confirmed after confirm turn - creating ticket immediately.`);
+            collected._confirmed = true;
+
             const hasAddress = !!collected.address;
             const hasEmail = !!collected.email;
             const contactPref = collected.contactPreference || (hasEmail ? 'email' : 'text');
-            const isQuote = /quote/i.test(collected.description || '') || session.intent === 'quote_request';
+            const isQuote = /quote/i.test(collected.description || '') || (aiResponse.intent || session.intent) === 'quote_request';
             let closingMsg = "I've created your service request.";
             if (!hasAddress) {
                 closingMsg += ` We'll follow up by ${contactPref} to confirm your service address.`;
@@ -772,53 +953,59 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
                 closingMsg += " You'll receive a confirmation email with your ticket details shortly.";
             }
             if (isQuote) {
-                closingMsg += ` We'll get a quote over to you by ${contactPref} shortly.`;
+                closingMsg += resolvedConfig?.nextStepsQuote
+                    ? ` ${resolvedConfig.nextStepsQuote}`
+                    : ` We'll get a quote over to you by ${contactPref} shortly.`;
             } else {
-                closingMsg += ` Someone from our team will be reaching out shortly by ${contactPref} to get you scheduled.`;
+                closingMsg += resolvedConfig?.nextStepsService
+                    ? ` ${resolvedConfig.nextStepsService}`
+                    : ` Someone from our team will be reaching out shortly by ${contactPref} to get you scheduled.`;
             }
 
             transcript.push({ role: "assistant", text: closingMsg, timestamp: new Date().toISOString() });
-            await sessionRef.update({ transcript, collected, status: "completed" });
-            // Update the ticket with the final transcript (includes the closing message)
+            const [ticketRef1] = await Promise.all([
+                createTicketFromVoice(from, collected, org?.orgId, transcript),
+                sessionRef.set({ ...baseSessionState, transcript, collected, status: "completed", ticketCreated: true }, { merge: true }),
+            ]);
             if (ticketRef1) {
                 await db.collection("tickets").doc(ticketRef1.id).update({ transcript });
             }
 
-            const doneAction = buildGatherAction(sessionId, from, to, turn + 1);
+            const doneAction = buildGatherAction(sessionId, from, to, turn + 1, 0, true);
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(doneAction, 5, HINTS_YESNO)}>
-        <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(closingMsg))} Is there anything else I can help you with?</Say>
+    <Gather ${buildGatherAttrs(doneAction, gatherTimeout, HINTS_YESNO, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(closingMsg))} Is there anything else I can help you with?</Say>
         <Pause length="1"/>
     </Gather>
-    <Say voice="Google.en-US-Neural2-F">Thank you for calling. Have a great day!</Say>
+    <Say voice="${escapeXml(ttsVoice)}">Thank you for calling. Have a great day!</Say>
     <Hangup/>
 </Response>`;
             res.set("Content-Type", "text/xml");
             return res.status(200).send(twiml);
 
-        } else if (aiResponse.action === "confirm" || aiResponse.action === "create_ticket") {
-            // User requested that we just recap and say goodbye, no need for an explicit confirmation loop
+        } else if ((aiResponse.action === "confirm" || aiResponse.action === "create_ticket") && !alreadyCreatedTicket) {
             console.log(`[Voice] Creating ticket and gathering for anything else`);
             collected._confirmed = true;
-            const ticketRef2 = await createTicketFromVoice(from, collected, org?.orgId, transcript);
-
             const closingMsg = aiResponse.message;
-
             transcript.push({ role: "assistant", text: closingMsg, timestamp: new Date().toISOString() });
-            await sessionRef.update({ transcript, collected, status: "completed" });
+
+            const [ticketRef2] = await Promise.all([
+                createTicketFromVoice(from, collected, org?.orgId, transcript),
+                sessionRef.set({ ...baseSessionState, transcript, collected, status: "completed", ticketCreated: true }, { merge: true }),
+            ]);
             if (ticketRef2) {
                 await db.collection("tickets").doc(ticketRef2.id).update({ transcript });
             }
 
-            const doneAction = buildGatherAction(sessionId, from, to, turn + 1);
+            const doneAction = buildGatherAction(sessionId, from, to, turn + 1, 0, true);
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(doneAction, 5, HINTS_YESNO)}>
-        <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(closingMsg))}</Say>
+    <Gather ${buildGatherAttrs(doneAction, gatherTimeout, HINTS_YESNO, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(closingMsg))}</Say>
         <Pause length="1"/>
     </Gather>
-    <Say voice="Google.en-US-Neural2-F">Thank you for calling. Have a great day!</Say>
+    <Say voice="${escapeXml(ttsVoice)}">Thank you for calling. Have a great day!</Say>
     <Hangup/>
 </Response>`;
             res.set("Content-Type", "text/xml");
@@ -826,85 +1013,83 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
 
         } else if (aiResponse.action === "check_status") {
             transcript.push({ role: "assistant", text: aiResponse.message, timestamp: new Date().toISOString() });
-            await sessionRef.update({ transcript, intent: "status_check" });
+            await sessionRef.set({ ...baseSessionState, transcript, intent: "status_check" }, { merge: true });
 
-            const statusAction = buildGatherAction(sessionId, from, to, turn + 1);
+            const statusAction = buildGatherAction(sessionId, from, to, turn + 1, 0, true);
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(statusAction, 5, HINTS_YESNO)}>
-        <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(aiResponse.message))} Is there anything else I can help you with?</Say>
+    <Gather ${buildGatherAttrs(statusAction, gatherTimeout, HINTS_YESNO, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))} Is there anything else I can help you with?</Say>
         <Pause length="1"/>
     </Gather>
-    <Say voice="Google.en-US-Neural2-F">Thank you for calling. Goodbye!</Say>
+    <Say voice="${escapeXml(ttsVoice)}">Thank you for calling. Goodbye!</Say>
     <Hangup/>
 </Response>`;
             res.set("Content-Type", "text/xml");
             return res.status(200).send(twiml);
 
         } else if (aiResponse.action === "answer_question") {
-            // AI answered a question from the knowledge base Ã¢â‚¬â€ continue conversation
             transcript.push({ role: "assistant", text: aiResponse.message, timestamp: new Date().toISOString() });
-            await sessionRef.update({ transcript });
+            await Promise.all([
+                sessionRef.set({ ...baseSessionState, transcript }, { merge: true }),
+                aiResponse.questionLogged && org?.orgId
+                    ? logCustomerQuestion(org.orgId, aiResponse.questionLogged, from, sessionId)
+                    : Promise.resolve(),
+            ]);
 
-            // If the AI flagged this as an unanswerable question, log it
-            if (aiResponse.questionLogged && org?.orgId) {
-                logCustomerQuestion(org.orgId, aiResponse.questionLogged, from, sessionId);
-            }
-
-            const continueAction = buildGatherAction(sessionId, from, to, turn + 1);
+            const continueAction = buildGatherAction(sessionId, from, to, turn + 1, 0, true);
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(continueAction, 4, HINTS_GREETING)}>
-        <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
+    <Gather ${buildGatherAttrs(continueAction, gatherTimeout, defaultHints, 1)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
     </Gather>
-    <Redirect>${continueAction.replace(/&/g, '&amp;')}</Redirect>
+    <Redirect>${continueAction}</Redirect>
 </Response>`;
             res.set("Content-Type", "text/xml");
             return res.status(200).send(twiml);
 
         } else if (aiResponse.action === "end_call") {
-            await sessionRef.update({ status: "ended" });
+            transcript.push({ role: "assistant", text: aiResponse.message, timestamp: new Date().toISOString() });
+            await sessionRef.set({ ...baseSessionState, transcript, status: "ended" }, { merge: true });
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">${escapeXml(aiResponse.message)}</Say>
+    <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
     <Hangup/>
 </Response>`;
             res.set("Content-Type", "text/xml");
             return res.status(200).send(twiml);
 
         } else if (aiResponse.action === "voicemail") {
-            // Check if org has a forward number for human transfer
-            const forwardNumber = session.callForwardNumber;
-            await sessionRef.update({ status: forwardNumber ? "transferred" : "voicemail" });
+            const forwardNumber = session.callForwardNumber || resolvedConfig?.callForwardNumber;
+            await sessionRef.set({ ...baseSessionState, transcript, status: forwardNumber ? "transferred" : "voicemail" }, { merge: true });
 
             if (forwardNumber) {
-                // Transfer to a real person
                 const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">Absolutely, let me connect you with someone right now. Please hold.</Say>
+    <Say voice="${escapeXml(ttsVoice)}">Absolutely, let me connect you with someone right now. Please hold.</Say>
     <Dial>${escapeXml(forwardNumber)}</Dial>
 </Response>`;
                 res.set("Content-Type", "text/xml");
                 return res.status(200).send(twiml);
             } else {
-                // No forward number Ã¢â‚¬â€ fall back to voicemail
                 const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">${escapeXml(aiResponse.message)}</Say>
-    <Record action="/handleVoicemailRecording" maxLength="120" playBeep="true" />
+    <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
+    <Record action="${WEBHOOK_BASE_URL}/handleVoicemailRecording" maxLength="120" playBeep="true" />
 </Response>`;
                 res.set("Content-Type", "text/xml");
                 return res.status(200).send(twiml);
             }
 
         } else {
-            // Continue conversation Ã¢â‚¬â€ ask for next piece of info
             if (turn >= maxTurns) {
-                await createTicketFromVoice(from, collected, org?.orgId, transcript);
-                await sessionRef.update({ status: "completed_max_turns" });
+                await Promise.all([
+                    createTicketFromVoice(from, collected, org?.orgId, transcript),
+                    sessionRef.set({ ...baseSessionState, transcript, status: "completed_max_turns" }, { merge: true }),
+                ]);
                 const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">${escapeXml(aiResponse.message)} I've created a service request with everything you've shared. Someone from our team will follow up shortly.</Say>
+    <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))} I've created a service request with everything you've shared. Someone from our team will follow up shortly.</Say>
     <Hangup/>
 </Response>`;
                 res.set("Content-Type", "text/xml");
@@ -912,25 +1097,25 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
             }
 
             transcript.push({ role: "assistant", text: aiResponse.message, timestamp: new Date().toISOString() });
-            await sessionRef.update({ transcript });
+            await Promise.all([
+                sessionRef.set({ ...baseSessionState, transcript }, { merge: true }),
+                aiResponse.questionLogged && org?.orgId
+                    ? logCustomerQuestion(org.orgId, aiResponse.questionLogged, from, sessionId)
+                    : Promise.resolve(),
+            ]);
 
-            // Log unanswered questions for the business owner to review
-            if (aiResponse.questionLogged && org?.orgId) {
-                logCustomerQuestion(org.orgId, aiResponse.questionLogged, from, sessionId);
-            }
-
-            const continueAction = buildGatherAction(sessionId, from, to, turn + 1);
-            // Choose STT hints based on what the AI is asking for next
+            const continueAction = buildGatherAction(sessionId, from, to, turn + 1, 0, true);
             const msgLower = (aiResponse.message || '').toLowerCase();
-            const dynamicHints = /\b(name|who am i speaking|can i get your name)\b/i.test(msgLower) ? HINTS_NAME
+            const dynamicHints = (effectiveLastAction === 'confirm_address' || effectiveLastAction === 'confirm_new_address' || /\b(is that correct|is that right|sound good|does that look|confirm|recap)\b/i.test(msgLower)) ? HINTS_YESNO
+                : /\b(name|who am i speaking|can i get your name)\b/i.test(msgLower) ? HINTS_NAME
                 : /\b(address|location|street|where.*(service|work))\b/i.test(msgLower) ? HINTS_ADDRESS
                 : /\b(call.*text.*email|reach you|contact|prefer)\b/i.test(msgLower) ? HINTS_CONTACT
-                : /\b(confirm|correct|right|sound good|recap)\b/i.test(msgLower) ? HINTS_YESNO
-                : HINTS_GREETING;
+                : defaultHints;
+            const gatherSpeechTimeout = dynamicHints === HINTS_ADDRESS ? 2 : 1;
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather ${buildGatherAttrs(continueAction, 4, dynamicHints)}>
-        <Say voice="Google.en-US-Neural2-F">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
+    <Gather ${buildGatherAttrs(continueAction, gatherTimeout, dynamicHints, gatherSpeechTimeout)}>
+        <Say voice="${escapeXml(ttsVoice)}">${sanitizeForTts(escapeXml(aiResponse.message))}</Say>
     </Gather>
     <Redirect>${continueAction}</Redirect>
 </Response>`;
@@ -942,8 +1127,8 @@ export const handleVoiceGather = functions.https.onRequest(async (req: any, res:
         console.error("[Voice] Error processing speech:", error);
         const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F">I'm sorry, I'm having trouble right now. Let me take a message. Please leave a detailed message after the beep.</Say>
-    <Record action="/handleVoicemailRecording" maxLength="120" playBeep="true" />
+    <Say voice="${escapeXml(resolvedTtsVoice)}">I'm sorry, I'm having trouble right now. Let me take a message. Please leave a detailed message after the beep.</Say>
+    <Record action="${WEBHOOK_BASE_URL}/handleVoicemailRecording" maxLength="120" playBeep="true" />
 </Response>`;
         res.set("Content-Type", "text/xml");
         return res.status(200).send(twiml);
@@ -991,17 +1176,27 @@ function tryQuickResponse(
     callerInfo: CallerContext | null,
     currentIntent: string | null,
     lastAction: string | null,
-    sessionStatus: string
+    sessionStatus: string,
+    lastAssistantMsg: string = '',
+    hasCustomTraining: boolean = false,
+    resolvedConfig: ResolvedVoiceSettings | null = null
 ): AIVoiceResponse | null {
     const lower = speech.toLowerCase().trim().replace(/[.,!?]+$/, '');
     const words = lower.split(/\s+/);
     const wordCount = words.length;
 
     // ─── 0. Post-Completion Wrap-Up Check ───
+    // Only end the call on explicit negative / done / goodbye responses (including multi-phrase "No thanks, have a great day"); always let follow-up questions through!
     if (sessionStatus === 'completed') {
-        const wantsNewAction = /\b(schedule|new|another|quote|repair|appointment|fix|broken|issue|problem|status|update|check on|where is|my job)\b/i.test(lower);
-        if (!wantsNewAction) {
-            console.log(`[Voice][Quick] Completed session, no new action requested. Ending call.`);
+        const cleanedClosing = lower
+            .replace(/[,;!?]+/g, " ")
+            .replace(/\.(?=\s|$)/g, " ")
+            .replace(/\b(no thank you|no thanks|thank you|thanks|have a wonderful day|have a good day|have a great day|good bye|goodbye|bye|nothing else|no more|that's all|that is all|that's it|i'm good|im good|i'm all set|all set|no|nope|nah|nothing|good|ok|okay)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        const hasClosingIntent = /\b(no|nope|nah|nothing|that's all|that's it|good|all set|bye|goodbye|thank|thanks)\b/i.test(lower);
+        if (hasClosingIntent && cleanedClosing === "") {
+            console.log(`[Voice][Quick] Completed session closing cleanly on "${speech}".`);
             return {
                 message: "Thanks again for calling. Have a wonderful day!",
                 action: "end_call",
@@ -1039,6 +1234,90 @@ function tryQuickResponse(
         };
     }
 
+    // ─── 1b. Address confirmation fast-paths (confirm_address / confirm_new_address) ───
+    const isQuoteFlow = currentIntent === "quote_request" || /quote/i.test(collected.description || "");
+    const nextAfterVerifiedAddress = (): AIVoiceResponse | null => {
+        if (!hasContactPref) {
+            return {
+                message: "Great! What is the best way to reach you, by call, text, or email?",
+                action: "continue",
+                intent: currentIntent || "service_request",
+                collectedFields: {}
+            };
+        }
+        if (!isQuoteFlow && !collected.availability) {
+            return {
+                message: "Great! What days and times work best for you for the service?",
+                action: "continue",
+                intent: currentIntent || "service_request",
+                collectedFields: {}
+            };
+        }
+        return null;
+    };
+
+    if (lastAction === "confirm_new_address") {
+        if (collected._addressValidated) {
+            const nextResp = nextAfterVerifiedAddress();
+            if (nextResp) {
+                console.log(`[Voice][Quick] Confirmed new address — advancing immediately.`);
+                return nextResp;
+            }
+        } else if (!collected.address && wordCount <= 5 && !/\d/.test(lower)) {
+            console.log(`[Voice][Quick] Rejected new address without correction — re-asking immediately.`);
+            return {
+                message: "Sorry about that. What is the full street address where the work will be done?",
+                action: "continue",
+                intent: currentIntent || "service_request",
+                collectedFields: {}
+            };
+        }
+    }
+
+    if (lastAction === "confirm_address") {
+        if (collected._addressChecked && wordCount <= 5) {
+            const nextResp = nextAfterVerifiedAddress();
+            if (nextResp) {
+                console.log(`[Voice][Quick] Confirmed address on file — advancing immediately.`);
+                return nextResp;
+            }
+        } else if (collected._addressRejected && wordCount <= 6 && !/\d/.test(lower)) {
+            console.log(`[Voice][Quick] Caller wants a different address — asking immediately.`);
+            return {
+                message: "No problem. What is the full street address where the work will be done?",
+                action: "continue",
+                intent: currentIntent || "service_request",
+                collectedFields: {}
+            };
+        }
+    }
+
+    if (callerInfo?.email && !collected.email && /email on file/i.test(lastAssistantMsg)) {
+        const isAff = /\b(yes|yeah|yep|correct|right|sure|please|ok|okay|yup|use that)\b/i.test(lower)
+            && !/\b(no|nope|different|another|other)\b/i.test(lower);
+        if (isAff) {
+            console.log(`[Voice][Quick] Confirmed email on file (${callerInfo.email}).`);
+            collected.email = callerInfo.email;
+            if (!isQuoteFlow && !collected.availability) {
+                return {
+                    message: "Got it! What days and times work best for you?",
+                    action: "continue",
+                    intent: currentIntent || "service_request",
+                    collectedFields: { email: callerInfo.email }
+                };
+            }
+            return null; // Let Gemini generate final quote recap with all fields populated
+        }
+        if (wordCount <= 5 && !lower.includes('@')) {
+            return {
+                message: "No problem. What email address should we send that to?",
+                action: "continue",
+                intent: currentIntent || "service_request",
+                collectedFields: {}
+            };
+        }
+    }
+
     if (isAmbiguousNegative && !isPostCompletion) {
         console.log(`[Voice][Quick] Ambiguous "no" mid-conversation — deferring to AI (lastAction=${lastAction})`);
         return null;
@@ -1055,8 +1334,140 @@ function tryQuickResponse(
         };
     }
 
-    // ─── 3. Intent detection (first turn or early turns before description is set) ───
-    if (!hasDescription && turn <= 2) {
+    // ─── 2b. Universal fast-paths for generic Turn 1-2 intents & contact preferences ───
+    const callerFirstName = callerNameIsValid
+        ? callerInfo!.name.trim().split(/\s+/)[0]
+        : (collected.name ? String(collected.name).trim().split(/\s+/)[0] : "");
+
+    if (!hasDescription && turn <= 2 && wordCount <= 8 && !/\b(hours|open|price|cost|how much|where|when|why)\b/i.test(lower)) {
+        const normalizedOpening = lower.replace(/[,!?.]+/g, " ");
+        const coreIntentWords = normalizedOpening
+            .replace(/\b(hi|hello|hey|good morning|good afternoon|good evening|i'd|id|i|want|need|to|get|a|an|the|please|can|you|help|me|would|like|um|uh|just|book|set up|schedule)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (/^(quote|quotes|estimate|estimates|pricing)$/.test(coreIntentWords)) {
+            console.log(`[Voice][Quick] Pure quote intent fast-path: "${speech}"`);
+            return {
+                message: hasName
+                    ? `${callerFirstName ? `Hi ${callerFirstName}, ` : ""}I can certainly help you get a quote. What specific service or installation work do you need done?`
+                    : "I can certainly help you get a quote! Can I get your first and last name?",
+                action: "continue",
+                intent: "quote_request",
+                collectedFields: {}
+            };
+        }
+        const coreServiceWords = normalizedOpening
+            .replace(/\b(hi|hello|hey|good morning|good afternoon|good evening|i'd|id|i|want|need|to|get|a|an|the|please|can|you|help|me|would|like|um|uh|just|book|set up)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (/^(service|appointment|schedule|repair|technician|someone out)$/.test(coreServiceWords)) {
+            console.log(`[Voice][Quick] Pure service intent fast-path: "${speech}"`);
+            return {
+                message: hasName
+                    ? `${callerFirstName ? `Hi ${callerFirstName}, ` : ""}I'd be happy to help get that scheduled. What specific issue or service do you need help with?`
+                    : "I'd be happy to help schedule a service! Can I get your first and last name?",
+                action: "continue",
+                intent: "service_request",
+                collectedFields: {}
+            };
+        }
+    }
+
+    if (!hasContactPref && hasDescription && hasName && hasAddress && !collected._pendingNewAddressConfirm && wordCount <= 6) {
+        const cleanedContact = lower
+            .replace(/[,;!?]+/g, " ")
+            .replace(/\.(?=\s|$)/g, " ")
+            .replace(/\b(uh|um|oh|please|probably|maybe|prefer|by|via|make it|just|either|is fine|is good|is best|works|best)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        const CONTACT_MAP: Record<string, string> = {
+            "call": "call",
+            "phone": "call",
+            "phone call": "call",
+            "call me": "call",
+            "text": "text",
+            "sms": "text",
+            "text message": "text",
+            "text me": "text",
+            "email": "email",
+            "e-mail": "email",
+            "email me": "email",
+            "text and email": "text and email",
+            "text or email": "text and email",
+            "email and text": "text and email",
+            "email or text": "text and email",
+            "call and email": "call and email",
+            "call or text": "call or text",
+            "text or call": "call or text",
+        };
+        const normalizedPref = CONTACT_MAP[cleanedContact];
+        if (normalizedPref) {
+            if (normalizedPref.includes("email") && !collected.email) {
+                console.log(`[Voice][Quick] Contact preference (${normalizedPref}) needs email — asking immediately.`);
+                return {
+                    message: callerInfo?.email
+                        ? `Got it! Should I send that to your email on file, ${callerInfo.email}?`
+                        : "Got it! Could you provide your email address so we can send that over?",
+                    action: "continue",
+                    intent: currentIntent || "service_request",
+                    collectedFields: { contactPreference: normalizedPref }
+                };
+            }
+            if (normalizedPref === "call" || normalizedPref === "text" || normalizedPref === "call or text") {
+                if (!isQuoteFlow && !collected.availability) {
+                    const label = normalizedPref === "call" ? "Call" : normalizedPref === "text" ? "Text" : "Call or text";
+                    console.log(`[Voice][Quick] Contact preference (${normalizedPref}) for service — asking availability immediately.`);
+                    return {
+                        message: `${label} works great! What days and times work best for you?`,
+                        action: "continue",
+                        intent: currentIntent || "service_request",
+                        collectedFields: { contactPreference: normalizedPref }
+                    };
+                }
+                if (isQuoteFlow) {
+                    const verb = normalizedPref === "call" ? "call you back" : normalizedPref === "text" ? "text you" : "call or text you";
+                    const spokenAddr = expandAddressForSpeech(String(collected.address));
+                    console.log(`[Voice][Quick] Quote complete (${normalizedPref}) — creating ticket immediately.`);
+                    return {
+                        message: `To recap, you need a quote for ${collected.description} at ${spokenAddr}, and we will ${verb} once it is ready. Is there anything else I can help with?`,
+                        action: "create_ticket",
+                        intent: "quote_request",
+                        collectedFields: { contactPreference: normalizedPref }
+                    };
+                }
+            }
+        }
+    }
+
+    // ─── 2c. Instant Business Hours / Service Area FAQ fast-paths ───
+    const suffixPrompt = sessionStatus === "completed"
+        ? "Is there anything else I can help you with?"
+        : (!hasDescription ? "How can I help you today?" : "Would you like to continue with your request?");
+
+    if (resolvedConfig?.businessHours && /\b(hours of operation|business hours|what hours|when are you open|are you open|opening hours|close today)\b/i.test(lower)) {
+        const cleanHours = resolvedConfig.businessHours.replace(/\.+$/, "");
+        console.log(`[Voice][Quick] Answered business hours FAQ immediately.`);
+        return {
+            message: `Our business hours are ${cleanHours}. ${suffixPrompt}`,
+            action: "answer_question",
+            intent: "general_question",
+            collectedFields: {}
+        };
+    }
+
+    if (resolvedConfig?.serviceArea && /\b(service area|areas do you cover|where are you located|what areas|which areas|do you serve|locations do you)\b/i.test(lower)) {
+        const cleanArea = resolvedConfig.serviceArea.replace(/\.+$/, "");
+        console.log(`[Voice][Quick] Answered service area FAQ immediately.`);
+        return {
+            message: `We serve ${cleanArea}. ${suffixPrompt}`,
+            action: "answer_question",
+            intent: "general_question",
+            collectedFields: {}
+        };
+    }
+
+    // ─── 3. Intent detection (only for orgs without custom workflows/instructions/profile steps) ───
+    if (!hasCustomTraining && !hasDescription && turn <= 2) {
         // Service / repair / fix request
         if (/\b(service|repair|fix|broken|leak|replace|install|maintenance|plumb|drain|toilet|faucet|water heater|pipe|clog|ac |hvac|heating|cooling)\b/i.test(lower)) {
             console.log(`[Voice][Quick] Detected service intent: "${speech}"`);
@@ -1214,10 +1625,11 @@ function tryQuickResponse(
         }
     }
 
-    // ─── 4. Name extraction (when name is the next missing field) ───
-    if (!hasName && (hasDescription || turn <= 2) && wordCount <= 4) {
+    // ─── 4. Name extraction (ONLY when the assistant actually asked for the caller's name) ───
+    const assistantAskedForName = /\b(name|who am i speaking|first.*last)\b/i.test(lastAssistantMsg);
+    if (!hasCustomTraining && assistantAskedForName && !hasName && (hasDescription || turn <= 3) && wordCount <= 4) {
         const looksLikeName = wordCount <= 3
-            && !/\b(yes|no|yeah|nope|ok|sure|call|text|email|help|service|quote|fix|repair|um|uh)\b/i.test(lower)
+            && !/\b(me|i|my|you|we|us|hi|hey|hello|yes|no|yeah|nope|ok|sure|call|text|email|help|service|quote|fix|repair|answer|question|please|something|someone|unknown|nothing|none|um|uh)\b/i.test(lower)
             && /^[a-z\s'-]+$/i.test(lower);
         if (looksLikeName) {
             const name = lower.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
@@ -1247,7 +1659,7 @@ function tryQuickResponse(
     }
 
     // ─── 5. Contact preference (call / text / email) ───
-    if (!hasContactPref && hasDescription && hasName) {
+    if (!hasCustomTraining && !hasContactPref && hasDescription && hasName) {
         if (/^(call|phone|call me|phone call|give me a call)$/i.test(lower)) {
             console.log(`[Voice][Quick] Contact preference: call`);
             if (currentIntent === "quote_request") {
@@ -1381,7 +1793,7 @@ function tryQuickResponse(
         }
     }
 
-    // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ No quick match Ã¢â‚¬â€ fall through to AI Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+    // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ No quick match - fall through to AI Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
     return null;
 }
 
@@ -1400,19 +1812,21 @@ interface AIVoiceResponse {
 async function processVoiceWithAI(
     speechInput: string,
     callerInfo: CallerContext | null,
-    org: { orgId: string; orgName: string; aiVoiceProfileId?: string } | null,
+    org: { orgId: string; orgName: string; aiVoiceProfileId?: string; resolved?: ResolvedVoiceSettings } | null,
     turn: number,
     collected: Record<string, any>,
-    transcript: { role: string; text: string; timestamp?: string }[]
+    transcript: { role: string; text: string; timestamp?: string }[],
+    sessionStatus: string = 'active'
 ): Promise<AIVoiceResponse> {
     const model = getGeminiModel();
+    const resolved = org?.resolved || (org?.orgId ? await loadResolvedOrgVoiceConfig(org.orgId) : null);
 
     if (!model) {
-        return processVoiceWithKeywords(speechInput, callerInfo, collected);
+        return processVoiceWithKeywords(speechInput, callerInfo, collected, resolved, sessionStatus);
     }
 
     try {
-        const companyName = org?.orgName || "DispatchBox";
+        const companyName = resolved?.companyName || org?.orgName || "DispatchBox";
         const callerContext = callerInfo
             ? `Known caller: ${callerInfo.name} (phone: ${callerInfo.phone}). ${callerInfo.recentJobs.length} recent jobs.${callerInfo.recentJobs.length > 0 ? ` Latest: "${callerInfo.recentJobs[0].description}" - ${callerInfo.recentJobs[0].status}.` : ''}`
             : "Caller is not yet in our system.";
@@ -1420,100 +1834,54 @@ async function processVoiceWithAI(
         // Build transcript history for context
         const historyStr = transcript.slice(-10).map(t => `${t.role === 'caller' ? 'CALLER' : 'YOU'}: ${t.text}`).join('\n');
 
-        // Show what we've collected so far
-        const col = collected || {};
+        // Show what we've collected so far (shallow clone so we never mutate caller's session object unexpectedly)
+        const col = { ...(collected || {}) };
         // For known callers, auto-fill address from their customer record
         // Apply garbled-name check — STT artifacts like "Which Is" shouldn't count as known
         const GARBLED_NAMES = /^(which is|which|what is|that is|this is|who is|how is|it is|there is|here is|let me|tell me|give me|help me)$/i;
         const isKnownCaller = callerInfo && callerInfo.name !== 'Unknown Caller' && !GARBLED_NAMES.test(callerInfo.name.trim());
         const knownAddress = callerInfo?.address || '';
+        const effectiveKnownAddress = col._addressRejected ? '' : knownAddress;
+        const knownEmail = callerInfo?.email || '';
         // Determine if this is a quote request — affects which fields are required
-        const isQuoteIntent = col._quoteIntent || /quote/i.test(col.description || '') || 
+        const isQuoteIntent = col._quoteIntent || col.intent === 'quote_request' || /quote/i.test(col.description || '') || 
             transcript.some((t: any) => /quote|estimate|price/i.test(t.text || ''));
         const availabilityDisplay = isQuoteIntent 
             ? (col.availability || 'N/A (not needed for quotes - DO NOT ASK)')
             : (col.availability || 'NOT YET');
         const collectedStr = [
+            `Intent: ${col.intent || 'NOT YET CLARIFIED (ask whether they want a quote or to schedule service if unclear)'}`,
             `Name: ${col.name || (isKnownCaller ? callerInfo!.name + ' (from caller ID)' : 'NOT YET')}`,
             `Issue/Description: ${col.description || 'NOT YET'}`,
-            `Address: ${col.address || (knownAddress ? knownAddress + ' (on file)' : 'NOT YET')}`,
-            `Email: ${col.email || 'NOT YET'}`,
+            `Address: ${col.address || (effectiveKnownAddress ? effectiveKnownAddress + ' (on file)' : 'NOT YET')}`,
+            `Email: ${col.email || (knownEmail ? knownEmail + ' (on file — if email delivery is requested, ask to confirm before sending)' : 'NOT YET')}`,
             `Contact Preference: ${col.contactPreference || 'NOT YET'}`,
             `Availability: ${availabilityDisplay}`,
             `Urgency: ${col.urgency || 'NOT YET'}`
         ].join('\n');
 
-        // Auto-fill known caller fields into collected so we don't re-ask
+        // Auto-fill known caller fields into prompt context only (never silently pre-fill email without asking)
         if (isKnownCaller && !col.name) col.name = callerInfo!.name;
-        if (knownAddress && !col.address) col.address = knownAddress;
+        if (effectiveKnownAddress && !col.address) col.address = effectiveKnownAddress;
 
         // Address instructions depend on whether caller is known
-        const spokenAddress = knownAddress ? expandAddressForSpeech(knownAddress) : '';
-        const addressInstructions = isKnownCaller && knownAddress
+        const spokenAddress = effectiveKnownAddress ? expandAddressForSpeech(effectiveKnownAddress) : '';
+        const addressInstructions = isKnownCaller && effectiveKnownAddress
             ? (isQuoteIntent
                 ? `The caller is a KNOWN CUSTOMER with address "${spokenAddress}" on file. Once you have a specific and verified description of the work, you MUST confirm the service address by asking: "I have your address as ${spokenAddress} on file — is that where the work will be done, or is it a different location?" and set the "action" to "confirm_address". Do NOT skip this step.`
                 : `The caller is a KNOWN CUSTOMER with address "${spokenAddress}" on file. Once you have a specific and verified description of the work, confirm by asking: "I have your address as ${spokenAddress} on file — is that where the work will be done, or is it a different location?" and set the "action" to "confirm_address".`)
             : `For the address: You MUST ask the customer for their full service address once the description of the work is specific and verified.`;
 
-        // Load the org's knowledge base (FAQs, services, hours) if available
-        const knowledge = org?.orgId ? await loadOrgKnowledge(org.orgId) : null;
-
-        // Load the AI Voice Profile if available (cached in-memory)
-        let profileConfig = null;
-        if (org?.aiVoiceProfileId) {
-            const cachedProfile = voiceProfileCache.get(org.aiVoiceProfileId);
-            if (cachedProfile && (Date.now() - cachedProfile.ts) < PROFILE_CACHE_TTL) {
-                profileConfig = cachedProfile.data;
-            } else {
-                try {
-                    const profileDoc = await db.collection('ai_voice_profiles').doc(org.aiVoiceProfileId).get();
-                    if (profileDoc.exists) {
-                        profileConfig = profileDoc.data();
-                        voiceProfileCache.set(org.aiVoiceProfileId, { data: profileConfig, ts: Date.now() });
-                    }
-                } catch (e) {
-                    console.warn("[Voice] Error loading voice profile:", (e as Error).message);
-                }
-            }
-        }
-
-        // Build knowledge base section for the prompt
-        let knowledgeSection = '';
-        if (knowledge) {
-            if (knowledge.faqs.length > 0) {
-                knowledgeSection += '\n## Business Q&A Knowledge Base\nUse these answers when a caller asks a related question:\n';
-                for (const faq of knowledge.faqs) {
-                    if (faq.question && faq.answer) {
-                        knowledgeSection += `Q: ${faq.question}\nA: ${faq.answer}\n\n`;
-                    }
-                }
-            }
-            if (knowledge.services.length > 0) {
-                knowledgeSection += '\n## Our Services\n';
-                for (const svc of knowledge.services) {
-                    knowledgeSection += `- ${svc.name}: ${svc.description}`;
-                    if (svc.priceRange) knowledgeSection += ` (${svc.priceRange})`;
-                    knowledgeSection += '\n';
-                }
-            }
-            if (knowledge.businessHours) {
-                knowledgeSection += `\n## Business Hours\n${knowledge.businessHours}\n`;
-            }
-            if (knowledge.serviceArea) {
-                knowledgeSection += `\n## Service Area\n${knowledge.serviceArea}\n`;
-            }
-            if (knowledge.specialInstructions) {
-                knowledgeSection += `\n## Special Instructions\n${knowledge.specialInstructions}\n`;
-            }
-        }
+        // Build unified business training, workflows, FAQs, and voice profile intake section
+        const knowledgeSection = resolved ? buildKnowledgeAndWorkflowPromptSection(resolved) : '';
 
         let fallbackInstructions = `4. RETRIES & ALTERNATE COMMUNICATION: If you have to ask for the SAME piece of information more than twice because the caller's answer is unclear, DO NOT keep asking. Instead, switch to an alternate method: "I'm having a little trouble getting that. Would you prefer to text or email us about this instead?" If they agree, say "Great, please text or email us at our main number and we'll get right back to you. Have a great day!" and select "end_call".`;
-        if (profileConfig?.collection?.enableFallbackCommunication === false) {
+        if (resolved?.enableFallbackCommunication === false) {
             fallbackInstructions = `4. RETRIES: If you have to ask for the SAME piece of information more than twice because the caller's answer is unclear, politely ask one more time. DO NOT offer to switch to text or email.`;
         }
 
         let confirmationInstructions = `8. ONLY confirm ONCE. When you do the final recap, end with "Is there anything else that I can help you with?". Do NOT ask "does that sound right?"`;
-        if (profileConfig?.collection?.requireConfirmation === true) {
+        if (resolved?.requireConfirmation === true) {
             confirmationInstructions = `8. CONFIRMATION REQUIRED: After collecting a piece of information, ALWAYS repeat it back to the caller to confirm it is correct before moving on. When you do the final recap, you MUST ask "Does that all sound correct?" and wait for their confirmation.`;
         }
 
@@ -1546,15 +1914,15 @@ ${collectedStr}
    - "name": caller's full name
    - "description": the SPECIFIC issue or service needed (e.g. "shower head replacement", "leaking faucet", "clogged drain"). Generic, brief, or incomplete phrases (such as "service call", "appointment", "replace", "fix it", "replace to") are NOT valid descriptions. You MUST ask the caller to clarify or specify exactly what work is being requested (e.g., "What is it that you want to replace?").
    - "address": the street address for the service
-   - "email": caller's email address if they provide one. If they spell it out slowly (e.g. "R i c h at a o l dot com"), carefully reassemble the letters into a valid email.
+   - "email": caller's email address if they provide one. If they spell it out slowly (e.g. "R i c h at a o l dot com"), carefully reassemble the letters into a valid email and read back/confirm the email address clearly in your recap.
    - "contactPreference": how they want to be contacted: "call", "text", or "email"
    - "availability": days and times that work for them (e.g. "Mondays and Wednesdays between 12 and 4", "Tuesday afternoon")
    - "urgency": "emergency" or "normal" (infer from tone/words like "flooding", "no heat", "ASAP", do NOT ask directly)
 2. ${addressInstructions}
-3. COLLECTION ORDER - follow this flow STRICTLY:
-   a. When the caller says they want service, a quote, or similar -> acknowledge it, then ask for their name: "Sure thing! Can I get your name?"
-   b. After getting the name -> briefly confirm it, then ask what the problem is: "Thanks, [Name]! What's going on that you need help with?" (If the caller already stated the issue, but it is brief, generic, or incomplete, you MUST ask clarifying questions to get a specific description of the work being requested, e.g. "What specifically are we replacing today?").
-   c. After getting the issue -> verify the work request by briefly repeating it back (e.g., "Got it, a shower head replacement. What's the address for the service?" or "Got it, a shower head replacement. I have your address as..."). You MUST verify/confirm the work request before asking for or confirming the address.
+3. COLLECTION ORDER - follow this flow STRICTLY (incorporating any custom Call Workflows or Voice Profile questions above, and using ONLY the company's actual Industry & Services above):
+   a. If it is not yet clear whether the caller wants to SCHEDULE SERVICE, GET A QUOTE, CHANGE AN APPOINTMENT, or ASK A QUESTION -> clarify politely first (for example: "I'd be happy to help! Would you like to get a quote, schedule a service, or ask a question?"), or if they stated a problem without saying quote vs. schedule, clarify "Would you like to get a quote for that, or schedule a technician to come out?". Once clear, check "Info Collected": ONLY ask for their name ("Sure thing! Can I get your name?") if Name is "NOT YET". If Name is already known from caller ID, do NOT re-ask for their name — greet them briefly or move directly to asking what service/issue they need help with (unless you already know it).
+   b. If Name is known OR after getting the name -> ask what the problem or service needed is: "What can we help you with today?" (If the caller already stated the issue, but it is brief, generic, or incomplete, ask a clarifying question to get a specific description of the work requested).
+   c. After getting the issue -> verify the work request by briefly repeating it back (e.g., "Got it, running 3 ethernet cable lines. What's the address for the service?" or "Got it, running 3 ethernet cable lines. I have your address as..."). You MUST verify/confirm the work request before asking for or confirming the address.
    d. After getting the address -> briefly confirm it, then ask for contact preference: "[Address], understood. What's the best way to reach you, by call, text, or email?"
    e. After getting contact info -> briefly confirm it.
        *** ABSOLUTE RULE ***: If intent is "quote_request", you MUST NOT ask for availability or scheduling. NEVER say "What days and times work best for you?" for a quote. Go DIRECTLY to the recap and use "create_ticket".
@@ -1587,7 +1955,18 @@ Respond ONLY with valid JSON:
 }`;
 
         const geminiStart = Date.now();
-        const result: any = await withTimeout(model.generateContent(prompt), GEMINI_TIMEOUT_MS, 'Gemini');
+        const result: any = await withTimeout(
+            model.generateContent({
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: {
+                    temperature: 0.35,
+                    maxOutputTokens: 400,
+                    responseMimeType: 'application/json',
+                },
+            }),
+            GEMINI_TIMEOUT_MS,
+            'Gemini'
+        );
         console.log(`[Voice] Gemini responded in ${Date.now() - geminiStart}ms`);
         const responseText = result.response.text().trim();
 
@@ -1608,16 +1987,32 @@ Respond ONLY with valid JSON:
 
     } catch (error) {
         console.error("[Voice] AI processing error:", (error as Error).message);
-        return processVoiceWithKeywords(speechInput, callerInfo, collected);
+        return processVoiceWithKeywords(speechInput, callerInfo, collected, resolved, sessionStatus);
     }
 }
 
 function processVoiceWithKeywords(
     speechInput: string,
     callerInfo: CallerContext | null,
-    collected: Record<string, any> = {}
+    collected: Record<string, any> = {},
+    resolvedConfig: ResolvedVoiceSettings | null = null,
+    sessionStatus: string = 'active'
 ): AIVoiceResponse {
     const lower = speechInput.toLowerCase();
+
+    if (resolvedConfig?.businessHours && /\b(hours|open|close)\b/i.test(lower)) {
+        return {
+            message: `Our business hours are ${resolvedConfig.businessHours}. Is there anything else I can help you with?`,
+            action: 'answer_question'
+        };
+    }
+
+    if (sessionStatus === 'completed') {
+        return {
+            message: "I'm happy to help with any questions or transfer you to our team. What else can I help you with today?",
+            action: 'answer_question'
+        };
+    }
 
     // Status check keywords
     if (lower.includes("status") || lower.includes("update") || lower.includes("check on") || lower.includes("where is") || lower.includes("my job")) {
@@ -1697,7 +2092,7 @@ function processVoiceWithKeywords(
 
         if (!hasContactPref) {
             return {
-                message: "What is the best way to reach you — call, text, or email?",
+                message: "What is the best way to reach you, by call, text, or email?",
                 action: 'continue',
                 collectedFields: {}
             };
@@ -1731,49 +2126,85 @@ interface CallerContext {
     name: string;
     phone: string;
     address?: string;
+    email?: string;
     customerId?: string;
     recentJobs: { id: string; description: string; status: string }[];
 }
 
-async function getCallerContext(phone: string): Promise<CallerContext | null> {
+const PLACEHOLDER_CUSTOMER_NAMES = /^(unknown caller|unknown sms user|new customer|it'?s john)$/i;
+
+function pickBestCustomerDoc(docs: FirebaseFirestore.QueryDocumentSnapshot[], orgId?: string): FirebaseFirestore.QueryDocumentSnapshot | null {
+    const orgCustomers = docs.filter((doc) => {
+        if (!orgId) return true;
+        const d = doc.data();
+        return d.org_id === orgId || d.organizationId === orgId;
+    });
+    if (orgCustomers.length === 0) return null;
+
+    orgCustomers.sort((a, b) => {
+        const scoreDoc = (d: any) => {
+            let s = 0;
+            if (d.type === "CUSTOMER") s += 100;
+            if (d.name && !PLACEHOLDER_CUSTOMER_NAMES.test(String(d.name).trim())) s += 50;
+            if (d.address) s += 10;
+            if (d.email) s += 5;
+            const ts = d.updatedAt?.toDate ? d.updatedAt.toDate().getTime() : (d.createdAt?.toDate ? d.createdAt.toDate().getTime() : 0);
+            return s * 1e13 + ts;
+        };
+        return scoreDoc(b.data()) - scoreDoc(a.data());
+    });
+    return orgCustomers[0];
+}
+
+async function fetchRawCallerRecords(phone: string): Promise<{
+    customersDocs: FirebaseFirestore.QueryDocumentSnapshot[];
+    jobsDocs: FirebaseFirestore.QueryDocumentSnapshot[];
+} | null> {
     if (!phone) return null;
-
     try {
-        // Search customers by phone
-        const customersSnap = await db.collection("customers")
-            .where("phone", "==", phone)
-            .limit(1)
-            .get();
-
-        let customerName = "Unknown Caller";
-        let customerId = "";
-
-        let customerAddress = '';
-        if (!customersSnap.empty) {
-            const customerData = customersSnap.docs[0].data();
-            customerName = customerData.name || "Unknown Caller";
-            customerId = customersSnap.docs[0].id;
-            customerAddress = customerData.address || '';
-        }
-
-        // Search for recent jobs
-        const jobsSnap = await db.collection("jobs")
-            .where("customer.phone", "==", phone)
-            .orderBy("createdAt", "desc")
-            .limit(3)
-            .get();
-
-        const recentJobs = jobsSnap.docs.map(doc => ({
-            id: doc.id,
-            description: doc.data().request?.description || doc.data().description || "Service request",
-            status: doc.data().status || "pending"
-        }));
-
-        return { name: customerName, phone, address: customerAddress, customerId, recentJobs };
+        const [customersSnap, jobsSnap] = await Promise.all([
+            db.collection("customers").where("phone", "==", phone).limit(20).get(),
+            db.collection("jobs").where("customer.phone", "==", phone).orderBy("createdAt", "desc").limit(15).get(),
+        ]);
+        return { customersDocs: customersSnap.docs, jobsDocs: jobsSnap.docs };
     } catch (error) {
-        console.warn("[Voice] Error getting caller context:", (error as Error).message);
+        console.warn("[Voice] Error prefetching caller records:", (error as Error).message);
         return null;
     }
+}
+
+function resolveCallerContextFromSnaps(
+    phone: string,
+    orgId: string | undefined,
+    customersDocs: FirebaseFirestore.QueryDocumentSnapshot[],
+    jobsDocs: FirebaseFirestore.QueryDocumentSnapshot[]
+): CallerContext {
+    const bestCustomer = pickBestCustomerDoc(customersDocs, orgId);
+    const customerData = bestCustomer?.data();
+    const customerName = customerData?.name || "Unknown Caller";
+    const customerId = bestCustomer?.id || "";
+    const customerAddress = customerData?.address || '';
+    const customerEmail = customerData?.email || '';
+
+    const orgJobs = jobsDocs.filter((doc) => {
+        if (!orgId) return true;
+        const d = doc.data();
+        return d.org_id === orgId || d.organizationId === orgId;
+    }).slice(0, 3);
+
+    const recentJobs = orgJobs.map(doc => ({
+        id: doc.id,
+        description: doc.data().request?.description || doc.data().description || "Service request",
+        status: doc.data().status || "pending"
+    }));
+
+    return { name: customerName, phone, address: customerAddress, email: customerEmail, customerId, recentJobs };
+}
+
+async function getCallerContext(phone: string, orgId?: string): Promise<CallerContext | null> {
+    const raw = await fetchRawCallerRecords(phone);
+    if (!raw) return null;
+    return resolveCallerContextFromSnaps(phone, orgId, raw.customersDocs, raw.jobsDocs);
 }
 
 async function createTicketFromVoice(
@@ -1797,45 +2228,32 @@ async function createTicketFromVoice(
         availability ? `Availability: ${availability}` : null
     ].filter(Boolean).join('\n');
 
-    // Find or create customer
-    // Note: The codebase has both "org_id" and "organizationId" conventions.
-    // Try org_id first (newer convention), fall back to organizationId, then phone-only.
+    // Find or create customer (ranked by org match + CUSTOMER > LEAD)
     const customersRef = db.collection("customers");
-    let snapshot;
-    if (orgId) {
-        // Try org_id first (newer records)
-        snapshot = await customersRef.where("phone", "==", phone).where("org_id", "==", orgId).limit(1).get();
-        if (snapshot.empty) {
-            // Fall back to organizationId (older records)
-            snapshot = await customersRef.where("phone", "==", phone).where("organizationId", "==", orgId).limit(1).get();
-        }
-    }
-    if (!snapshot || snapshot.empty) {
-        // Last resort: phone-only lookup
-        snapshot = await customersRef.where("phone", "==", phone).limit(1).get();
-    }
+    const phoneMatches = await customersRef.where("phone", "==", phone).limit(20).get();
+    const matchedDoc = pickBestCustomerDoc(phoneMatches.docs, orgId) || (!orgId && !phoneMatches.empty ? phoneMatches.docs[0] : null);
 
     let customerRef;
     let customerName = callerName;
     let customerId: string | null = null;
 
-    if (!snapshot.empty) {
-        customerRef = snapshot.docs[0].ref;
-        customerName = snapshot.docs[0].data().name || callerName;
-        customerId = snapshot.docs[0].id;
-        // Update name if we learned it from the call and it was "Unknown"
+    if (matchedDoc) {
+        customerRef = matchedDoc.ref;
+        customerName = matchedDoc.data().name || callerName;
+        customerId = matchedDoc.id;
+        // Update name/email/address if we learned them cleanly from the call
         const updates: any = {};
-        const currentName = snapshot.docs[0].data().name;
+        const currentName = matchedDoc.data().name;
         if (callerName !== "Unknown Caller" && (!currentName || currentName === "Unknown Caller" || currentName === "New Customer" || currentName === phone)) {
             updates.name = callerName;
             customerName = callerName;
         }
         // Update email if we collected one and customer doesn't have one
-        if (email && !snapshot.docs[0].data().email) {
+        if (email && !matchedDoc.data().email) {
             updates.email = email;
         }
         // Update address if we collected one and customer doesn't have one
-        if (address && !snapshot.docs[0].data().address) {
+        if (address && !matchedDoc.data().address) {
             updates.address = address;
         }
         if (Object.keys(updates).length > 0) {
@@ -1940,7 +2358,7 @@ async function createTicketFromVoice(
                 autoCreateJobAndQuote(orgId, ticketRef.id, {
                     customerName,
                     customerPhone: phone,
-                    customerEmail: "",
+                    customerEmail: email || "",
                     address,
                     description: richDescription,
                     urgency,
@@ -2090,7 +2508,7 @@ async function createTicketFromVoice(
  * Raw & must be &amp; inside XML attribute values.
  * noSpeechCount (nsc) tracks consecutive no-speech events for retry logic.
  */
-function buildGatherAction(sessionId: string, from: string, to: string, turn: number, noSpeechCount: number = 0, absolute: boolean = false): string {
+function buildGatherAction(sessionId: string, from: string, to: string, turn: number, noSpeechCount: number = 0, absolute: boolean = true): string {
     // Build the URL then escape & for XML attribute context
     const base = absolute ? WEBHOOK_BASE_URL : '';
     const url = `${base}/handleVoiceGather?session=${encodeURIComponent(sessionId)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&turn=${turn}&nsc=${noSpeechCount}`;

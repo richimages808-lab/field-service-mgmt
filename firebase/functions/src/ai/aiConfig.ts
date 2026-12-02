@@ -180,15 +180,19 @@ async function generateViaVertexAI(
     ];
 
     let lastError: Error | null = null;
-    for (const modelName of modelsToTry) {
-        const cleanModel = modelName.replace(/^models\//, '');
+    for (let i = 0; i < modelsToTry.length; i++) {
+        const cleanModel = modelsToTry[i].replace(/^models\//, '');
+        const hasFallbackRemaining = i < modelsToTry.length - 1;
         const url = `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/${cleanModel}:generateContent`;
 
         const isFlash = cleanModel.includes('flash');
+        const thinkingCfg = cleanModel.includes('gemini-3-flash-preview')
+            ? { thinkingLevel: 'MINIMAL' }
+            : (isFlash ? { thinkingBudget: 0 } : undefined);
         const body: any = {
             contents: payload.contents,
             generationConfig: {
-                ...(isFlash ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+                ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
                 ...(payload.generationConfig || {}),
             },
         };
@@ -199,26 +203,41 @@ async function generateViaVertexAI(
             body.tools = payload.tools;
         }
 
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(body),
-        });
+        const controller = new AbortController();
+        const attemptTimeoutMs = hasFallbackRemaining ? 5000 : 8000;
+        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(body),
+                signal: controller.signal,
+            });
+            clearTimeout(timer);
 
-        if (res.ok) {
-            const data = await res.json();
-            return wrapVertexResponse(data);
-        }
+            if (res.ok) {
+                const data = await res.json();
+                return wrapVertexResponse(data);
+            }
 
-        const errData = await res.json().catch(() => ({}));
-        const errMsg = errData?.error?.message || `HTTP ${res.status}`;
-        lastError = new Error(`[VertexAI ${cleanModel}]: ${errMsg}`);
-        // If 404 (model not found in region), try next model in fallback chain
-        if (res.status !== 404 && res.status !== 429 && res.status !== 503) {
-            break;
+            const errData = await res.json().catch(() => ({}));
+            const errMsg = errData?.error?.message || `HTTP ${res.status}`;
+            lastError = new Error(`[VertexAI ${cleanModel}]: ${errMsg}`);
+            // If 404 / 429 / 503 / 500, try next model in fallback chain
+            if (res.status !== 404 && res.status !== 429 && res.status !== 503 && res.status !== 500) {
+                break;
+            }
+        } catch (fetchErr: any) {
+            clearTimeout(timer);
+            const reason = fetchErr?.name === 'AbortError'
+                ? `Timed out after ${attemptTimeoutMs}ms`
+                : (fetchErr?.message || String(fetchErr));
+            lastError = new Error(`[VertexAI ${cleanModel}]: ${reason}`);
+            // On timeout / transient network error, fail over cleanly to next Flash model
+            continue;
         }
     }
 
@@ -243,9 +262,10 @@ export function getSyncFlashModel(preferredModel: string = DEFAULT_FLASH_MODEL, 
             try {
                 return await generateViaVertexAI(preferredModel, normalized);
             } catch (vertexErr) {
-                // Fallback to Google Generative AI SDK if a working GEMINI_API_KEY is configured
+                const msg = (vertexErr as Error)?.message || '';
+                // Only fall back to Google AI Studio SDK in local setups with no Vertex access token
                 const apiKey = getGeminiApiKey();
-                if (apiKey) {
+                if (apiKey && /No Vertex AI access token/.test(msg)) {
                     const sdkModel = genAI.getGenerativeModel({
                         model: preferredModel,
                         ...(defaultGenerationConfig ? { generationConfig: defaultGenerationConfig } : {}),

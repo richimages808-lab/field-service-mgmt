@@ -55,7 +55,7 @@ const DEFAULT_CONFIG: AgentConfig = {
     businessHours: '',
     serviceArea: '',
     specialInstructions: '',
-    voiceId: 'elliot',
+    voiceId: 'shimmer',
     workflows: [],
     forwardingPhoneNumber: '',
     autoFollowUp: 'none',
@@ -77,6 +77,7 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
     const [voices, setVoices] = useState<VoiceOption[]>([]);
     const [aiVoiceProfiles, setAiVoiceProfiles] = useState<any[]>([]);
     const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+    const [originalProfileId, setOriginalProfileId] = useState<string>('');
     const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -89,7 +90,9 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
 
     const orgId = (user as any)?.org_id || (user as any)?.orgId || (user as any)?.organizationId || user?.uid || '';
 
-    const hasUnsavedChanges = JSON.stringify(config) !== JSON.stringify(originalConfig);
+    const hasUnsavedChanges =
+        JSON.stringify(config) !== JSON.stringify(originalConfig) ||
+        selectedProfileId !== originalProfileId;
 
     // ============================================================
     // DATA LOADING
@@ -110,15 +113,16 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
             setVoices(voicesData);
 
             setAiVoiceProfiles(profilesSnap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-            
-            if (!orgDocSnap.empty) {
-                setSelectedProfileId(orgDocSnap.docs[0].data().aiVoiceProfileId || '');
-            }
 
-            if (configData && configData.vapiAssistantId) {
+            const orgData = !orgDocSnap.empty ? orgDocSnap.docs[0].data() : null;
+            const loadedProfileId = orgData?.aiVoiceProfileId || '';
+            setSelectedProfileId(loadedProfileId);
+            setOriginalProfileId(loadedProfileId);
+
+            if (configData && (configData.businessName || configData.vapiAssistantId || configData.status === 'active' || (Array.isArray(configData.workflows) && configData.workflows.length > 0))) {
                 const loadedConfig: AgentConfig = {
-                    vapiAssistantId: configData.vapiAssistantId,
-                    businessName: configData.businessName || '',
+                    vapiAssistantId: configData.vapiAssistantId || '',
+                    businessName: configData.businessName || orgData?.settings?.businessName || orgData?.businessName || orgData?.name || '',
                     businessDescription: configData.businessDescription || '',
                     greeting: configData.greeting || '',
                     services: configData.services || [],
@@ -126,15 +130,36 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
                     businessHours: configData.businessHours || '',
                     serviceArea: configData.serviceArea || '',
                     specialInstructions: configData.specialInstructions || '',
-                    voiceId: configData.voiceId || 'elliot',
-                    status: configData.status,
+                    voiceId: configData.voiceId || 'shimmer',
+                    status: configData.status || 'active',
                     workflows: configData.workflows || [],
-                    forwardingPhoneNumber: configData.forwardingPhoneNumber || '',
+                    forwardingPhoneNumber: configData.forwardingPhoneNumber || orgData?.callForwardNumber || '',
                     autoFollowUp: configData.autoFollowUp || 'none'
                 };
                 setConfig(loadedConfig);
                 setOriginalConfig(loadedConfig);
                 setHasAgent(true);
+            } else if (orgData) {
+                const prefilledName = orgData.settings?.businessName || orgData.businessName || orgData.name || '';
+                const prefilledAreas = Array.isArray(orgData.settings?.serviceAreas)
+                    ? orgData.settings.serviceAreas.join(', ')
+                    : '';
+                const prefilledServices = Array.isArray(orgData.settings?.servicesOffered)
+                    ? orgData.settings.servicesOffered
+                        .filter((s: any) => s && s.active !== false && s.name)
+                        .map((s: any) => ({
+                            name: s.name,
+                            description: s.description || s.name,
+                            priceRange: s.unit_price ? `$${s.unit_price}` : ''
+                        }))
+                    : [];
+                setConfig(prev => ({
+                    ...prev,
+                    businessName: prev.businessName || prefilledName,
+                    serviceArea: prev.serviceArea || prefilledAreas,
+                    services: prev.services.length > 0 ? prev.services : prefilledServices,
+                    forwardingPhoneNumber: prev.forwardingPhoneNumber || orgData.callForwardNumber || '',
+                }));
             }
         } catch (error) {
             console.error('Error loading agent config:', error);
@@ -245,6 +270,7 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
             await updateDoc(doc(db, 'organizations', orgId), { aiVoiceProfileId: selectedProfileId || null });
             toast.success('AI phone agent updated! ✨');
             setOriginalConfig({ ...config });
+            setOriginalProfileId(selectedProfileId);
         } catch (error: any) {
             console.error('Error saving:', error);
             toast.error(error.message || 'Failed to save changes');
@@ -352,12 +378,9 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
                                     </div>
                                 </div>
                             </div>
-                            {hasAgent && (hasUnsavedChanges || selectedProfileId !== (config as any)?._tempProfileId) && (
+                            {hasAgent && hasUnsavedChanges && (
                                 <button
-                                    onClick={() => {
-                                        (config as any)._tempProfileId = selectedProfileId;
-                                        handleSave();
-                                    }}
+                                    onClick={handleSave}
                                     disabled={saving}
                                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-violet-600 to-amber-600 text-white rounded-xl font-semibold shadow-lg shadow-violet-200/50 hover:shadow-xl transition-all disabled:opacity-50"
                                     id="save-agent-btn"
@@ -371,17 +394,14 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
                 </div>
             )}
 
-            {isEmbedded && hasAgent && (hasUnsavedChanges || selectedProfileId !== (config as any)?._tempProfileId) && (
+            {isEmbedded && hasAgent && hasUnsavedChanges && (
                 <div className="flex items-center justify-between p-4 bg-amber-50 border border-amber-200 rounded-xl">
                     <div className="flex items-center gap-2 text-amber-800 text-sm font-medium">
                         <AlertCircle className="w-4 h-4 text-amber-600" />
                         You have unsaved changes to your AI Voice Agent configuration.
                     </div>
                     <button
-                        onClick={() => {
-                            (config as any)._tempProfileId = selectedProfileId;
-                            handleSave();
-                        }}
+                        onClick={handleSave}
                         disabled={saving}
                         className="inline-flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-violet-600 to-indigo-600 text-white rounded-lg text-sm font-semibold shadow hover:opacity-90 transition-all disabled:opacity-50"
                     >

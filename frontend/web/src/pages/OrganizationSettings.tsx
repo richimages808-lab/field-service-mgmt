@@ -921,6 +921,102 @@ export const OrganizationSettings: React.FC = () => {
                 }
             }
 
+            // Sync company profile changes into AI Phone Agent config (org_vapi_config)
+            if (organization?.id) {
+                try {
+                    const { getDoc: fsGetDoc, setDoc: fsSetDoc } = await import('firebase/firestore');
+                    const vapiRef = doc(db, 'org_vapi_config', organization.id);
+                    const vapiSnap = await fsGetDoc(vapiRef);
+                    const syncedName = (settings.businessName || settings.name || '').trim();
+                    const syncedArea = (settings.serviceAreas || []).filter(Boolean).join(', ');
+                    const fmtHour = (h: number) => {
+                        const hr = h % 12 === 0 ? 12 : h % 12;
+                        return `${hr}:00 ${h >= 12 ? 'p.m.' : 'a.m.'}`;
+                    };
+                    const syncedHours = `Mon-Fri ${fmtHour(settings.operatingHoursStart)} to ${fmtHour(settings.operatingHoursEnd)}`;
+                    const syncedServices = (settings.servicesOffered || [])
+                        .filter(s => s.active !== false && s.name?.trim())
+                        .map(s => ({
+                            name: s.name.trim(),
+                            description: (s.description || s.name).trim(),
+                            priceRange: s.unit_price ? `$${s.unit_price}` : ''
+                        }));
+
+                    if (!vapiSnap.exists()) {
+                        await fsSetDoc(vapiRef, {
+                            businessName: syncedName,
+                            businessDescription: '',
+                            greeting: `Thank you for calling ${syncedName || 'our company'}. How can I help you today? For example, I can schedule a service, get you a quote, change an appointment, or answer a question.`,
+                            services: syncedServices,
+                            faqs: [],
+                            businessHours: syncedHours,
+                            serviceArea: syncedArea,
+                            specialInstructions: '',
+                            voiceId: 'shimmer',
+                            workflows: [
+                                {
+                                    id: 'default-request-quote',
+                                    intent: 'Requesting quote',
+                                    instructions: 'Ask for caller name, specific work needed, full service address, and preferred contact method (call, text, or email). Do NOT ask for availability on quote calls. Recap and let them know we will follow up with a quote.'
+                                },
+                                {
+                                    id: 'default-schedule-service',
+                                    intent: 'Schedule a service',
+                                    instructions: 'Ask for caller name, specific problem or service needed, full service address, preferred contact method, and best days/times for service. Recap all details and confirm someone will reach out to schedule.'
+                                },
+                                {
+                                    id: 'default-ask-question',
+                                    intent: 'Asking a question',
+                                    instructions: 'Answer directly using the business FAQs, hours, service area, and services catalog. If unknown, take their name and contact info for a callback.'
+                                }
+                            ],
+                            forwardingPhoneNumber: '',
+                            autoFollowUp: 'none',
+                            status: 'active',
+                            updatedAt: new Date().toISOString()
+                        });
+                    } else {
+                        const existingVapi = vapiSnap.data() || {};
+                        const prevOrgNames = [
+                            (organization.name || '').trim().toLowerCase(),
+                            ((organization as any).businessName || '').trim().toLowerCase(),
+                            ((organization as any).settings?.businessName || '').trim().toLowerCase(),
+                        ].filter(Boolean);
+                        const prevIndustry = String((organization as any).settings?.industry || (organization as any).industry || (organization as any).businessProfile || '').trim().toLowerCase();
+                        const nextIndustry = String(settings.industry || settings.businessType || '').trim().toLowerCase();
+                        const industryChanged = Boolean(nextIndustry && prevIndustry && nextIndustry !== prevIndustry);
+                        const existingNameLower = (existingVapi.businessName || '').trim().toLowerCase();
+                        const updates: Record<string, any> = {};
+
+                        if (syncedName && (!existingNameLower || prevOrgNames.includes(existingNameLower))) {
+                            updates.businessName = syncedName;
+                        }
+                        if (syncedArea && (industryChanged || !existingVapi.serviceArea)) {
+                            updates.serviceArea = syncedArea;
+                        }
+                        if (syncedHours && (industryChanged || !existingVapi.businessHours)) {
+                            updates.businessHours = syncedHours;
+                        }
+                        if (syncedServices.length > 0 && (industryChanged || !Array.isArray(existingVapi.services) || existingVapi.services.every((s: any) => !s?.name?.trim()))) {
+                            updates.services = syncedServices;
+                        }
+                        if (industryChanged) {
+                            const industryLabel = settings.industry || settings.businessType;
+                            const descLower = String(existingVapi.businessDescription || '').toLowerCase();
+                            if (!existingVapi.businessDescription || (prevIndustry && !descLower.includes(industryLabel.toLowerCase()))) {
+                                updates.businessDescription = `${syncedName || existingVapi.businessName || 'Our team'} provides ${industryLabel}${settings.businessType ? ` (${settings.businessType})` : ''} services.`;
+                            }
+                        }
+                        if (Object.keys(updates).length > 0) {
+                            updates.updatedAt = new Date().toISOString();
+                            await fsSetDoc(vapiRef, updates, { merge: true });
+                        }
+                    }
+                } catch (voiceSyncErr) {
+                    console.warn('[VoiceConfigSync] Non-fatal sync warning:', voiceSyncErr);
+                }
+            }
+
             // Automatically dismiss configuration highlight alert and clear URL param
             if (highlightParam) {
                 const newParams = new URLSearchParams(searchParams);

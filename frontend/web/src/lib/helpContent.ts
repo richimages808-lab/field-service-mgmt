@@ -83,17 +83,24 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 stepNumber: 2,
                 title: 'Automatic Q&A, Change Requests & Live Slot Booking',
                 description: 'During the call, Amy answers specific questions about line items and warranties, captures scope/price modification requests (routing the quote to Tech Review), and enforces parts/material lead times so appointments are only offered on or after the estimated date that all required parts will be in stock.',
-                screenshotUrl: '/help-screenshots/communications/ai-phone-agent.png',
+                screenshotUrl: '/help-screenshots/communications/ai-voice-agent.png',
                 tip: 'If a customer rejects the initial time options and asks for another day (e.g., "Neither work, how about Friday afternoon?"), Amy dynamically recomputes and reads Friday afternoon openings on the spot.'
             },
             {
                 stepNumber: 3,
+                title: 'Configure Company Details, Call Workflows & Voice Profile',
+                description: 'Open Settings > AI Voice Agent (/settings?tab=voice) to configure your Custom Greeting, Business Hours, Service Area, FAQs, Call Workflows (Quotes, Service Scheduling, Questions, Rescheduling), and AI Call Flow Profile (such as Standard Intake or Quick Quote). Live inbound calls run on Gemini 3.8 Flash using these settings, and any updates to your Company Profile, Industry, Services Catalog, Hours, or Service Areas automatically sync to the AI agent.',
+                screenshotUrl: '/help-screenshots/communications/ai-voice-settings.png',
+                tip: 'Click "Save Agent Settings" after editing workflows or FAQs; updates from Settings > Profile or Services Catalog propagate automatically.'
+            },
+            {
+                stepNumber: 4,
                 title: 'Inspect Verbatim Conversation Logs in Call History',
-                description: 'Navigate to Admin > AI Phone Agent > Call History (/admin/ai-phone-agent). Filter by "Quote & Schedule" or "Inbound", search by customer name or quote content, and click any call row to expand the full turn-by-turn dialogue between Amy and the customer.',
-                screenshotUrl: '/help-screenshots/communications/ai-phone-agent.png'
+                description: 'Navigate to Admin > AI Phone Agent > Call History (/admin/ai-phone-agent) or Settings > AI Voice Agent > Call History. Filter by "Quote & Schedule" or "Inbound", search by customer name or quote content, and click any call row to expand the full turn-by-turn dialogue between Amy and the customer.',
+                screenshotUrl: '/help-screenshots/communications/ai-voice-agent.png'
             }
         ],
-        lastUpdated: '2026-11-02',
+        lastUpdated: '2026-12-01',
         keywords: ['ai phone agent', 'quote callback', 'scheduling call', 'gemini 3.8 flash', 'call history', 'transcript', 'virtual call logs', 'amy', 'voice sessions']
     },
     {

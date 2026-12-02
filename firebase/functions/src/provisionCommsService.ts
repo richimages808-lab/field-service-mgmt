@@ -15,6 +15,7 @@ const twilio = require("twilio");
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const fetch = require("node-fetch");
 import { getLatestFlashModelName } from "./ai/aiConfig";
+import { deactivateDuplicatePhoneSubscriptions, ensureStarterOrgVoiceConfig } from "./twilio/voiceConfig";
 
 if (!admin.apps.length) {
     admin.initializeApp();
@@ -272,6 +273,9 @@ export const provisionCommunicationServices = functions
                     }
                 }
 
+                // Ensure no stale subscription doc for another org holds this same phone number
+                await deactivateDuplicatePhoneSubscriptions(db, phoneNumber, orgId);
+
                 // Save Twilio subscription to Firestore
                 await db.collection("org_texting_subscriptions").doc(orgId).set({
                     phoneNumber: phoneNumber,
@@ -375,10 +379,13 @@ export const provisionCommunicationServices = functions
         }
 
         // ============================================================
-        // STEP 3: VAPI — AI Voice Assistant
+        // STEP 3: AI VOICE AGENT CONFIG (Twilio + Gemini 3.8 Flash & optional Vapi)
         // ============================================================
+        // Always ensure org_vapi_config + aiVoiceProfileId are seeded for live Twilio+Gemini calls
+        await ensureStarterOrgVoiceConfig(db, orgId, orgDoc.data(), context.auth.uid);
+
         if (!request.skipVapi && plan.includesAiVoice) {
-            console.log(`[CommsProvisioning] Step 3: Vapi for org ${orgId}`);
+            console.log(`[CommsProvisioning] Step 3: Vapi optional sync for org ${orgId}`);
             try {
                 const greeting = `Thank you for calling ${businessDetails.businessName}. How can I help you today?`;
                 const systemPrompt = `You are a professional AI phone receptionist for ${businessDetails.businessName}. Be warm, helpful, and concise. Answer questions about the business, take messages, and help schedule service appointments. Keep responses to 1-3 sentences.`;
@@ -390,7 +397,7 @@ export const provisionCommunicationServices = functions
                         model: await getLatestFlashModelName(),
                         messages: [{ role: "system", content: systemPrompt }]
                     },
-                    voice: { provider: "openai", voiceId: "alloy" },
+                    voice: { provider: "openai", voiceId: "shimmer" },
                     firstMessage: greeting,
                     serverUrl: `${WEBHOOK_BASE_URL}/handleVapiWebhook`,
                     maxDurationSeconds: 600,
@@ -404,22 +411,18 @@ export const provisionCommunicationServices = functions
                 await db.collection("org_vapi_config").doc(orgId).set({
                     vapiAssistantId: assistant.id,
                     businessName: businessDetails.businessName,
-                    greeting,
-                    voiceId: "alloy",
+                    serviceArea: businessDetails.city ? `${businessDetails.city}${businessDetails.state ? `, ${businessDetails.state}` : ""}` : "",
                     status: "active",
-                    createdAt: now,
-                    updatedAt: now,
-                    createdBy: context.auth.uid
-                });
+                    updatedAt: now
+                }, { merge: true });
 
                 results.vapi = { success: true, assistantId: assistant.id };
             } catch (error) {
-                console.warn("[CommsProvisioning] Vapi error:", (error as Error).message);
-                results.vapi.error = (error as Error).message;
-                // Non-fatal: AI voice can be set up later
+                console.warn("[CommsProvisioning] Optional Vapi error (native Twilio+Gemini active):", (error as Error).message);
+                results.vapi = { success: true, error: (error as Error).message };
             }
         } else {
-            results.vapi = { success: true }; // Skipped or not included in plan
+            results.vapi = { success: true }; // Skipped external Vapi; Twilio+Gemini config seeded
         }
 
         // ============================================================
