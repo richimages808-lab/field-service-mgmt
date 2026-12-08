@@ -10,7 +10,28 @@ import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
-import type { OrgWorkflowSettings, TeamType, PartsRule, SchedulingMode } from '../types';
+import type {
+    OrgWorkflowSettings, TeamType, BillingMode, PartsRule, SchedulingMode,
+    AutomationLevel, PartialSchedulingStyle, OrgAutomationSettings,
+} from '../types';
+import {
+    resolveQuoteAutomation,
+    resolveJobAutomation,
+    resolveSchedulingAutomation,
+    resolveFollowUpAutomation,
+    resolveAutomationSettings,
+    buildAutomationUpdatePayload,
+} from './automationModes';
+
+export type { AutomationLevel, PartialSchedulingStyle, OrgAutomationSettings };
+export {
+    resolveQuoteAutomation,
+    resolveJobAutomation,
+    resolveSchedulingAutomation,
+    resolveFollowUpAutomation,
+    resolveAutomationSettings,
+    buildAutomationUpdatePayload,
+};
 
 export function defaultsForTeamType(teamType: TeamType): Omit<OrgWorkflowSettings, 'teamType' | 'configured'> {
     switch (teamType) {
@@ -55,7 +76,16 @@ export function resolveWorkflow(org: any): OrgWorkflowSettings {
     const d = defaultsForTeamType(teamType);
 
     let schedulingMode: SchedulingMode = saved.schedulingMode || d.schedulingMode;
-    if (!saved.schedulingMode && org?.autoCallbackEnabled === true) schedulingMode = 'customer_picks';
+    if (org?.automation?.scheduling === 'manual') {
+        schedulingMode = 'manual';
+    } else if (org?.automation?.scheduling === 'auto') {
+        schedulingMode = 'auto';
+    } else if (org?.automation?.scheduling === 'partial') {
+        const resolvedAuto = resolveAutomationSettings(org);
+        schedulingMode = resolvedAuto.partialSchedulingStyle === 'ai_proposes' ? 'auto' : 'customer_picks';
+    } else if (!saved.schedulingMode && org?.autoCallbackEnabled === true) {
+        schedulingMode = 'customer_picks';
+    }
 
     return {
         teamType,
@@ -79,16 +109,32 @@ export function resolveWorkflow(org: any): OrgWorkflowSettings {
  *   schedulingMode   → autoCallbackEnabled (customer picks a time by text/call)
  *   notifyCustomer…  → settings.jobScheduledNotification.enabled
  */
-export async function saveWorkflow(orgId: string, wf: OrgWorkflowSettings): Promise<void> {
+export async function saveWorkflow(
+    orgId: string,
+    wf: OrgWorkflowSettings,
+    options?: { syncSchedulingAutomation?: boolean }
+): Promise<void> {
     const legacyParts = wf.partsRule === 'block' ? 'in_stock_only'
         : wf.partsRule === 'warn' ? 'estimated_availability' : 'allow_all';
     const { configured: _c, ...toSave } = wf;
-    await updateDoc(doc(db, 'organizations', orgId), {
+    const schedAutomation: AutomationLevel = wf.schedulingMode === 'manual'
+        ? 'manual'
+        : wf.schedulingMode === 'customer_picks'
+            ? 'partial'
+            : 'auto';
+    const payload: Record<string, any> = {
         'settings.workflow': { ...toSave, teamType: wf.teamType, savedAt: new Date().toISOString() },
         materialSchedulingMode: legacyParts,
-        autoCallbackEnabled: wf.schedulingMode === 'customer_picks',
         'settings.jobScheduledNotification.enabled': wf.notifyCustomerOnSchedule,
-    });
+    };
+    if (options?.syncSchedulingAutomation !== false) {
+        payload.autoCallbackEnabled = wf.schedulingMode === 'customer_picks';
+        payload['automation.scheduling'] = schedAutomation;
+        if (wf.schedulingMode === 'customer_picks') {
+            payload['automation.partialSchedulingStyle'] = 'customer_picks';
+        }
+    }
+    await updateDoc(doc(db, 'organizations', orgId), payload);
 }
 
 // ── React hook (shared live subscription per org) ──
@@ -117,7 +163,7 @@ export function useOrgWorkflow(): { workflow: OrgWorkflowSettings; org: any; loa
     const orgId: string | undefined = user?.org_id;
 
     const subscribe = useCallback((cb: () => void) => {
-        if (!orgId) return () => {};
+        if (!orgId) return () => { };
         const e = getEntry(orgId);
         e.listeners.add(cb);
         return () => { e.listeners.delete(cb); };

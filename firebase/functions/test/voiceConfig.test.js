@@ -9,12 +9,19 @@ const {
     applyGreetingTemplate,
     buildDynamicSttHints,
     buildKnowledgeAndWorkflowPromptSection,
+    buildQuoteSmsBody,
     buildStarterVoiceConfig,
+    formatCustomerScopeOfWork,
+    isAutoQuoteDraftEnabled,
+    isFullQuoteAutomationEnabled,
     isLowConfidenceNoise,
     isTurn1LowConfidenceNoise,
+    normalizeCustomerBaseUrl,
     normalizeRequiredFields,
+    resolveOutboundSmsSender,
     resolveTwilioVoice,
     resolveVoiceAgentSettings,
+    shouldAutoSendQuote,
     syncOrgDetailsToVoiceConfig,
 } = require("../lib/twilio/voiceConfig");
 
@@ -192,4 +199,70 @@ test("voiceConfig: starter config and helpers work consistently", () => {
     assert.equal(applyGreetingTemplate("Hi from ((orgName))", "Test Co"), "Hi from Test Co");
     assert.deepEqual(normalizeRequiredFields(["First;Last;City"]), ["First", "Last", "City"]);
     assert.match(buildDynamicSttHints({ industry: "Low Voltage", services: [] }), /Cat6/);
+    assert.equal(resolveOutboundSmsSender({ requestedFrom: "+18084352635", orgHasDedicatedApprovedSms: false }), "+18085567141");
+    assert.equal(resolveOutboundSmsSender({ requestedFrom: "8084352635", orgHasDedicatedApprovedSms: true }), "+18084352635");
+    assert.equal(normalizeCustomerBaseUrl("https://maintenancemanager-c5533.web.app", false), "https://dispatch-box.com");
+    assert.equal(normalizeCustomerBaseUrl("https://maintenancemanager-c5533.firebaseapp.com/", false), "https://dispatch-box.com");
+    assert.equal(normalizeCustomerBaseUrl("https://dispatch-box-sb.web.app/", true), "https://dispatch-box-sb.web.app");
+    assert.equal(normalizeCustomerBaseUrl("http://localhost:5173/", false), "http://localhost:5173");
+    assert.equal(
+        buildQuoteSmsBody({ orgName: "HiTopPlumbers", quoteNumber: "Q-2026-9470", total: 737.96, quoteUrl: "https://dispatch-box.com/t/6XM7TESG", isRevision: true }),
+        "HiTopPlumbers: Your updated quote Q-2026-9470 for $737.96 is ready for review! View and approve it here: https://dispatch-box.com/t/6XM7TESG  Reply STOP to opt out."
+    );
+});
+
+test("voiceConfig: initial quote requests hold for dispatcher/tech review unless full automation is enabled", () => {
+    assert.equal(isFullQuoteAutomationEnabled(undefined), false);
+    assert.equal(isFullQuoteAutomationEnabled({ autoApproveScheduling: false }), false);
+    assert.equal(isFullQuoteAutomationEnabled({ autoApproveScheduling: true }), true);
+    assert.equal(isAutoQuoteDraftEnabled({ automation: { quotes: "manual" } }), false);
+    assert.equal(isFullQuoteAutomationEnabled({ automation: { quotes: "manual" }, autoApproveScheduling: true }), false);
+    assert.equal(isAutoQuoteDraftEnabled({ automation: { quotes: "partial" } }), true);
+    assert.equal(isFullQuoteAutomationEnabled({ automation: { quotes: "partial" } }), false);
+    assert.equal(isFullQuoteAutomationEnabled({ automation: { quotes: "auto" }, autoApproveScheduling: false }), true);
+
+    assert.equal(shouldAutoSendQuote({ fullAutoQuote: false, outOfScope: false }), false);
+    assert.equal(shouldAutoSendQuote({ fullAutoQuote: true, outOfScope: true }), false);
+    assert.equal(shouldAutoSendQuote({ fullAutoQuote: true, outOfScope: false }), true);
+
+    const defaultVoice = resolveVoiceAgentSettings({ orgId: "org-1", orgData: { name: "Demo", autoQuoteEnabled: true } });
+    assert.equal(defaultVoice.fullQuoteAutomation, false);
+
+    const autoVoice = resolveVoiceAgentSettings({
+        orgId: "org-1",
+        orgData: { name: "Demo", autoQuoteEnabled: true, autoApproveScheduling: true },
+    });
+    assert.equal(autoVoice.fullQuoteAutomation, true);
+});
+
+test("voiceConfig: formatCustomerScopeOfWork hides step-by-step tech instructions from customers", () => {
+    const detailedScope = [
+        "[Refined AI Estimate Iteration v2]",
+        "Category of Work: Low Voltage > Ethernet Drop",
+        "Assessment: The customer is requesting the installation of 2 new dedicated Ethernet drops routed from their desired room locations back to an existing network closet, where they will be terminated directly onto the existing patch panel.",
+        "",
+        "Proposed Work:",
+        "Step 1: Survey the cable path, Step 2: Cut drywall openings, Step 3: Run Cat6 cables and punch down.",
+        "",
+        "Customer Request: give me a quote for running 2 ethernet cables",
+        "",
+        "Safety Notes: Turn off nearby circuits if needed.",
+    ].join("\n");
+
+    const summary = formatCustomerScopeOfWork({ scopeOfWork: detailedScope });
+    assert.doesNotMatch(summary, /Step 1|Survey the cable path|Cut drywall|Proposed Work|Safety Notes|Category of Work|Refined AI Estimate/i);
+    assert.match(summary, /^Installation of 2 new dedicated Ethernet drops/);
+
+    assert.equal(
+        formatCustomerScopeOfWork({ customerScopeSummary: "Install two Cat6 Ethernet drops connected to your patch panel.", scopeOfWork: detailedScope }),
+        "Install two Cat6 Ethernet drops connected to your patch panel."
+    );
+    assert.equal(
+        formatCustomerScopeOfWork("Supply and install a 50-gallon water heater and verify operation."),
+        "Supply and install a 50-gallon water heater and verify operation."
+    );
+    assert.equal(
+        formatCustomerScopeOfWork("Proposed Work:\nStep 1: Pull toilet\nCustomer Request: Replace wax ring"),
+        "Replace wax ring"
+    );
 });

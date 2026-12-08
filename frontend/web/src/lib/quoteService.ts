@@ -50,6 +50,7 @@ export interface ApproveQuoteParams {
     signatureDataUrl: string;
     signerName: string;
     agreedToOverrun: boolean;
+    agreedToTerms?: boolean;
     ipAddress?: string;
     schedulingPreference?: 'email' | 'phone' | 'text';
     availabilityWindows?: Array<{
@@ -153,7 +154,7 @@ export async function createJobFromQuote(quote: Quote): Promise<string> {
  *     (office schedules / auto-book / customer picks a time)
  */
 export async function approveQuote(params: ApproveQuoteParams): Promise<void> {
-    const { quoteId, signatureDataUrl, signerName, agreedToOverrun, ipAddress, schedulingPreference, availabilityWindows, quoteData } = params;
+    const { quoteId, signatureDataUrl, signerName, agreedToOverrun, agreedToTerms, ipAddress, schedulingPreference, availabilityWindows, quoteData } = params;
 
     let quote: Quote;
     if (quoteData) {
@@ -184,6 +185,10 @@ export async function approveQuote(params: ApproveQuoteParams): Promise<void> {
         'overrunProtection.agreedAt': serverTimestamp(),
         updatedAt: serverTimestamp()
     };
+
+    if (typeof agreedToTerms === 'boolean') {
+        quoteUpdate['agreement.termsAgreed'] = agreedToTerms;
+    }
 
     if (availabilityWindows && availabilityWindows.length > 0) {
         quoteUpdate['agreement.availabilityWindows'] = availabilityWindows;
@@ -275,6 +280,15 @@ export interface SendQuoteParams {
  * - Updates job status to 'quote_pending'
  * - Logs communication for quote sent
  */
+export function getCustomerPortalBaseUrl(): string {
+    if (typeof window === 'undefined') return 'https://dispatch-box.com';
+    const host = window.location.hostname.toLowerCase();
+    if (host === 'maintenancemanager-c5533.web.app' || host === 'maintenancemanager-c5533.firebaseapp.com') {
+        return 'https://dispatch-box.com';
+    }
+    return window.location.origin;
+}
+
 export async function sendQuoteToCustomer(params: SendQuoteParams): Promise<string> {
     const { quoteId, customerEmail, customerName, techName, sentBy } = params;
 
@@ -287,7 +301,8 @@ export async function sendQuoteToCustomer(params: SendQuoteParams): Promise<stri
     const quote = { id: quoteDoc.id, ...quoteDoc.data() } as Quote;
 
     // Generate quote link
-    const quoteLink = `${window.location.origin}/quote/${quoteId}`;
+    const portalBase = getCustomerPortalBaseUrl();
+    const quoteLink = quote.accessToken ? `${portalBase}/t/${quote.accessToken}` : `${portalBase}/quote/${quoteId}`;
 
     // Update quote status
     await updateDoc(doc(db, 'quotes', quoteId), {
@@ -302,7 +317,7 @@ export async function sendQuoteToCustomer(params: SendQuoteParams): Promise<stri
         const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
         const result = await sendQuoteEmailFn({ 
             quoteId,
-            baseUrl: window.location.origin 
+            baseUrl: portalBase 
         });
         console.log('Quote email sent:', result.data);
     } catch (emailError) {
@@ -353,6 +368,9 @@ export interface DispatchQuoteDeliveryParams {
         call: boolean;
     };
     sentBy?: string;
+    isRevision?: boolean;
+    termsRequired?: boolean;
+    termsOverridden?: boolean;
 }
 
 export interface DispatchDeliveryResult {
@@ -379,7 +397,10 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
         jobId,
         scopeOfWork,
         channels,
-        sentBy = 'dispatcher'
+        sentBy = 'dispatcher',
+        isRevision = false,
+        termsRequired,
+        termsOverridden
     } = params;
 
     const quoteRef = doc(db, 'quotes', quoteId);
@@ -389,16 +410,12 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
     }
     const quote = { id: quoteDoc.id, ...quoteDoc.data() } as Quote;
 
-    const quoteUrl = `${window.location.origin}/quote/${quoteId}`;
+    const portalBase = getCustomerPortalBaseUrl();
+    let resolvedToken: string | undefined = quote.accessToken;
+    let quoteUrl = resolvedToken ? `${portalBase}/t/${resolvedToken}` : `${portalBase}/quote/${quoteId}`;
     const channelsDelivered: string[] = [];
     const errors: Record<string, string> = {};
-    const newLogEntries: Array<{
-        channel: 'email' | 'sms' | 'call';
-        target: string;
-        sentAt: any;
-        status: 'sent' | 'initiated' | 'failed' | 'delivered';
-        details?: string;
-    }> = [];
+    const newLogEntries: NonNullable<Quote['deliveryLog']> = [];
 
     // 1. Sync updated customer email/phone to quote doc if provided
     const customerUpdates: Record<string, any> = {};
@@ -423,18 +440,37 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
         } else {
             try {
                 const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
-                await sendQuoteEmailFn({ 
+                const emailRes = await sendQuoteEmailFn({
                     quoteId,
-                    baseUrl: window.location.origin 
+                    baseUrl: portalBase
                 });
-                channelsDelivered.push('email');
-                newLogEntries.push({
-                    channel: 'email',
-                    target: targetEmail,
-                    sentAt: new Date().toISOString(),
-                    status: 'sent',
-                    details: 'Delivered via SendGrid branded email notification'
-                });
+                const emailData = emailRes.data as { success?: boolean; message?: string; quoteLink?: string; trackingCode?: string } | undefined;
+                if (emailData?.trackingCode) {
+                    resolvedToken = emailData.trackingCode;
+                }
+                if (emailData?.quoteLink) {
+                    quoteUrl = emailData.quoteLink;
+                }
+                if (emailData && emailData.success === false) {
+                    const errMsg = emailData.message || 'SendGrid failed to send quote email';
+                    errors.email = errMsg;
+                    newLogEntries.push({
+                        channel: 'email',
+                        target: targetEmail,
+                        sentAt: new Date().toISOString(),
+                        status: 'failed',
+                        details: errMsg
+                    });
+                } else {
+                    channelsDelivered.push('email');
+                    newLogEntries.push({
+                        channel: 'email',
+                        target: targetEmail,
+                        sentAt: new Date().toISOString(),
+                        status: 'sent',
+                        details: 'Delivered via SendGrid branded email notification'
+                    });
+                }
             } catch (err: any) {
                 console.error('[QuoteService] Email delivery failed:', err);
                 errors.email = err.message || 'Failed to send quote email';
@@ -449,31 +485,38 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
         }
     }
 
-    // 3. Dispatch SMS Text
+    // 3. Dispatch SMS Text (server formats carrier-compliant message with branded /t/TOKEN link)
     if (channels.sms) {
         const targetPhone = (customerPhone || quote.customer?.phone || '').trim();
         if (!targetPhone) {
             errors.sms = 'No phone number provided for customer SMS';
         } else {
-            const smsBody = `Hello ${customerName || 'there'}, your service quote ${quoteNumber} for $${total.toFixed(2)} is ready for your review. View & approve: ${quoteUrl}`;
             try {
                 const sendDirectSMSFn = httpsCallable(functions, 'sendDirectSMS');
-                await sendDirectSMSFn({
+                const smsRes = await sendDirectSMSFn({
                     to: targetPhone,
-                    body: smsBody,
                     orgId: orgId || quote.org_id || 'default',
                     customerId: quote.customer_id || '',
                     customerName: customerName || quote.customer?.name || 'Customer',
                     jobId: jobId || quote.job_id || '',
-                    quoteNumber
+                    quoteId,
+                    quoteNumber,
+                    total,
+                    accessToken: resolvedToken,
+                    isRevision,
+                    baseUrl: portalBase
                 });
+                const smsData = smsRes.data as { sid?: string; body?: string; quoteUrl?: string; accessToken?: string } | undefined;
+                if (smsData?.accessToken) resolvedToken = smsData.accessToken;
+                if (smsData?.quoteUrl) quoteUrl = smsData.quoteUrl;
                 channelsDelivered.push('sms');
                 newLogEntries.push({
                     channel: 'sms',
                     target: targetPhone,
                     sentAt: new Date().toISOString(),
                     status: 'sent',
-                    details: `SMS sent: "${smsBody.slice(0, 60)}..."`
+                    ...(smsData?.sid ? { sid: smsData.sid } : {}),
+                    details: smsData?.body ? `SMS sent: "${smsData.body.slice(0, 60)}..."` : 'SMS sent to carrier'
                 });
             } catch (err: any) {
                 console.error('[QuoteService] SMS delivery failed:', err);
@@ -560,6 +603,8 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
         sentVia: sentViaLabel || 'email',
         deliveryMethods: methods as any,
         deliveryLog: [...existingLog, ...newLogEntries],
+        ...(typeof termsRequired === 'boolean' ? { 'agreement.termsRequired': termsRequired } : {}),
+        ...(typeof termsOverridden === 'boolean' ? { 'agreement.termsOverridden': termsOverridden } : {}),
         updatedAt: serverTimestamp()
     });
 
@@ -1105,7 +1150,7 @@ export async function updateAndResendQuote(params: UpdateAndResendQuoteParams): 
         const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
         await sendQuoteEmailFn({ 
             quoteId,
-            baseUrl: window.location.origin 
+            baseUrl: getCustomerPortalBaseUrl() 
         });
         console.log('Revised quote email sent');
     } catch (emailError) {

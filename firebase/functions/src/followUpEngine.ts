@@ -1,6 +1,7 @@
 import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import { sendReminderSMS, sendReminderEmail } from "./processAppointmentReminders";
+import { resolveFollowUpAutomation } from "./workflow/automationModes";
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -27,6 +28,7 @@ export const processFollowUpEngine = functions.pubsub
             for (const orgDoc of orgsSnapshot.docs) {
                 const orgId = orgDoc.id;
                 const orgData = orgDoc.data();
+                if (resolveFollowUpAutomation(orgData) !== "auto") continue;
                 const rules = orgData.settings?.followUpRules || [];
                 const activeRules = rules.filter((r: any) => r.enabled);
 
@@ -231,10 +233,24 @@ async function executePendingFollowUps(now: Date) {
     }
 
     console.log(`Executing ${pendingSnap.size} due follow-up tasks...`);
+    const orgModeCache = new Map<string, string>();
 
     for (const doc of pendingSnap.docs) {
         const item = doc.data();
         const itemId = doc.id;
+
+        if (item.orgId) {
+            let mode = orgModeCache.get(item.orgId);
+            if (!mode) {
+                const orgSnap = await db.collection("organizations").doc(item.orgId).get();
+                mode = resolveFollowUpAutomation(orgSnap.exists ? orgSnap.data() : {});
+                orgModeCache.set(item.orgId, mode);
+            }
+            if (mode !== "auto") {
+                console.log(`Skipping pending follow-up ${itemId}: org ${item.orgId} followUps mode is ${mode}.`);
+                continue;
+            }
+        }
 
         try {
             // 1. Process communication or scheduling action based on actionType

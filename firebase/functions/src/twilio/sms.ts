@@ -4,6 +4,15 @@ const twilio = require("twilio");
 import { getFlashModel, getLatestFlashModelName } from "../ai/aiConfig";
 import { logGeminiUsage } from "../billing";
 import { createAccessToken } from "../accessTokens";
+import {
+    getApprovedA2pSmsNumber,
+    resolveOutboundSmsSender,
+    buildQuoteSmsBody,
+    normalizeCustomerBaseUrl,
+    isAutoQuoteDraftEnabled,
+    isFullQuoteAutomationEnabled,
+    shouldAutoSendQuote,
+} from "./voiceConfig";
 
 // Initialize Firebase Admin
 if (!admin.apps.length) {
@@ -11,7 +20,10 @@ if (!admin.apps.length) {
 }
 
 const db = admin.firestore();
-const APP_URL = process.env.APP_URL || ((process.env.GCLOUD_PROJECT || '').includes('-sb') ? 'https://dispatch-box-sb.web.app' : 'https://dispatch-box.com');
+const GCLOUD_PROJECT_ID = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "maintenancemanager-c5533";
+const IS_SANDBOX_PROJECT = GCLOUD_PROJECT_ID.includes("-sb");
+const APP_URL = process.env.APP_URL || (IS_SANDBOX_PROJECT ? "https://dispatch-box-sb.web.app" : "https://dispatch-box.com");
+const WEBHOOK_BASE_URL = `https://us-central1-${GCLOUD_PROJECT_ID}.cloudfunctions.net`;
 
 // Initialize Twilio
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
@@ -82,7 +94,7 @@ function analyzeIntentByKeywords(text: string): ParsedSMSData {
 async function analyzeIntentWithAI(text: string): Promise<ParsedSMSData | null> {
     try {
         const model = await getFlashModel();
-        
+
         const prompt = `Analyze this SMS for a Field Service company: "${text}"
 Determine the intent: NEW_TICKET, STATUS_CHECK, CANCELLATION, QUOTE_APPROVAL, or OTHER.
 If NEW_TICKET, summarize the issue concisely.
@@ -134,8 +146,8 @@ export const handleInboundSMS = functions.https.onRequest(async (req, res) => {
     console.log(`[InboundSMS] Received from ${from} to ${to}: ${body}`);
 
     try {
-        // Look up which organization owns the receiving number
-        const org = await getOrgForSMSNumber(to);
+        // Look up which organization owns the receiving number (or recent outbound thread if shared fallback number)
+        const org = await getOrgForSMSNumber(to, from);
 
         // Log inbound message to sms_messages collection
         try {
@@ -199,7 +211,7 @@ export const handleInboundSMS = functions.https.onRequest(async (req, res) => {
                     channel: 'sms',
                     orgId: org.orgId
                 });
-                
+
                 if (result.intent === "APPROVE" || result.intent === "CHANGE_REQUEST" || result.intent === "DECLINE") {
                     replyText = result.message;
                     processedAsQuote = true;
@@ -251,9 +263,9 @@ export const handleInboundSMS = functions.https.onRequest(async (req, res) => {
             }
         }
 
-        // 2. Send Reply (use org's number if available, otherwise global default)
+        // 2. Send Reply (pass orgId cleanly while sendSMS enforces A2P-approved sender)
         const replyFrom = org?.phoneNumber || TWILIO_PHONE_NUMBER;
-        await sendSMS(from, replyText, replyFrom);
+        await sendSMS(from, replyText, { orgId: org?.orgId || null, fromNumber: replyFrom });
 
         // Return empty TwiML (we handle the reply ourselves)
         res.set("Content-Type", "text/xml");
@@ -277,23 +289,58 @@ async function findRecentTicket(phone: string) {
 
 /**
  * Look up which organization owns a phone number used for SMS.
+ * If the inbound SMS landed on the shared platform A2P number (or an orphan subscription),
+ * resolve the customer's most recent outbound SMS thread so two-way replies route to the right company.
  */
-async function getOrgForSMSNumber(calledNumber: string): Promise<{ orgId: string; orgName: string; phoneNumber: string } | null> {
+async function getOrgForSMSNumber(calledNumber: string, callerPhone?: string): Promise<{ orgId: string; orgName: string; phoneNumber: string } | null> {
     if (!calledNumber) return null;
     try {
         const digits = calledNumber.replace(/\D/g, '');
+        const approvedDigits = getApprovedA2pSmsNumber().replace(/\D/g, '');
+        const isSharedApprovedNumber = Boolean(approvedDigits && digits.endsWith(approvedDigits.slice(-10)));
+
         const snapshot = await db.collection("org_texting_subscriptions")
             .where("status", "==", "active")
             .get();
 
+        let matchedSub: { orgId: string; orgName: string; phoneNumber: string; orgExists: boolean } | null = null;
         for (const doc of snapshot.docs) {
             const data = doc.data();
             const subDigits = (data.phoneNumber || '').replace(/\D/g, '');
             if (subDigits && digits.endsWith(subDigits.slice(-10))) {
                 const orgDoc = await db.collection("organizations").doc(doc.id).get();
                 const orgName = orgDoc.exists ? (orgDoc.data()?.name || "our company") : "our company";
-                return { orgId: doc.id, orgName, phoneNumber: data.phoneNumber };
+                matchedSub = { orgId: doc.id, orgName, phoneNumber: data.phoneNumber, orgExists: orgDoc.exists };
+                break;
             }
+        }
+
+        if (matchedSub && matchedSub.orgExists && !isSharedApprovedNumber) {
+            return { orgId: matchedSub.orgId, orgName: matchedSub.orgName, phoneNumber: matchedSub.phoneNumber };
+        }
+
+        // Resolve via caller's most recent outbound thread when hitting shared A2P fallback sender (or orphan sub)
+        if (callerPhone) {
+            const normalizedCaller = normalizePhoneToE164(callerPhone);
+            const recentSnap = await db.collection("sms_messages")
+                .where("customerPhone", "==", normalizedCaller)
+                .limit(15)
+                .get();
+            const recentOutbound = recentSnap.docs
+                .map((d) => d.data())
+                .filter((m) => m.direction === 'outbound' && m.orgId && m.orgId !== 'default')
+                .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))[0];
+            if (recentOutbound?.orgId) {
+                const orgDoc = await db.collection("organizations").doc(recentOutbound.orgId).get();
+                if (orgDoc.exists) {
+                    const orgName = orgDoc.data()?.name || "our company";
+                    return { orgId: recentOutbound.orgId, orgName, phoneNumber: matchedSub?.phoneNumber || calledNumber };
+                }
+            }
+        }
+
+        if (matchedSub && matchedSub.orgExists) {
+            return { orgId: matchedSub.orgId, orgName: matchedSub.orgName, phoneNumber: matchedSub.phoneNumber };
         }
     } catch (e) {
         console.warn("[InboundSMS] Error looking up org for number:", (e as Error).message);
@@ -325,9 +372,9 @@ async function getPendingQuoteForCustomer(customerId: string): Promise<any | nul
     const quotesSnap = await db.collection("quotes")
         .where("customer_id", "==", customerId)
         .get();
-        
+
     if (quotesSnap.empty) return null;
-    
+
     // Sort quotes to find the latest sent/viewed/tech_review quote
     const pendingQuotes = quotesSnap.docs
         .map(d => ({ id: d.id, ...d.data() } as any))
@@ -337,7 +384,7 @@ async function getPendingQuoteForCustomer(customerId: string): Promise<any | nul
             const tB = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
             return tB - tA; // latest first
         });
-        
+
     return pendingQuotes.length > 0 ? pendingQuotes[0] : null;
 }
 
@@ -386,7 +433,7 @@ async function handleQuoteApprovalViaSMS(phone: string, orgId?: string): Promise
 
     try {
         const quoteRef = db.collection("quotes").doc(quoteToApprove.id);
-        
+
         await quoteRef.update({
             status: 'approved',
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -423,9 +470,9 @@ async function handleQuoteApprovalViaSMS(phone: string, orgId?: string): Promise
             });
         }
 
-        return { 
-            success: true, 
-            message: `Thank you! Your quote ${quoteToApprove.quoteNumber ? '#' + quoteToApprove.quoteNumber : ''} has been approved. We'll be in touch to schedule your service.` 
+        return {
+            success: true,
+            message: `Thank you! Your quote ${quoteToApprove.quoteNumber ? '#' + quoteToApprove.quoteNumber : ''} has been approved. We'll be in touch to schedule your service.`
         };
     } catch (e) {
         console.error("[InboundSMS] Error approving quote:", e);
@@ -519,7 +566,9 @@ async function createTicketFromSMS(phone: string, description: string, orgId?: s
     if (orgId) {
         try {
             const orgDoc = await db.collection("organizations").doc(orgId).get();
-            if (orgDoc.exists && orgDoc.data()?.autoQuoteEnabled === true) {
+            const orgData = orgDoc.exists ? orgDoc.data() : undefined;
+            if (orgDoc.exists && isAutoQuoteDraftEnabled(orgData)) {
+                const fullAutoQuote = isFullQuoteAutomationEnabled(orgData);
                 const { autoCreateJobAndQuote } = require("../portal");
                 const result = await autoCreateJobAndQuote(orgId, ticketRef.id, {
                     customerName,
@@ -533,36 +582,25 @@ async function createTicketFromSMS(phone: string, description: string, orgId?: s
                 });
                 console.log(`[InboundSMS] Auto-quote triggered for ticket ${ticketRef.id}, quoteId: ${result.quoteId}`);
 
-                // Send quote link back to the customer via SMS (with token).
-                // Out-of-scope requests are held for dispatcher review — no quote link goes out.
-                if (result.scopeReview?.outOfScope) {
-                    console.log(`[InboundSMS] Quote ${result.quoteId} held for scope review — not texting customer: ${result.scopeReview.reason}`);
+                const allowAutoSend = shouldAutoSendQuote({
+                    fullAutoQuote,
+                    outOfScope: result.scopeReview?.outOfScope,
+                });
+
+                if (!allowAutoSend) {
+                    console.log(`[InboundSMS] Quote ${result.quoteId || "none"} held in draft for dispatcher/tech review (fullAuto=${fullAutoQuote}, outOfScope=${Boolean(result.scopeReview?.outOfScope)})`);
                 } else if (result.quoteId) {
                     try {
-                        let quoteUrl = `${APP_URL}/quote/${result.quoteId}`;
-                        let orgName = "Our team";
-                        const orgData = orgDoc.data();
-                        if (orgData?.name) orgName = orgData.name;
-
-                        // Generate token for the quote
-                        try {
-                            const quoteToken = await createAccessToken({
-                                resourceType: 'quote',
-                                resourceId: result.quoteId,
-                                orgId,
-                                customerPhone: phone,
-                                customerName,
-                                permissions: ['view', 'approve', 'decline'],
-                                createdBy: 'system',
-                                expiresInDays: 90,
-                            });
-                            quoteUrl = `${APP_URL}/t/${quoteToken}`;
-                        } catch (e) {
-                            console.warn('[InboundSMS] Quote token gen failed:', (e as Error).message);
-                        }
-
-                        await sendSMS(phone, `${orgName}: Your quote is ready! View and approve it here: ${quoteUrl}  Reply STOP to opt out.`, orgId);
-                        console.log(`[InboundSMS] Quote SMS sent to ${phone} for quote ${result.quoteId}`);
+                        const { dispatchAutoApprovedQuote } = require("../email/quoteNotifications");
+                        const dispatchRes = await dispatchAutoApprovedQuote({
+                            orgId,
+                            quoteId: result.quoteId,
+                            jobId: result.jobId,
+                            customerName,
+                            customerPhone: phone,
+                            preferredChannel: "sms",
+                        });
+                        console.log(`[InboundSMS] Full auto-quote dispatched (${dispatchRes?.sentVia || "none"}) to ${phone} for quote ${result.quoteId}`);
                     } catch (smsErr) {
                         console.warn("[InboundSMS] Quote SMS failed:", (smsErr as Error).message);
                     }
@@ -594,16 +632,17 @@ export interface SendSMSOptions {
     customerId?: string | null;
     customerName?: string | null;
     jobId?: string | null;
+    quoteId?: string | null;
     quoteNumber?: string | null;
     subPerMessageRate?: number;
 }
 
 export async function sendSMS(
-    to: string, 
-    body: string, 
-    orgIdOrOptions?: string | SendSMSOptions | null, 
+    to: string,
+    body: string,
+    orgIdOrOptions?: string | SendSMSOptions | null,
     fromNumberOverride?: string | null
-): Promise<{ success: boolean; sid?: string }> {
+): Promise<{ success: boolean; sid?: string; from?: string }> {
     if (!to || !body) {
         console.warn("[InboundSMS] Missing recipient or body. Skipping SMS send.");
         return { success: false };
@@ -614,6 +653,7 @@ export async function sendSMS(
     let customerId: string | null = null;
     let customerName: string | null = null;
     let jobId: string | null = null;
+    let quoteId: string | null = null;
     let quoteNumber: string | null = null;
     let subPerMessageRate: number = 0;
 
@@ -623,6 +663,7 @@ export async function sendSMS(
         customerId = orgIdOrOptions.customerId || null;
         customerName = orgIdOrOptions.customerName || null;
         jobId = orgIdOrOptions.jobId || null;
+        quoteId = orgIdOrOptions.quoteId || null;
         quoteNumber = orgIdOrOptions.quoteNumber || null;
         subPerMessageRate = orgIdOrOptions.subPerMessageRate || 0;
     } else if (typeof orgIdOrOptions === 'string') {
@@ -634,22 +675,32 @@ export async function sendSMS(
         }
     }
 
-    // If orgId provided but no fromNumber, check subscription for dedicated number
-    if (orgId && !fromNumber) {
+    // Check org subscription for billing rate, requested number, and whether its own dedicated number has A2P approval
+    let orgHasDedicatedApprovedSms = false;
+    if (orgId) {
         try {
             const subDoc = await db.collection("org_texting_subscriptions").doc(orgId).get();
             if (subDoc.exists && subDoc.data()?.status === "active") {
-                fromNumber = subDoc.data()?.phoneNumber || null;
-                subPerMessageRate = subDoc.data()?.perMessageOverageRate || 0.05;
+                const subData = subDoc.data()!;
+                if (!fromNumber) {
+                    fromNumber = subData.phoneNumber || null;
+                }
+                subPerMessageRate = subData.perMessageOverageRate || 0.05;
+                orgHasDedicatedApprovedSms = subData.a2pDedicatedApproved === true;
             }
         } catch (e) {
             console.warn("[InboundSMS] Error checking org subscription phone number:", (e as Error).message);
         }
     }
 
-    const senderNumber = fromNumber || TWILIO_PHONE_NUMBER;
+    const requestedSender = fromNumber ? normalizePhoneToE164(fromNumber) : (TWILIO_PHONE_NUMBER ? normalizePhoneToE164(TWILIO_PHONE_NUMBER) : null);
+    // Route outbound SMS through the A2P-verified sender unless the org has dedicated A2P approval
+    const senderNumber = resolveOutboundSmsSender({
+        requestedFrom: requestedSender,
+        orgHasDedicatedApprovedSms,
+    });
     const messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID || "MGd2bbaa7d8acb6e34baa6f5b63f63c49b";
-    
+
     if (!twilioClient) {
         console.warn("[InboundSMS] Twilio not configured. Skipping SMS send.");
         return { success: false };
@@ -659,25 +710,25 @@ export async function sendSMS(
         const normalizedTo = normalizePhoneToE164(to);
         const messagePayload: any = {
             body,
-            to: normalizedTo
+            to: normalizedTo,
+            from: senderNumber
         };
-
-        if (senderNumber) {
-            messagePayload.from = normalizePhoneToE164(senderNumber);
-        }
         if (messagingServiceSid) {
             messagePayload.messagingServiceSid = messagingServiceSid;
         }
+        if (WEBHOOK_BASE_URL && !WEBHOOK_BASE_URL.includes("undefined")) {
+            messagePayload.statusCallback = `${WEBHOOK_BASE_URL}/handleSMSStatusCallback`;
+        }
 
         const result = await twilioClient.messages.create(messagePayload);
-        console.log(`[InboundSMS] SMS sent to ${normalizedTo} via MessagingService ${messagingServiceSid || senderNumber}, SID: ${result.sid}`);
+        console.log(`[InboundSMS] SMS sent to ${normalizedTo} from ${senderNumber} (requested=${requestedSender || 'default'}) via MessagingService ${messagingServiceSid}, SID: ${result.sid}`);
 
         // Save record to sms_messages collection for text history
         try {
             let targetOrgId = orgId;
 
-            if (!targetOrgId && senderNumber) {
-                const orgLookup = await getOrgForSMSNumber(senderNumber);
+            if (!targetOrgId && (requestedSender || senderNumber)) {
+                const orgLookup = await getOrgForSMSNumber(requestedSender || senderNumber);
                 if (orgLookup?.orgId) targetOrgId = orgLookup.orgId;
             }
 
@@ -697,14 +748,16 @@ export async function sendSMS(
                 sid: result.sid,
                 direction: 'outbound',
                 from: senderNumber,
+                requestedFrom: requestedSender || null,
                 to: normalizedTo,
                 body,
                 customerPhone: normalizedTo,
                 customerName: customerName || null,
                 customerId: customerId || null,
                 jobId: jobId || null,
+                quoteId: quoteId || null,
                 quoteNumber: quoteNumber || null,
-                status: 'delivered',
+                status: result.status || 'queued',
                 createdAt: admin.firestore.FieldValue.serverTimestamp(),
                 timestamp: new Date().toISOString()
             });
@@ -722,39 +775,184 @@ export async function sendSMS(
             console.warn("[InboundSMS] Non-fatal error logging message to Firestore:", (logErr as Error).message);
         }
 
-        return { success: true, sid: result.sid };
+        return { success: true, sid: result.sid, from: senderNumber };
     } catch (e) {
         console.error(`[InboundSMS] Failed to send SMS to ${to}:`, (e as Error).message);
         throw e;
     }
 }
 
+const SMS_STATUS_RANK: Record<string, number> = {
+    queued: 1,
+    accepted: 1,
+    scheduled: 1,
+    sending: 2,
+    sent: 3,
+    delivered: 4,
+    undelivered: 4,
+    failed: 4,
+    canceled: 4,
+};
+
 /**
- * Direct SMS send callable from the Web App Texting Hub
+ * Twilio delivery status callback webhook — keeps sms_messages and quote.deliveryLog
+ * accurate with real carrier status (delivered, undelivered, failed, 30007, 30034, etc.).
+ */
+export const handleSMSStatusCallback = functions.https.onRequest(async (req, res) => {
+    const { MessageSid, MessageStatus, ErrorCode, ErrorMessage } = req.body || {};
+    if (!MessageSid || !MessageStatus) {
+        res.status(200).send("OK");
+        return;
+    }
+
+    const rawStatus = String(MessageStatus).toLowerCase();
+    const mappedQuoteStatus: "sent" | "delivered" | "failed" | "undelivered" =
+        rawStatus === "delivered"
+            ? "delivered"
+            : rawStatus === "undelivered"
+                ? "undelivered"
+                : rawStatus === "failed" || rawStatus === "canceled"
+                    ? "failed"
+                    : "sent";
+
+    try {
+        const msgSnap = await db.collection("sms_messages").where("sid", "==", MessageSid).limit(1).get();
+        let linkedQuoteId: string | null = null;
+        if (!msgSnap.empty) {
+            const msgDoc = msgSnap.docs[0];
+            const currentStatus = String(msgDoc.data().status || "").toLowerCase();
+            linkedQuoteId = msgDoc.data().quoteId || null;
+            // Ignore late/out-of-order Twilio status webhooks (e.g., cold-started 'queued' finishing after 'delivered')
+            if ((SMS_STATUS_RANK[rawStatus] || 0) >= (SMS_STATUS_RANK[currentStatus] || 0)) {
+                await msgDoc.ref.update({
+                    status: rawStatus,
+                    errorCode: ErrorCode ? String(ErrorCode) : null,
+                    errorMessage: ErrorMessage || null,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+        }
+
+        if (linkedQuoteId && (rawStatus === "delivered" || mappedQuoteStatus === "failed" || mappedQuoteStatus === "undelivered")) {
+            const syncQuoteLog = async (): Promise<boolean> => {
+                const quoteRef = db.collection("quotes").doc(linkedQuoteId!);
+                const quoteSnap = await quoteRef.get();
+                if (!quoteSnap.exists) return true;
+                const deliveryLog: any[] = Array.isArray(quoteSnap.data()?.deliveryLog) ? quoteSnap.data()!.deliveryLog : [];
+                let matched = false;
+                const updatedLog = deliveryLog.map((entry: any) => {
+                    if (entry?.sid === MessageSid) {
+                        matched = true;
+                        const failureDetail = ErrorCode
+                            ? `Twilio error ${ErrorCode}: ${ErrorMessage || "Carrier rejected message"}`
+                            : (ErrorMessage || entry.details);
+                        return {
+                            ...entry,
+                            status: mappedQuoteStatus,
+                            ...(ErrorCode ? { errorCode: String(ErrorCode) } : {}),
+                            ...(ErrorMessage ? { errorMessage: ErrorMessage } : {}),
+                            ...(mappedQuoteStatus === "delivered"
+                                ? { deliveredAt: new Date().toISOString() }
+                                : { details: failureDetail }),
+                        };
+                    }
+                    return entry;
+                });
+                if (matched) {
+                    await quoteRef.update({ deliveryLog: updatedLog });
+                }
+                return matched;
+            };
+
+            const synced = await syncQuoteLog();
+            if (!synced) {
+                // Client dispatchQuoteDelivery may still be committing deliveryLog right after sendDirectSMS returns
+                await new Promise((r) => setTimeout(r, 1500));
+                await syncQuoteLog();
+            }
+        }
+    } catch (err) {
+        console.error("[SMSStatusCallback] Error updating SMS status:", err);
+    }
+
+    res.status(200).send("OK");
+});
+
+/**
+ * Direct SMS send callable from the Web App Texting Hub & Quote Dispatcher
  */
 export const sendDirectSMS = functions.https.onCall(async (data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError("unauthenticated", "Must be authenticated");
     }
 
-    const { to, body, orgId, customerId, customerName, jobId, quoteNumber } = data;
+    const { to, body, orgId, customerId, customerName, jobId, quoteNumber, quoteId, total, accessToken, isRevision, baseUrl } = data;
 
-    if (!to || !body || !orgId) {
-        throw new functions.https.HttpsError("invalid-argument", "Missing to, body, or orgId");
+    if (!to || !orgId || (!body && !quoteId)) {
+        throw new functions.https.HttpsError("invalid-argument", "Missing to, orgId, or message body/quoteId");
     }
 
     try {
-        // Look up org phone number
-        const subDoc = await db.collection("org_texting_subscriptions").doc(orgId).get();
+        // Look up org phone number and prepare branded token link if sending a quote SMS
+        const [subDoc, orgDoc, quoteDoc] = await Promise.all([
+            db.collection("org_texting_subscriptions").doc(orgId).get(),
+            quoteId && !body ? db.collection("organizations").doc(orgId).get() : Promise.resolve(null),
+            quoteId && !body ? db.collection("quotes").doc(quoteId).get() : Promise.resolve(null),
+        ]);
         const senderNumber = subDoc.data()?.phoneNumber || TWILIO_PHONE_NUMBER;
-
         const normalizedTo = normalizePhoneToE164(to);
-        const result = await sendSMS(normalizedTo, body, {
+
+        let finalBody = body;
+        let resolvedQuoteUrl: string | undefined;
+        let resolvedToken: string | undefined;
+
+        if (!finalBody && quoteId) {
+            const quoteData = quoteDoc && quoteDoc.exists ? quoteDoc.data() : null;
+            const orgData = orgDoc && orgDoc.exists ? orgDoc.data() : null;
+            const orgName = orgData?.branding?.companyName || orgData?.name || "DispatchBox";
+
+            resolvedToken = accessToken || quoteData?.accessToken;
+            if (resolvedToken) {
+                const tokDoc = await db.collection("access_tokens").doc(String(resolvedToken)).get();
+                const tokData = tokDoc.exists ? tokDoc.data() : null;
+                const expired = tokData?.expiresAt?.toDate ? tokData.expiresAt.toDate() <= new Date() : false;
+                if (!tokDoc.exists || tokData?.status !== "active" || tokData?.resourceId !== quoteId || expired) {
+                    resolvedToken = undefined;
+                }
+            }
+
+            if (!resolvedToken) {
+                resolvedToken = await createAccessToken({
+                    resourceType: "quote",
+                    resourceId: quoteId,
+                    orgId,
+                    customerPhone: normalizedTo,
+                    customerEmail: quoteData?.customer?.email || undefined,
+                    customerName: customerName || quoteData?.customer?.name || "Customer",
+                    permissions: ["view", "approve", "decline"],
+                    createdBy: "technician",
+                    expiresInDays: 90,
+                });
+            }
+
+            const baseOrigin = normalizeCustomerBaseUrl(baseUrl || APP_URL, IS_SANDBOX_PROJECT);
+            resolvedQuoteUrl = `${baseOrigin}/t/${resolvedToken}`;
+            finalBody = buildQuoteSmsBody({
+                orgName,
+                quoteNumber: quoteNumber || quoteData?.quoteNumber,
+                total: typeof total === "number" ? total : quoteData?.total,
+                quoteUrl: resolvedQuoteUrl,
+                isRevision: Boolean(isRevision),
+            });
+        }
+
+        const result = await sendSMS(normalizedTo, finalBody, {
             orgId,
             fromNumber: senderNumber,
             customerId,
             customerName,
             jobId,
+            quoteId,
             quoteNumber
         });
 
@@ -763,9 +961,11 @@ export const sendDirectSMS = functions.https.onCall(async (data, context) => {
         return {
             success: true,
             to: normalizedTo,
-            from: senderNumber,
-            body,
-            sid: result.sid
+            from: result.from || getApprovedA2pSmsNumber(),
+            body: finalBody,
+            sid: result.sid,
+            ...(resolvedQuoteUrl ? { quoteUrl: resolvedQuoteUrl } : {}),
+            ...(resolvedToken ? { accessToken: resolvedToken } : {}),
         };
     } catch (error) {
         console.error("[sendDirectSMS] Error sending direct SMS:", error);
@@ -790,8 +990,8 @@ export const cleanupExpiredSmsMessages = functions.pubsub
             for (const orgDoc of orgsSnap.docs) {
                 const data = orgDoc.data();
                 // Check retention configuration: default is 365 days (1 year). 0 means keep forever.
-                const retentionDays = data.smsAutomation?.retentionDays !== undefined 
-                    ? data.smsAutomation.retentionDays 
+                const retentionDays = data.smsAutomation?.retentionDays !== undefined
+                    ? data.smsAutomation.retentionDays
                     : 365;
 
                 if (retentionDays > 0) {

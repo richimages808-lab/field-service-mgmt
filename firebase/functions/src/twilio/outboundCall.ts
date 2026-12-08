@@ -16,6 +16,7 @@ import * as admin from "firebase-admin";
 import { computeMaterialReadyDate } from "../materialAvailability";
 import { evaluateDepositRequirement, sendDepositPaymentLink } from "../depositEvaluator";
 import { getJobTimezone, getTimezoneAbbr } from "../timezoneUtils";
+import { resolveSchedulingAutomation } from "../workflow/automationModes";
 
 if (!admin.apps.length) {
     admin.initializeApp();
@@ -1392,10 +1393,14 @@ export const onJobQuoteApproved = functions.firestore
         const orgId = after.org_id;
         if (!orgId) return null;
 
-        // Check if org has auto-callback enabled
+        // Check Scheduling Automation ('partial' with 'customer_picks' triggers customer slot outreach)
         const orgDoc = await db.collection("organizations").doc(orgId).get();
         const orgData = orgDoc.exists ? orgDoc.data() : null;
-        if (!orgData || orgData.autoCallbackEnabled !== true) {
+        if (!orgData) {
+            return null;
+        }
+        const schedAuto = resolveSchedulingAutomation(orgData);
+        if (!(schedAuto.mode === "partial" && schedAuto.partialStyle === "customer_picks")) {
             return null;
         }
 

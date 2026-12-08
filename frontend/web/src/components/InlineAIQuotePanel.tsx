@@ -19,6 +19,8 @@ import { MaterialLookupModal, SelectedMaterialResult } from './inventory/Materia
 import { sanitizeForFirestore } from '../lib/aiQuoteGenerator';
 import { getCanonicalMaterialKey } from '../lib/materialUtils';
 import { getVendorStockDetails, isLocalVendor } from '../utils/vendorStock';
+import { getCustomerPortalBaseUrl } from '../lib/quoteService';
+import { formatCustomerScopeOfWork } from '../lib/quoteTerms';
 import { RichVendorDropdown } from './RichVendorDropdown';
 import { ScopeReviewAccordion, ScopeVersionItem } from './ScopeReviewAccordion';
 import { RecordScopeChangeModal } from './RecordScopeChangeModal';
@@ -814,6 +816,9 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
       const updatePayload: any = {
         lineItems: cleanItems,
         scopeOfWork,
+        ...(scopeOfWork !== (quoteData?.scopeOfWork || '')
+          ? { customerScopeSummary: formatCustomerScopeOfWork(scopeOfWork) }
+          : {}),
         subtotal,
         taxRate,
         taxAmount,
@@ -1116,6 +1121,9 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
       await updateDoc(doc(db, 'quotes', targetQuoteId), {
         lineItems: cleanItems,
         scopeOfWork,
+        ...(scopeOfWork !== (quoteData?.scopeOfWork || '')
+          ? { customerScopeSummary: formatCustomerScopeOfWork(scopeOfWork) }
+          : {}),
         subtotal,
         taxRate,
         taxAmount,
@@ -1196,6 +1204,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           requests.push(addDoc(collection(db, 'pending_callbacks'), callbackData));
       } else {
           // Email — use branded sendQuoteEmail cloud function for professional template
+          const portalBase = getCustomerPortalBaseUrl();
           if (method === 'email' || method === 'both') {
             if (!custEmail) {
               toast.error('No email address available. Try SMS or Voice Callback instead.');
@@ -1210,7 +1219,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
             const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
             requests.push(sendQuoteEmailFn({ 
               quoteId: targetQuoteId,
-              baseUrl: window.location.origin
+              baseUrl: portalBase
             }));
           }
           if (method === 'sms' || method === 'both') {
@@ -1219,9 +1228,19 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               setSending(false);
               return;
             }
-            // Use initiateCustomerCallback or just queue a text via pending mechanism
-            // For now, create a simple SMS via the sendCustomerQuestion function or direct
-            toast('SMS delivery will be available soon. Use Email or Voice Callback.', { icon: 'ℹ️' });
+            const sendDirectSMSFn = httpsCallable(functions, 'sendDirectSMS');
+            requests.push(sendDirectSMSFn({
+              to: custPhone,
+              orgId: user?.org_id || 'demo-org',
+              customerId: quoteData?.customer_id || job?.customer_id || '',
+              customerName: custName,
+              jobId: targetJobId || '',
+              quoteId: targetQuoteId,
+              quoteNumber: quoteData?.quoteNumber,
+              total: Number(finalTotal),
+              isRevision: quoteData?.status === 'tech_review',
+              baseUrl: portalBase
+            }));
           }
       }
 

@@ -5,9 +5,13 @@ import { createAccessToken } from "../accessTokens";
 import { evaluateDepositRequirement, sendDepositPaymentLink } from "../depositEvaluator";
 import {
     buildKnowledgeAndWorkflowPromptSection,
+    formatCustomerScopeOfWork,
+    isAutoQuoteDraftEnabled,
+    isFullQuoteAutomationEnabled,
     isLowConfidenceNoise,
     resolveVoiceAgentSettings,
     ResolvedVoiceSettings,
+    shouldAutoSendQuote,
 } from "./voiceConfig";
 
 // Initialize Firebase Admin
@@ -307,7 +311,10 @@ async function sendPortalLinkToCustomer(
         let senderNumber = process.env.TWILIO_PHONE_NUMBER;
 
         if (orgId) {
-            const orgDoc = await db.collection("organizations").doc(orgId).get();
+            const [orgDoc, subSnap] = await Promise.all([
+                db.collection("organizations").doc(orgId).get(),
+                db.collection("org_texting_subscriptions").doc(orgId).get(),
+            ]);
             if (orgDoc.exists) {
                 const orgData = orgDoc.data();
                 const slug = orgData?.slug || orgData?.portalConfig?.slug;
@@ -318,32 +325,35 @@ async function sendPortalLinkToCustomer(
             }
 
             // Use org's dedicated number if available
-            const subSnap = await db.collection("org_texting_subscriptions").doc(orgId).get();
             if (subSnap.exists && subSnap.data()?.phoneNumber) {
                 senderNumber = subSnap.data()?.phoneNumber;
             }
         }
 
-        // Send SMS with portal link
+        // Send SMS and optional email in parallel before returning so serverless CPU cannot freeze mid-flight
         const smsBody = `Hi! Thanks for calling ${orgName}. You can view and update your service request, verify your address, check quotes, and more at your customer portal: ${portalUrl}`;
+        const tasks: Promise<void>[] = [];
 
         if (customerPhone) {
-            try {
-                const { sendSMS } = require("./sms");
-                await sendSMS(customerPhone, smsBody, {
-                    orgId: orgId || null,
-                    fromNumber: senderNumber
-                });
-                console.log(`[Voice] Portal link SMS sent to ${customerPhone}`);
-            } catch (smsErr) {
-                console.warn("[Voice] Error sending portal link SMS:", (smsErr as Error).message);
-            }
+            tasks.push((async () => {
+                try {
+                    const { sendSMS } = require("./sms");
+                    await sendSMS(customerPhone, smsBody, {
+                        orgId: orgId || null,
+                        fromNumber: senderNumber
+                    });
+                    console.log(`[Voice] Portal link SMS sent to ${customerPhone}`);
+                } catch (smsErr) {
+                    console.warn("[Voice] Error sending portal link SMS:", (smsErr as Error).message);
+                }
+            })());
         }
 
         // Also send email if we have one (using internal SendGrid helper directly, not onCallV2 wrapper)
         if (customerEmail) {
-            try {
-                const emailHtml = `
+            tasks.push((async () => {
+                try {
+                    const emailHtml = `
                         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
                             <h2 style="color: #3B82F6;">Your Customer Portal</h2>
                             <p>Hi there! Thanks for calling ${orgName}.</p>
@@ -357,18 +367,21 @@ async function sendPortalLinkToCustomer(
                             <p style="color: #999; font-size: 12px;">&copy; ${new Date().getFullYear()} ${orgName}. All rights reserved.</p>
                         </div>
                     `;
-                await sendVoiceEmail(
-                    customerEmail,
-                    `Your Customer Portal - ${orgName}`,
-                    smsBody,
-                    emailHtml,
-                    orgId || undefined
-                );
-                console.log(`[Voice] Portal link email sent to ${customerEmail}`);
-            } catch (emailErr) {
-                console.warn("[Voice] Portal link email failed (non-fatal):", (emailErr as Error).message);
-            }
+                    await sendVoiceEmail(
+                        customerEmail,
+                        `Your Customer Portal - ${orgName}`,
+                        smsBody,
+                        emailHtml,
+                        orgId || undefined
+                    );
+                    console.log(`[Voice] Portal link email sent to ${customerEmail}`);
+                } catch (emailErr) {
+                    console.warn("[Voice] Portal link email failed (non-fatal):", (emailErr as Error).message);
+                }
+            })());
         }
+
+        await Promise.all(tasks);
     } catch (error) {
         console.error("[Voice] Failed to send portal link:", (error as Error).message);
         // Non-fatal - don't block the call flow
@@ -955,7 +968,9 @@ export const handleVoiceGather = functions.runWith({ minInstances: 1, timeoutSec
             if (isQuote) {
                 closingMsg += resolvedConfig?.nextStepsQuote
                     ? ` ${resolvedConfig.nextStepsQuote}`
-                    : ` We'll get a quote over to you by ${contactPref} shortly.`;
+                    : resolvedConfig?.fullQuoteAutomation
+                        ? ` We'll get a quote over to you by ${contactPref} shortly.`
+                        : ` Our team will review your request and send your quote by ${contactPref} once approved.`;
             } else {
                 closingMsg += resolvedConfig?.nextStepsService
                     ? ` ${resolvedConfig.nextStepsService}`
@@ -1427,9 +1442,12 @@ function tryQuickResponse(
                 if (isQuoteFlow) {
                     const verb = normalizedPref === "call" ? "call you back" : normalizedPref === "text" ? "text you" : "call or text you";
                     const spokenAddr = expandAddressForSpeech(String(collected.address));
+                    const readyClause = resolvedConfig?.fullQuoteAutomation
+                        ? `we will ${verb} once it is ready`
+                        : `our team will review your request and ${verb} once your quote is approved`;
                     console.log(`[Voice][Quick] Quote complete (${normalizedPref}) — creating ticket immediately.`);
                     return {
-                        message: `To recap, you need a quote for ${collected.description} at ${spokenAddr}, and we will ${verb} once it is ready. Is there anything else I can help with?`,
+                        message: `To recap, you need a quote for ${collected.description} at ${spokenAddr}, and ${readyClause}. Is there anything else I can help with?`,
                         action: "create_ticket",
                         intent: "quote_request",
                         collectedFields: { contactPreference: normalizedPref }
@@ -1682,8 +1700,11 @@ function tryQuickResponse(
                 const addr = collected.address || 'your address on file';
                 const desc = collected.description || 'the work you described';
                 const cName = collected.name || 'there';
+                const callbackFollowUp = resolvedConfig?.fullQuoteAutomation
+                    ? 'We will call you back once the quote is ready.'
+                    : 'Our team will review your request and call you back once your quote is approved.';
                 return {
-                    message: `Got it, ${cName}. To recap, you need a quote for ${desc} at ${addr}. We will call you back once the quote is ready. Is there anything else I can help with?`,
+                    message: `Got it, ${cName}. To recap, you need a quote for ${desc} at ${addr}. ${callbackFollowUp} Is there anything else I can help with?`,
                     action: "create_ticket",
                     intent: "quote_request",
                     collectedFields: { contactPreference: "call" }
@@ -1735,8 +1756,11 @@ function tryQuickResponse(
                 const addr = collected.address || 'your address on file';
                 const desc = collected.description || 'the work you described';
                 const cName = collected.name || 'there';
+                const textFollowUp = resolvedConfig?.fullQuoteAutomation
+                    ? 'We will text you once the quote is ready.'
+                    : 'Our team will review your request and text you once your quote is approved.';
                 return {
-                    message: `Got it, ${cName}. To recap, you need a quote for ${desc} at ${addr}. We will text you once the quote is ready. Is there anything else I can help with?`,
+                    message: `Got it, ${cName}. To recap, you need a quote for ${desc} at ${addr}. ${textFollowUp} Is there anything else I can help with?`,
                     action: "create_ticket",
                     intent: "quote_request",
                     collectedFields: { contactPreference: "text" }
@@ -1936,7 +1960,7 @@ ${fallbackInstructions}
 6. Pick an action:
    - "continue" - ask for the NEXT missing field or clarify/verify the work description. Ask ONE thing at a time.
    - "confirm_address" - USE ONLY WHEN the caller is a known customer and you are confirming their address on file. You MUST first verify/confirm the work request they described before confirming the address. Ask: "Got it, [Issue]. I have your address as [address] on file — is that where the work will be done, or is it a different location?"
-   - "confirm" or "create_ticket" - USE ONLY WHEN you have name + description + address + (if service request) availability. YOU MUST read back the details. For a service: "To recap, you need [service required] at [address] around [requested dates]. We will reach out by [text/call/email] to get you scheduled. Is there anything else I can help with?". For a quote: "To recap, you need a quote for [service] at [address]. We will [call you back / text you / email you] once the quote is ready. Is there anything else I can help with?" Then use this action. NEVER use this action until all required fields are collected.
+   - "confirm" or "create_ticket" - USE ONLY WHEN you have name + description + address + (if service request) availability. YOU MUST read back the details. For a service: "To recap, you need [service required] at [address] around [requested dates]. We will reach out by [text/call/email] to get you scheduled. Is there anything else I can help with?". For a quote: "${resolved?.fullQuoteAutomation ? 'To recap, you need a quote for [service] at [address]. We will [call you back / text you / email you] once the quote is ready. Is there anything else I can help with?' : 'To recap, you need a quote for [service] at [address]. Our team will review your request and [call you back / text you / email you] once your quote is approved. Is there anything else I can help with?'}" Then use this action. NEVER use this action until all required fields are collected.
    - "check_status" - caller wants to check on an existing job.
    - "answer_question" - caller asks a question you CAN answer from the knowledge base. Answer naturally, then steer back.
    - "end_call" - caller says goodbye, has no more needs, or agrees to text/email instead.
@@ -2352,7 +2376,9 @@ async function createTicketFromVoice(
     if (orgId) {
         try {
             const orgDoc = await db.collection("organizations").doc(orgId).get();
-            if (orgDoc.exists && orgDoc.data()?.autoQuoteEnabled === true) {
+            const orgData = orgDoc.exists ? orgDoc.data() : undefined;
+            if (orgDoc.exists && isAutoQuoteDraftEnabled(orgData)) {
+                const fullAutoQuote = isFullQuoteAutomationEnabled(orgData);
                 const { autoCreateJobAndQuote } = require("../portal");
                 // Don't await — auto-quote can take 15+ seconds and would cause Twilio timeout
                 autoCreateJobAndQuote(orgId, ticketRef.id, {
@@ -2368,123 +2394,96 @@ async function createTicketFromVoice(
                     console.log(`[Voice] Auto-quote triggered for ticket ${ticketRef.id}, quoteId: ${result.quoteId}`);
 
                     if (!result.quoteId) return;
-                    // Out-of-scope requests are held for dispatcher review — don't send the quote link
-                    if (result.scopeReview?.outOfScope) {
-                        console.log(`[Voice] Quote ${result.quoteId} held for scope review — not sending to customer: ${result.scopeReview.reason}`);
-                        return;
-                    }
 
                     const contactPref = collected.contactPreference || "text";
-                    let quoteUrl = `${APP_URL}/quote/${result.quoteId}`;
+                    const normalizedPref = String(contactPref || "").toLowerCase();
+                    const allowAutoSend = shouldAutoSendQuote({
+                        fullAutoQuote,
+                        outOfScope: result.scopeReview?.outOfScope,
+                    });
 
-                    // Generate token for the quote
-                    try {
-                        const quoteToken = await createAccessToken({
-                            resourceType: 'quote',
-                            resourceId: result.quoteId,
-                            orgId: orgId!,
-                            customerPhone: phone,
-                            customerEmail: email || undefined,
-                            customerName,
-                            permissions: ['view', 'approve', 'decline'],
-                            createdBy: 'voice',
-                            expiresInDays: 90,
-                        });
-                        quoteUrl = `${APP_URL}/t/${quoteToken}`;
-                        console.log(`[Voice] Generated quote token ${quoteToken} for quote ${result.quoteId}`);
-                    } catch (e) {
-                        console.warn('[Voice] Quote token gen failed:', (e as Error).message);
-                    }
-
-                    // Look up the org's phone number for sending
+                    // Look up the org's phone number for callbacks / sending
                     let fromNumber = "";
                     try {
                         const subDoc = await db.collection("org_texting_subscriptions").doc(orgId).get();
                         if (subDoc.exists && subDoc.data()?.phoneNumber) {
                             fromNumber = subDoc.data()!.phoneNumber;
                         }
-                    } catch (e) { /* use calledNumber */ }
+                    } catch (e) { /* use default sender */ }
 
-                    // Get org name for messaging
-                    let orgName = "our team";
-                    try {
-                        const orgNameDoc = await db.collection("organizations").doc(orgId).get();
-                        if (orgNameDoc.exists && orgNameDoc.data()?.name) {
-                            orgName = orgNameDoc.data()!.name;
-                        }
-                    } catch (e) { /* use default */ }
-
-                    if (contactPref === "text" || contactPref === "sms") {
-                        // Send immediate SMS with quote link
-                        try {
-                            const { sendSMS } = require("./sms");
-                            await sendSMS(phone, `${orgName}: Your quote is ready for review! View and approve it here: ${quoteUrl}  Reply STOP to opt out.`, orgId, fromNumber);
-                            console.log(`[Voice] Quote SMS sent to ${phone} for quote ${result.quoteId}`);
-                        } catch (smsErr) {
-                            console.warn("[Voice] Quote SMS failed:", (smsErr as Error).message);
-                        }
-                    } else if (contactPref === "email" && email) {
-                        // Send email with quote link
-                        try {
-                            const { sendAutoFollowUpCommunication } = require("../customerCommunication");
-                            await sendAutoFollowUpCommunication(
-                                orgId,
-                                result.jobId || createdJobId || "",
-                                phone,
-                                email,
-                                "email",
-                                `Hi ${customerName},\n\nYour quote from ${orgName} is ready for review!\n\nView and approve it here: ${quoteUrl}\n\nIf you have any questions, feel free to reply or give us a call.\n\nThanks,\n${orgName}`
-                            );
-                            console.log(`[Voice] Quote email sent to ${email} for quote ${result.quoteId}`);
-                        } catch (emailErr) {
-                            console.warn("[Voice] Quote email failed:", (emailErr as Error).message);
-                            // Fallback to SMS if email fails and we have a phone
+                    // Gate customer delivery on Full Quote Automation (`autoApproveScheduling === true`)
+                    // and scope verification — otherwise hold quote as draft awaiting dispatcher/tech review.
+                    if (!allowAutoSend) {
+                        console.log(`[Voice] Quote ${result.quoteId} held in draft for dispatcher/tech review (fullAuto=${fullAutoQuote}, outOfScope=${Boolean(result.scopeReview?.outOfScope)})`);
+                        if (normalizedPref === "call" && !result.scopeReview?.outOfScope) {
                             try {
-                                const { sendSMS } = require("./sms");
-                                await sendSMS(phone, `${orgName}: Your quote is ready for review! View and approve it here: ${quoteUrl}  Reply STOP to opt out.`, orgId, fromNumber);
-                            } catch (smsErr2) {
-                                console.warn("[Voice] Quote SMS fallback also failed:", (smsErr2 as Error).message);
+                                await db.collection("pending_callbacks").add({
+                                    orgId,
+                                    orgPhone: fromNumber,
+                                    customerPhone: phone,
+                                    customerName: customerName || "",
+                                    quoteId: result.quoteId,
+                                    jobId: result.jobId || createdJobId || "",
+                                    jobDescription: richDescription.substring(0, 200),
+                                    type: "quote_ready",
+                                    status: "awaiting_review",
+                                    contactPreference: "call",
+                                    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                                });
+                                console.log(`[Voice] Quote callback queued (awaiting tech review) for ${phone}, quoteId: ${result.quoteId}`);
+                            } catch (cbErr) {
+                                console.warn("[Voice] Callback creation failed:", (cbErr as Error).message);
                             }
                         }
-                    } else if (contactPref === "call") {
-                        // Create pending_callbacks entry for AI outbound call
+                        return;
+                    }
+
+                    if (normalizedPref === "call") {
+                        // Full automation + phone callback preference: mark sent and queue callback immediately
                         try {
-                            await db.collection("pending_callbacks").add({
-                                orgId,
-                                orgPhone: fromNumber,
-                                customerPhone: phone,
-                                customerName: customerName || "",
-                                quoteId: result.quoteId,
-                                jobId: result.jobId || createdJobId || "",
-                                jobDescription: richDescription.substring(0, 200),
-                                type: "quote_ready",
-                                // Don't auto-call immediately — wait for tech to review the quote first.
-                                // The callback status will be changed to "pending" when the tech approves
-                                // the quote from the dashboard, which then triggers the 5-min processor.
-                                status: "awaiting_review",
-                                contactPreference: "call",
-                                createdAt: admin.firestore.FieldValue.serverTimestamp()
-                            });
-                            console.log(`[Voice] Quote callback queued (awaiting tech review) for ${phone}, quoteId: ${result.quoteId}`);
+                            await Promise.all([
+                                db.collection("quotes").doc(result.quoteId).update({
+                                    status: "sent",
+                                    sentAt: admin.firestore.FieldValue.serverTimestamp(),
+                                    sentVia: "voice_callback",
+                                    autoSent: true,
+                                }),
+                                db.collection("pending_callbacks").add({
+                                    orgId,
+                                    orgPhone: fromNumber,
+                                    customerPhone: phone,
+                                    customerName: customerName || "",
+                                    quoteId: result.quoteId,
+                                    jobId: result.jobId || createdJobId || "",
+                                    jobDescription: richDescription.substring(0, 200),
+                                    type: "quote_ready",
+                                    status: "pending",
+                                    contactPreference: "call",
+                                    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                                }),
+                            ]);
+                            console.log(`[Voice] Full auto-quote enabled — callback queued immediately for ${phone}, quoteId: ${result.quoteId}`);
+                            return;
                         } catch (cbErr) {
-                            console.warn("[Voice] Callback creation failed:", (cbErr as Error).message);
-                            // Fallback to SMS
-                            try {
-                                const { sendSMS } = require("./sms");
-                                await sendSMS(phone, `${orgName}: Your quote is ready for review! View and approve it here: ${quoteUrl}  Reply STOP to opt out.`, orgId, fromNumber);
-                            } catch (smsErr2) {
-                                console.warn("[Voice] Callback SMS fallback also failed:", (smsErr2 as Error).message);
-                            }
+                            console.warn("[Voice] Auto-callback creation failed, falling back to SMS/email:", (cbErr as Error).message);
                         }
-                    } else {
-                        // Default fallback: send SMS
-                        try {
-                            const { sendSMS } = require("./sms");
-                            await sendSMS(phone, `${orgName}: Your quote is ready for review! View and approve it here: ${quoteUrl}  Reply STOP to opt out.`, orgId, fromNumber);
-                            console.log(`[Voice] Quote SMS (default) sent to ${phone} for quote ${result.quoteId}`);
-                        } catch (smsErr) {
-                            console.warn("[Voice] Default quote SMS failed:", (smsErr as Error).message);
-                        }
+                    }
+
+                    try {
+                        const { dispatchAutoApprovedQuote } = require("../email/quoteNotifications");
+                        const dispatchRes = await dispatchAutoApprovedQuote({
+                            orgId: orgId!,
+                            quoteId: result.quoteId,
+                            jobId: result.jobId || createdJobId,
+                            customerName,
+                            customerPhone: phone,
+                            customerEmail: email || undefined,
+                            preferredChannel: normalizedPref,
+                            smsFromNumber: fromNumber || undefined,
+                        });
+                        console.log(`[Voice] Full auto-quote dispatched (${dispatchRes?.sentVia || 'none'}) for quote ${result.quoteId}`);
+                    } catch (dispatchErr) {
+                        console.warn("[Voice] Auto-quote dispatch failed:", (dispatchErr as Error).message);
                     }
                 }).catch((quoteErr: Error) => {
                     console.warn("[Voice] Auto-quote failed (non-fatal):", quoteErr.message);
@@ -2495,10 +2494,13 @@ async function createTicketFromVoice(
         }
     }
 
-    // Fire-and-forget: send portal link to every voice caller
-    sendPortalLinkToCustomer(phone, orgId, email || undefined)
-        .then(() => console.log(`[Voice] Portal link sent to ${phone} after ticket creation`))
-        .catch((e: Error) => console.warn(`[Voice] Portal link send failed (non-fatal): ${e.message}`));
+    // Await portal link delivery before returning so serverless CPU cannot freeze before SMS sends
+    try {
+        await sendPortalLinkToCustomer(phone, orgId, email || undefined);
+        console.log(`[Voice] Portal link sent to ${phone} after ticket creation`);
+    } catch (e) {
+        console.warn(`[Voice] Portal link send failed (non-fatal): ${(e as Error).message}`);
+    }
 
     return ticketRef;
 }
@@ -3277,10 +3279,10 @@ export const handleQuoteCallbackGather = functions.https.onRequest(async (req, r
 The customer is asking a question about their service quote for "${session.jobDescription || "service"}".
 Quote Total: $${Number(cachedQuoteData.total || 0).toFixed(2)}
 Line Items: ${itemsDesc || "Flat rate"}
-Scope/Notes: ${cachedQuoteData.notes || cachedQuoteData.scopeOfWork || "Standard professional installation and service."}
+High-Level Scope Summary: ${formatCustomerScopeOfWork(cachedQuoteData, "Standard professional installation and service.")}
 Customer asked: "${SpeechResult}"
 
-Answer their question directly and accurately in 1 to 2 short spoken sentences (no markdown, no symbols), then end with: "Would you like to approve the quote and get scheduled, or would you like to request a change?"`;
+Answer their question directly at a high level in 1 to 2 short spoken sentences (do NOT read internal step-by-step technician instructions, no markdown, no symbols), then end with: "Would you like to approve the quote and get scheduled, or would you like to request a change?"`;
                     const qRes: any = await withTimeout(model.generateContent(qPrompt), 3500, "QuoteQA");
                     aiAnswer = sanitizeForTts(qRes.response.text().trim());
                 } catch (qErr) {

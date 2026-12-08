@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
-import { doc, getDoc, collection, addDoc, query, where, getDocs, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, collection, addDoc, query, where, getDocs, serverTimestamp, updateDoc, deleteField } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { db, functions } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
 import { Job, Quote, QuoteLineItem, MaterialItem, DEFAULT_OVERRUN_PROTECTION, Customer, RateCardMatrix, AlternateVendor } from '../types';
-import { sanitizeForFirestore } from '../lib/aiQuoteGenerator';
-import { ALL_JURISDICTIONS } from '../lib/quoteTerms';
+import { sanitizeForFirestore, resolveOrgHourlyRate, resolveOrgMaterialMarkup } from '../lib/aiQuoteGenerator';
+import { ALL_JURISDICTIONS, formatCustomerScopeOfWork } from '../lib/quoteTerms';
 import { recalculateDepositForQuote, createJobFromQuote } from '../lib/quoteService';
 import { useOrgWorkflow } from '../lib/workflowSettings';
 import { BillingTypePicker } from '../components/quote/BillingTypePicker';
@@ -168,6 +168,8 @@ export const CreateQuote: React.FC = () => {
     const [depositAmount, setDepositAmount] = useState(0);
     const [requiresDeposit, setRequiresDeposit] = useState(false);
     const [signatureRequired, setSignatureRequired] = useState(true);
+    const [termsRequired, setTermsRequired] = useState(true);
+    const [termsOverridden, setTermsOverridden] = useState(false);
     const [upfrontPolicy, setUpfrontPolicy] = useState<any>(null);
     const [evaluatedRule, setEvaluatedRule] = useState<string>('none');
     const [customJurisdictions, setCustomJurisdictions] = useState<any[]>([]);
@@ -323,6 +325,12 @@ export const CreateQuote: React.FC = () => {
                             }
                             if (quoteData.agreement.signatureRequired !== undefined) {
                                 setSignatureRequired(quoteData.agreement.signatureRequired);
+                            }
+                            if (quoteData.agreement.termsRequired !== undefined) {
+                                setTermsRequired(quoteData.agreement.termsRequired);
+                            }
+                            if (quoteData.agreement.termsOverridden) {
+                                setTermsOverridden(true);
                             }
                         }
                         if (quoteData.depositCondition) {
@@ -541,6 +549,10 @@ export const CreateQuote: React.FC = () => {
                             if (customJ) {
                                 setCustomJurisdictions(customJ);
                             }
+                            const orgRequiresTerms = orgData.settings?.termsConfig?.requireTermsAgreement !== false;
+                            if (!quoteId || !termsOverridden) {
+                                setTermsRequired(prev => (quoteId ? prev : orgRequiresTerms));
+                            }
                             
                             // Auto-apply upfront payment policy for new quotes
                             if (!quoteId) {
@@ -616,7 +628,7 @@ export const CreateQuote: React.FC = () => {
 
         if (type === 'labor') {
             defaultDesc = 'Standard Labor';
-            let hourlyRate = rateCard?.standardHourlyRate || 85;
+            let hourlyRate = resolveOrgHourlyRate(rateCard, organization, 85);
             
             const tierId = customerData?.billing?.defaultRateTierId;
             if (tierId && rateCard?.customRates) {
@@ -924,8 +936,8 @@ export const CreateQuote: React.FC = () => {
             setAiLoading(true);
             setAiError('');
             try {
-                const hourlyRate = rateCard?.standardHourlyRate || organization?.settings?.defaultHourlyRate || 100;
-                const markup = organization?.settings?.materialMarkup || 30;
+                const hourlyRate = resolveOrgHourlyRate(rateCard, organization, 100);
+                const markup = resolveOrgMaterialMarkup(rateCard, organization, 30);
                 const sourcingStrategy = (organization?.settings as any)?.sourcingStrategy || 'lowest_cost';
                 const defaultTargetVendor = organization?.settings?.defaultVendorId || (orgVendors[0]?.name) || 'Home Depot';
 
@@ -1080,7 +1092,7 @@ export const CreateQuote: React.FC = () => {
                 // 1. Labor line item
                 const durationMin = rec.estimatedDuration || 120;
                 const laborHours = Math.max(0.5, Math.round((durationMin / 60) * 2) / 2);
-                const hourlyRate = rateCard?.standardHourlyRate || organization?.settings?.defaultHourlyRate || 100;
+                const hourlyRate = resolveOrgHourlyRate(rateCard, organization, 100);
                 newLineItems.push({
                     id: `labor-${Date.now()}`,
                     type: 'labor',
@@ -1094,7 +1106,7 @@ export const CreateQuote: React.FC = () => {
                 });
 
                 // 2. Material line items
-                const markup = organization?.settings?.materialMarkup || 30;
+                const markup = resolveOrgMaterialMarkup(rateCard, organization, 30);
                 const parts = rec.partsNeeded || [];
                 const searchVendorCatalogFn = httpsCallable(functions, 'searchVendorCatalog');
                 const defaultTargetVendor = organization?.settings?.defaultVendorId || (orgVendors[0]?.name) || 'Home Depot';
@@ -1420,6 +1432,9 @@ export const CreateQuote: React.FC = () => {
                 quoteNumber: currentQuoteNumber,
                 version: (existingQuote?.version || 0) + 1,
                 scopeOfWork,
+                customerScopeSummary: (existingQuote && scopeOfWork === existingQuote.scopeOfWork && existingQuote.customerScopeSummary)
+                    ? existingQuote.customerScopeSummary
+                    : formatCustomerScopeOfWork(scopeOfWork),
                 lineItems,
                 subtotal,
                 taxRate,
@@ -1442,7 +1457,9 @@ export const CreateQuote: React.FC = () => {
                     requiresDeposit: depositRecalc.requiresDeposit,
                     depositAmount: depositRecalc.depositAmount,
                     depositPercent: depositRecalc.depositPercent,
-                    signatureRequired: signatureRequired
+                    signatureRequired: signatureRequired,
+                    termsRequired: termsRequired,
+                    ...(termsOverridden ? { termsOverridden: true } : {})
                 },
                 status: sendToCustomer ? 'sent' : (existingQuote?.status === 'tech_review' ? 'tech_review' : 'draft'),
                 depositCondition: depositCondition === 'policy' ? depositRecalc.evaluatedRule : depositCondition,
@@ -1460,22 +1477,40 @@ export const CreateQuote: React.FC = () => {
             if (existingQuote) {
                 docId = existingQuote.id;
                 const quoteRef = doc(db, 'quotes', docId);
-                const updateData = { ...quoteData };
-                delete (updateData as any).createdAt;
-                delete (updateData as any).createdBy;
+                const updateData: any = { ...quoteData };
+                delete updateData.createdAt;
+                delete updateData.createdBy;
 
-                // Add tech comment if provided
+                const nextNotes = [...(existingQuote.customerNotes || [])];
                 if (revisionComment.trim()) {
-                    const existingNotes = existingQuote.customerNotes || [];
-                    const techComment = {
+                    nextNotes.push({
                         text: revisionComment.trim(),
                         createdAt: new Date().toISOString(),
                         author: 'tech' as const,
                         type: 'message' as const,
-                    };
-                    updateData.customerNotes = [...existingNotes, techComment];
+                    });
                 }
 
+                if (sendToCustomer && existingQuote.status === 'tech_review') {
+                    const techLabel = user.displayName || user.email || 'Technician';
+                    nextNotes.push({
+                        text: `Quote revised and resent by ${techLabel} — awaiting customer response`,
+                        createdAt: new Date().toISOString(),
+                        author: 'system' as const,
+                        type: 'status_change' as const,
+                        waitingFor: 'customer' as const,
+                    });
+                    updateData.aiRevisionProposal = deleteField();
+
+                    const prevVersions = existingQuote.previousVersions ? [...existingQuote.previousVersions] : [];
+                    const archived: any = { ...existingQuote };
+                    delete archived.id;
+                    delete archived.previousVersions;
+                    prevVersions.push(archived);
+                    updateData.previousVersions = prevVersions;
+                }
+
+                updateData.customerNotes = nextNotes;
                 await updateDoc(quoteRef, sanitizeForFirestore(updateData));
             } else {
                 const docRef = await addDoc(collection(db, 'quotes'), sanitizeForFirestore(quoteData));
@@ -1546,6 +1581,7 @@ export const CreateQuote: React.FC = () => {
         }
 
         // Save quote to Firestore as 'sent'
+        const wasTechReview = existingQuote?.status === 'tech_review';
         const docId = await saveQuoteToFirestore(true);
         if (!docId) return;
 
@@ -1565,16 +1601,21 @@ export const CreateQuote: React.FC = () => {
                 jobId: job?.id,
                 scopeOfWork,
                 channels: deliveryChannels,
-                sentBy: user.displayName || user.email || 'Dispatcher'
+                sentBy: user.displayName || user.email || 'Dispatcher',
+                isRevision: wasTechReview
             });
 
             const channelLabels = channelsToSend.map(c => c === 'sms' ? 'SMS Text' : c === 'call' ? 'AI Call' : 'Email').join(' & ');
-            if (result.success) {
+            const failedMsgs = Object.values(result.errors || {});
+            if (result.success && failedMsgs.length === 0) {
                 toast.success(`Quote sent via ${channelLabels}!`);
             } else if (result.channelsDelivered.length > 0) {
                 toast.success(`Quote dispatched via ${result.channelsDelivered.map(c => c === 'sms' ? 'SMS' : c === 'call' ? 'AI Call' : 'Email').join(' & ')}`);
+                if (failedMsgs.length > 0) {
+                    toast.error(`Some channels failed: ${failedMsgs.join('; ')}`);
+                }
             } else {
-                toast.error('Could not complete all delivery channels, but quote was saved.');
+                toast.error(`Delivery failed: ${failedMsgs.join('; ') || 'Could not complete delivery, but quote was saved.'}`);
             }
         } catch (dispatchError: any) {
             console.error('Error dispatching quote delivery:', dispatchError);
@@ -2867,15 +2908,29 @@ export const CreateQuote: React.FC = () => {
                 <div className="bg-white rounded-xl shadow-sm border p-4 mb-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 mb-3 border-b border-gray-100">
                         <h2 className="text-sm font-semibold text-gray-900">Payment Terms & Agreement</h2>
-                        <label className="flex items-center gap-2 cursor-pointer select-none">
-                            <input
-                                type="checkbox"
-                                checked={signatureRequired}
-                                onChange={(e) => setSignatureRequired(e.target.checked)}
-                                className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
-                            />
-                            <span className="text-xs font-semibold text-gray-800">Require customer signature for approval</span>
-                        </label>
+                        <div className="flex flex-wrap items-center gap-4">
+                            <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    checked={signatureRequired}
+                                    onChange={(e) => setSignatureRequired(e.target.checked)}
+                                    className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
+                                />
+                                <span className="text-xs font-semibold text-gray-800">Require customer signature for approval</span>
+                            </label>
+                            <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    checked={termsRequired}
+                                    onChange={(e) => {
+                                        setTermsRequired(e.target.checked);
+                                        setTermsOverridden(true);
+                                    }}
+                                    className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
+                                />
+                                <span className="text-xs font-semibold text-gray-800">Require terms &amp; services agreement checkbox</span>
+                            </label>
+                        </div>
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">

@@ -14,6 +14,7 @@ import {
     Check
 } from 'lucide-react';
 import { Quote } from '../../types';
+import { getCustomerPortalBaseUrl } from '../../lib/quoteService';
 import toast from 'react-hot-toast';
 
 export interface QuoteDeliverySummaryBannerProps {
@@ -27,7 +28,13 @@ export const QuoteDeliverySummaryBanner: React.FC<QuoteDeliverySummaryBannerProp
 }) => {
     const [copied, setCopied] = useState(false);
 
-    const directCustomerUrl = `${window.location.origin}/quote/${quote.id}`;
+    const portalBase = getCustomerPortalBaseUrl();
+    const directCustomerUrl = quote.accessToken
+        ? `${portalBase}/t/${quote.accessToken}`
+        : `${portalBase}/quote/${quote.id}`;
+    const openCustomerHref = quote.accessToken
+        ? directCustomerUrl
+        : `${directCustomerUrl}?mode=customer`;
 
     const handleCopyLink = () => {
         navigator.clipboard.writeText(directCustomerUrl);
@@ -182,18 +189,38 @@ export const QuoteDeliverySummaryBanner: React.FC<QuoteDeliverySummaryBannerProp
 
                 {/* Channel: SMS */}
                 <div className={`p-4 rounded-xl border ${
-                    hasSms ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50 border-slate-200 opacity-60'
+                    smsLog?.status === 'failed' || smsLog?.status === 'undelivered'
+                        ? 'bg-red-50/60 border-red-200'
+                        : hasSms
+                            ? 'bg-emerald-50/50 border-emerald-200'
+                            : 'bg-slate-50 border-slate-200 opacity-60'
                 }`}>
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                            <div className={`p-1.5 rounded-lg ${hasSms ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'}`}>
+                            <div className={`p-1.5 rounded-lg ${
+                                smsLog?.status === 'failed' || smsLog?.status === 'undelivered'
+                                    ? 'bg-red-100 text-red-700'
+                                    : hasSms
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : 'bg-slate-200 text-slate-500'
+                            }`}>
                                 <MessageSquare className="w-4 h-4" />
                             </div>
                             <span className="text-xs font-bold text-slate-900">SMS Text Message</span>
                         </div>
                         {hasSms ? (
-                            <span className="text-[10px] font-bold uppercase tracking-wider bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
-                                {smsLog?.status === 'failed' ? 'Failed' : 'Delivered'}
+                            <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                                smsLog?.status === 'failed' || smsLog?.status === 'undelivered'
+                                    ? 'bg-red-100 text-red-800'
+                                    : smsLog?.status === 'delivered'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-blue-100 text-blue-800'
+                            }`}>
+                                {smsLog?.status === 'failed' || smsLog?.status === 'undelivered'
+                                    ? 'Failed'
+                                    : smsLog?.status === 'delivered'
+                                        ? 'Delivered'
+                                        : 'Sent'}
                             </span>
                         ) : (
                             <span className="text-[10px] text-slate-400 font-medium">Not used</span>
@@ -206,6 +233,9 @@ export const QuoteDeliverySummaryBanner: React.FC<QuoteDeliverySummaryBannerProp
                         <p className="text-[11px] text-slate-500 mt-0.5">
                             {smsLog?.sentAt ? formatTimestamp(smsLog.sentAt) : (hasSms && sentDateStr ? sentDateStr : 'Not sent via SMS')}
                         </p>
+                        {(smsLog?.status === 'failed' || smsLog?.status === 'undelivered') && smsLog?.details && (
+                            <p className="text-[11px] text-red-700 mt-1 line-clamp-2">{smsLog.details}</p>
+                        )}
                     </div>
                 </div>
 
@@ -265,7 +295,7 @@ export const QuoteDeliverySummaryBanner: React.FC<QuoteDeliverySummaryBannerProp
                         )}
                     </button>
                     <a
-                        href={`${directCustomerUrl}?mode=customer`}
+                        href={openCustomerHref}
                         target="_blank"
                         rel="noreferrer"
                         className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg flex items-center gap-1.5 transition"

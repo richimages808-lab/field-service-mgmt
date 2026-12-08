@@ -272,7 +272,7 @@ const TicketView: React.FC<{ data: TokenData; themeColor: string }> = ({ data, t
 
             {/* Linked resources */}
             {r.autoQuoteId && (
-                <a href={`/quote/${r.autoQuoteId}`} style={{
+                <a href={`/quote/${r.autoQuoteId}?mode=customer`} style={{
                     display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                     padding: '14px 18px', borderRadius: '10px', border: '2px solid #e5e7eb',
                     textDecoration: 'none', color: '#1a1a2e', fontWeight: '600', fontSize: '14px',

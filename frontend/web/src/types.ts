@@ -119,6 +119,9 @@ export interface Organization {
     //   'in_stock_only'          — Only allow scheduling when all materials are currently in stock
     materialSchedulingMode?: 'allow_all' | 'estimated_availability' | 'in_stock_only';
 
+    // Separated per-pillar automation modes ('manual' | 'partial' | 'auto')
+    automation?: OrgAutomationSettings;
+
     // Warehouse Cycle Count Configuration
     cycleCountConfig?: {
         enabled: boolean;
@@ -140,6 +143,17 @@ export type BillingMode = 'fixed' | 'time_and_materials' | 'per_job';
 export type PartsRule = 'schedule_anyway' | 'warn' | 'block';
 export type SchedulingMode = 'manual' | 'auto' | 'customer_picks';
 export type BillingType = 'fixed' | 'time_and_materials';
+
+export type AutomationLevel = 'manual' | 'partial' | 'auto';
+export type PartialSchedulingStyle = 'customer_picks' | 'ai_proposes';
+
+export interface OrgAutomationSettings {
+    quotes: AutomationLevel;
+    jobs: AutomationLevel;
+    scheduling: AutomationLevel;
+    followUps: AutomationLevel;
+    partialSchedulingStyle: PartialSchedulingStyle;
+}
 
 export interface OrgWorkflowSettings {
     teamType: TeamType;
@@ -983,6 +997,9 @@ export interface ProductService {
     name: string;
     description?: string;
     unit_price: number;
+    unit?: 'flat_rate' | 'per_hour' | 'diagnostic_fee' | 'per_unit' | 'per_foot' | string;
+    category?: string;
+    estimatedDuration?: number;
     tax_rate?: number; // percentage, e.g., 0.08
     gl_code?: string; // General Ledger code for accounting
     type: 'service' | 'material';
@@ -2073,7 +2090,8 @@ export interface Quote {
     previousVersions?: any[]; // Full copies of previous iterations
 
     // Scope of Work
-    scopeOfWork: string; // Detailed description
+    scopeOfWork: string; // Detailed description (internal/full steps)
+    customerScopeSummary?: string; // High-level customer-facing overview
     workCategory?: string | null;
     workSubcategory?: string | null;
     lineItems: QuoteLineItem[];
@@ -2130,6 +2148,9 @@ export interface Quote {
         depositPaymentUrl?: string; // Customer-facing payment URL
         depositPaymentMethod?: string; // 'card', 'ach', etc.
         signatureRequired: boolean;
+        termsRequired?: boolean; // Dispatcher-configurable per quote (falls back to org termsConfig.requireTermsAgreement)
+        termsOverridden?: boolean; // True when explicitly toggled on this quote vs org default
+        termsAgreed?: boolean; // Recorded when customer checks the terms checkbox
         customerSignature?: {
             dataUrl: string;
             signedAt: any;
@@ -2144,13 +2165,17 @@ export interface Quote {
     // Communication
     sentAt?: any;
     sentVia?: 'email' | 'sms' | 'link' | 'call' | 'both' | 'all' | string;
+    accessToken?: string;
     deliveryMethods?: Array<'email' | 'sms' | 'call'>;
     deliveryLog?: Array<{
         channel: 'email' | 'sms' | 'call';
         target: string;
         sentAt: any;
-        status: 'sent' | 'initiated' | 'failed' | 'delivered';
+        status: 'sent' | 'initiated' | 'failed' | 'delivered' | 'undelivered';
         details?: string;
+        sid?: string;
+        errorCode?: string | number;
+        errorMessage?: string;
     }>;
     viewedAt?: any;
     approvedAt?: any;

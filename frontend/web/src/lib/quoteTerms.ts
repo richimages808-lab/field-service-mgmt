@@ -46,9 +46,47 @@ export interface TermsConfig {
     orgTermsConfig?: OrgTermsConfig;
 }
 
+export interface JurisdictionLegalQAItem {
+    id: string;
+    question: string;
+    answer: string;
+    createdAt: string;
+    source?: 'ai' | 'fallback';
+}
+
+export interface LegalDocumentVersion {
+    id: string;
+    versionNumber: number;
+    savedAt: string; // ISO timestamp
+    label: string;
+    note?: string;
+    regionCode: string;
+    regionName: string;
+    caveats?: string;
+    reviewStatus?: 'pending_legal_review' | 'counsel_reviewed';
+    source?: 'ai' | 'fallback' | 'manual' | 'restore';
+    clauses: TermItem[];
+    overridesSnapshot?: Record<string, TermSectionOverride>;
+}
+
+export interface JurisdictionDocumentMeta {
+    code: string;
+    name: string;
+    country: string;
+    caveats?: string;
+    reviewStatus?: 'pending_legal_review' | 'counsel_reviewed';
+    disclaimerAcknowledged?: boolean;
+    saveVersionHistory?: boolean;
+    versions?: LegalDocumentVersion[];
+    source?: 'ai' | 'fallback' | 'manual';
+    updatedAt?: string;
+    qaHistory?: JurisdictionLegalQAItem[];
+}
+
 /** Organization-level T&C configuration stored in Firestore */
 export interface OrgTermsConfig {
     customJurisdictions?: JurisdictionInfo[];
+    jurisdictionDocuments?: Record<string, JurisdictionDocumentMeta>;
     globalOverrides?: {
         payment?: TermSectionOverride;
         scope?: TermSectionOverride;
@@ -70,10 +108,100 @@ export interface OrgTermsConfig {
     defaultValidDays?: number;
     defaultCancellationHours?: number;
     defaultDisputeResolutionDays?: number;
+    requireTermsAgreement?: boolean;
     companyLegalName?: string;
     arbitrationVenue?: string;
     updatedAt?: any;
     updatedBy?: string;
+}
+
+/**
+ * Determine whether the customer must check the Terms & Conditions agreement box before approving.
+ * Respects per-quote override first, falling back to the organization setting (default: true).
+ */
+export function isTermsAgreementRequired(
+    quoteAgreement?: { termsRequired?: boolean },
+    orgTermsConfig?: OrgTermsConfig
+): boolean {
+    if (quoteAgreement?.termsRequired !== undefined) {
+        return quoteAgreement.termsRequired;
+    }
+    return orgTermsConfig?.requireTermsAgreement !== false;
+}
+
+/**
+ * Determine whether a quote is still awaiting dispatcher/technician review and must stay hidden
+ * from customer pricing/approval views until reviewed and sent (or auto-dispatched under Full Automation).
+ */
+export function isQuotePendingTechReview(
+    quote?: { status?: string; sentAt?: any } | null,
+    isInternal: boolean = false
+): boolean {
+    if (!quote || isInternal) return false;
+    return !quote.sentAt || quote.status === 'draft';
+}
+
+/**
+ * Extract a concise, high-level customer-facing summary from a quote or scope string.
+ * Removes internal technician step-by-step procedures (`Proposed Work: Step 1...`), metadata tags,
+ * and third-person boilerplate while keeping full technical details intact internally for staff.
+ */
+export function formatCustomerScopeOfWork(
+    quoteOrScope?: string | { customerScopeSummary?: string; scopeOfWork?: string; customerDescription?: string } | null,
+    fallback: string = 'Service and repair as requested.'
+): string {
+    if (!quoteOrScope) return fallback;
+
+    const cleanTags = (text: string): string => text
+        .replace(/^\[(?:Refined AI Estimate Iteration v\d+|Portal Quote Request|Public Portal Request)\]\s*/gim, '')
+        .replace(/^Category of Work:.*$/gim, '')
+        .replace(/^Urgency:\s*[a-z0-9_-]+\s*/gim, '')
+        .replace(/\n*Safety Notes:[\s\S]*$/i, '')
+        .trim();
+
+    const stripStepDetails = (text: string): string => text
+        .replace(/\n*Proposed Work:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .replace(/\bStep\s*1\s*[:\.-][\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .trim();
+
+    const polishLeadIn = (text: string): string => {
+        const cleaned = text
+            .replace(/^(?:Assessment|Summary|Overview)\s*:\s*/i, '')
+            .replace(/^(?:The\s+)?customer\s+(?:is\s+requesting|needs|wants|would\s+like)\s+(?:to\s+have\s+|the\s+|a\s+)?/i, '')
+            .trim();
+        if (!cleaned) return '';
+        return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    };
+
+    if (typeof quoteOrScope === 'object' && quoteOrScope.customerScopeSummary?.trim()) {
+        const explicit = polishLeadIn(stripStepDetails(cleanTags(quoteOrScope.customerScopeSummary)));
+        if (explicit) return explicit;
+    }
+
+    const rawScope = typeof quoteOrScope === 'string'
+        ? quoteOrScope
+        : (quoteOrScope.scopeOfWork || quoteOrScope.customerDescription || '');
+    const normalized = cleanTags(rawScope);
+    if (!normalized) return fallback;
+
+    const assessmentMatch = normalized.match(/Assessment:\s*([\s\S]*?)(?=\n*Proposed Work:|\n*Customer Request:|\bStep\s*1\s*[:\.-]|$)/i);
+    if (assessmentMatch && assessmentMatch[1]?.trim()) {
+        const summary = polishLeadIn(stripStepDetails(assessmentMatch[1]));
+        if (summary) return summary;
+    }
+
+    const withoutSteps = stripStepDetails(normalized);
+    const strippedRequestOnly = withoutSteps.replace(/^Customer Request:\s*/im, '').trim();
+    if (strippedRequestOnly) {
+        return polishLeadIn(strippedRequestOnly) || fallback;
+    }
+
+    const requestMatch = normalized.match(/Customer Request:\s*([\s\S]*?)$/i);
+    if (requestMatch && requestMatch[1]?.trim()) {
+        return polishLeadIn(requestMatch[1]) || fallback;
+    }
+
+    return fallback;
 }
 
 export interface TermSectionOverride {
@@ -779,4 +907,67 @@ export function getDefaultTermIdsForJurisdiction(jurisdictionCode: string): { ca
         }
     }
     return result;
+}
+
+/**
+ * Return unique jurisdiction codes that have saved custom regions, overrides,
+ * or stored regional document metadata (caveats / Q&A / review status).
+ */
+export function getConfiguredRegions(orgConfig?: OrgTermsConfig): string[] {
+    if (!orgConfig) return [];
+    const seen = new Set<string>();
+    (orgConfig.customJurisdictions || []).forEach((j) => {
+        if (j?.code) seen.add(j.code);
+    });
+    Object.keys(orgConfig.jurisdictionOverrides || {}).forEach((code) => {
+        if (code) seen.add(code);
+    });
+    Object.keys(orgConfig.jurisdictionDocuments || {}).forEach((code) => {
+        if (code) seen.add(code);
+    });
+    return Array.from(seen);
+}
+
+/**
+ * Create a dated & timestamped regional legal document snapshot and prepend/append
+ * cleanly (capped at maxVersions) without mutating earlier snapshots.
+ */
+export function appendRegionVersionSnapshot(
+    existingVersions: LegalDocumentVersion[] | undefined,
+    params: {
+        regionCode: string;
+        regionName: string;
+        caveats?: string;
+        reviewStatus?: 'pending_legal_review' | 'counsel_reviewed';
+        source?: 'ai' | 'fallback' | 'manual' | 'restore';
+        note?: string;
+        clauses: TermItem[];
+        overridesSnapshot?: Record<string, TermSectionOverride>;
+        savedAt?: string;
+    },
+    maxVersions: number = 25
+): { version: LegalDocumentVersion; versions: LegalDocumentVersion[] } {
+    const current = Array.isArray(existingVersions) ? existingVersions : [];
+    const maxExistingNum = current.reduce((max, v) => Math.max(max, v.versionNumber || 0), 0);
+    const versionNumber = maxExistingNum + 1;
+    const savedAt = params.savedAt || new Date().toISOString();
+    const formattedDateTime = new Date(savedAt).toLocaleString();
+    const note = (params.note || '').trim();
+    const version: LegalDocumentVersion = {
+        id: `ver_${versionNumber}_${Date.now()}`,
+        versionNumber,
+        savedAt,
+        label: note ? `v${versionNumber} · ${formattedDateTime} — ${note}` : `v${versionNumber} · ${formattedDateTime}`,
+        ...(note ? { note } : {}),
+        regionCode: params.regionCode,
+        regionName: params.regionName,
+        caveats: params.caveats || '',
+        reviewStatus: params.reviewStatus || 'pending_legal_review',
+        source: params.source || 'manual',
+        clauses: params.clauses.map((c) => ({ ...c })),
+        ...(params.overridesSnapshot ? { overridesSnapshot: JSON.parse(JSON.stringify(params.overridesSnapshot)) } : {}),
+    };
+
+    const nextVersions = [version, ...current].slice(0, maxVersions);
+    return { version, versions: nextVersions };
 }

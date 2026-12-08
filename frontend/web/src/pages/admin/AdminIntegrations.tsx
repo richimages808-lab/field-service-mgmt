@@ -5,6 +5,7 @@ import { ArrowLeft, CreditCard, FileText, Calculator, Landmark, Check, AlertCirc
 import { toast } from 'react-hot-toast';
 import { doc, getDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../../firebase';
+import { SettingsSectionAccordion, SettingsBooleanSelect } from '../../components/settings/SettingsDropdownUI';
 
 interface AdminIntegrationsProps {
     isEmbedded?: boolean;
@@ -107,65 +108,60 @@ export const AdminIntegrations: React.FC<AdminIntegrationsProps> = ({ isEmbedded
                 </header>
             )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <div className="space-y-4">
+                {/* 1. Payment Gateways */}
+                <SettingsSectionAccordion
+                    id="integrations-payment-gateways"
+                    title="1. Payment Gateways"
+                    subtitle="Connect card & ACH processing for customer quotes and invoices."
+                    icon={<CreditCard className="w-4 h-4" />}
+                    summary={stripeEnabled ? 'Stripe Connected' : 'Offline Payments Only'}
+                    defaultOpen={true}
+                >
+                    <div className="space-y-4">
+                        <SettingsBooleanSelect
+                            id="integrations-stripe-enabled"
+                            label="Stripe Online Payments (Credit Cards & ACH)"
+                            value={stripeEnabled}
+                            onChange={async (nextState) => {
+                                if (!orgId || nextState === stripeEnabled) return;
+                                await handleToggleStripe();
+                            }}
+                            trueLabel="Connected — Accept online card & ACH payments via Stripe"
+                            falseLabel="Disconnected — Cash / Check offline payments only"
+                            trueDescription="Customers can pay deposits and final invoices online using Stripe."
+                            falseDescription="Online card payments disabled; offline payments remain available."
+                        />
 
-
-                {/* 2. Payment Gateways */}
-                <div className="bg-white rounded-lg shadow p-6">
-                    <div className="flex items-center gap-3 mb-4">
-                        <div className="bg-green-100 p-2 rounded-lg">
-                            <CreditCard className="w-6 h-6 text-green-600" />
+                        <div className="bg-yellow-50 p-3 rounded-lg border border-yellow-200 text-xs text-yellow-800 flex items-start gap-2">
+                            <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                            <p>Offline payments (Cash / Check) are always enabled regardless of gateway status.</p>
                         </div>
-                        <h2 className="text-xl font-bold text-gray-800">Payment Gateways</h2>
                     </div>
+                </SettingsSectionAccordion>
 
-                    <div className="border rounded-lg p-4 mb-4 flex justify-between items-center">
-                        <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 bg-blue-600 rounded flex items-center justify-center text-white font-bold">S</div>
-                            <div>
-                                <h3 className="font-bold">Stripe Payments</h3>
-                                <p className="text-xs text-gray-500">Credit cards & ACH</p>
-                            </div>
-                        </div>
-                        <button
-                            onClick={handleToggleStripe}
-                            className={`px-3 py-1 rounded-full text-xs font-medium ${stripeEnabled ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600'}`}
-                        >
-                            {stripeEnabled ? 'Connected' : 'Connect'}
-                        </button>
-                    </div>
-
-                    <div className="bg-yellow-50 p-3 rounded text-xs text-yellow-800 flex items-start gap-2">
-                        <AlertCircle className="w-4 h-4 mt-0.5" />
-                        <p>Offline payments (Cash/Check) are always enabled.</p>
-                    </div>
-                </div>
-
-                {/* 3. Accounting */}
-                <div className="bg-white rounded-lg shadow p-6">
-                    <div className="flex items-center gap-3 mb-4">
-                        <div className="bg-green-100 p-2 rounded-lg">
-                            <Landmark className="w-6 h-6 text-green-600" />
-                        </div>
-                        <h2 className="text-xl font-bold text-gray-800">Accounting Sync</h2>
-                    </div>
-                    <p className="text-gray-600 mb-6 text-sm">
-                        Automatically sync invoices and payments to your accounting software.
-                    </p>
-
-                    <div className="border rounded-lg p-4 mb-4 flex justify-between items-center opacity-75">
+                {/* 2. Accounting Sync */}
+                <SettingsSectionAccordion
+                    id="integrations-accounting"
+                    title="2. Accounting Sync"
+                    subtitle="Automatically sync invoices and payments to your accounting software."
+                    icon={<Landmark className="w-4 h-4" />}
+                    summary="Coming Soon"
+                    defaultOpen={false}
+                >
+                    <div className="border rounded-lg p-4 flex justify-between items-center bg-gray-50/60">
                         <div className="flex items-center gap-3">
                             <div className="w-10 h-10 bg-green-700 rounded flex items-center justify-center text-white font-bold">QB</div>
                             <div>
-                                <h3 className="font-bold">QuickBooks Online</h3>
-                                <p className="text-xs text-gray-500">Sync invoices & customers</p>
+                                <h3 className="font-bold text-gray-900">QuickBooks Online</h3>
+                                <p className="text-xs text-gray-500">Sync invoices &amp; customers automatically</p>
                             </div>
                         </div>
-                        <button disabled className="px-3 py-1 rounded-full text-xs bg-gray-100 text-gray-400 cursor-not-allowed">
+                        <span className="px-3 py-1 rounded-full text-xs bg-gray-100 text-gray-500 font-medium">
                             Coming Soon
-                        </button>
+                        </span>
                     </div>
-                </div>
+                </SettingsSectionAccordion>
             </div>
         </div>
     );

@@ -54,6 +54,11 @@ import { TrackerAccountLogin } from '../../types';
 import { TrackerPassThroughModal } from '../inventory/TrackerPassThroughModal';
 import { subscribeTrackerDevices } from '../../lib/trackerDevices';
 import { TrackerDevice } from '../../types/trackerDevices';
+import {
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+    SettingsBooleanSelect,
+} from './SettingsDropdownUI';
 
 export interface AssetTrackerDeviceManagerProps {
     settings: any;
@@ -703,325 +708,233 @@ export const AssetTrackerDeviceManager: React.FC<AssetTrackerDeviceManagerProps>
                     </div>
 
             {/* SECTION 4: Interactive Field Service Tracker Alert Workflows & Operational Modes Options */}
-            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5">
-                <div>
-                    <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-                        <Zap className="w-5 h-5 text-indigo-600" />
-                        Custom Operational Alert Workflows & Anti-Theft Modes
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                        Enable and configure business rules right from this page to automate alerts across your fleet, tools, and safety equipment.
-                    </p>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            <SettingsSectionAccordion
+                id="tracker-operational-alerts"
+                title="Custom Operational Alert Workflows & Anti-Theft Modes"
+                subtitle="Enable and configure automated fleet, tool, safety inspection, and lockbox alerts using dropdown controls."
+                icon={<Zap className="w-4 h-4" />}
+                summary={`${[
+                    customerTrafficSmsEnabled,
+                    afterHoursTheftEnabled,
+                    engineIdleEnabled,
+                    jobsiteArrivalEnabled,
+                    safetyInspectionEnabled,
+                    lockboxAntiTheftEnabled,
+                ].filter(Boolean).length} of 6 modes active`}
+                defaultOpen={true}
+            >
+                <div className="space-y-4">
                     {/* Mode 1: En-Route Traffic Customer Text */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        customerTrafficSmsEnabled ? 'bg-blue-50/50 border-blue-300 ring-2 ring-blue-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        customerTrafficSmsEnabled ? 'bg-blue-50/40 border-blue-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-blue-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <Navigation className="w-4 h-4" /> En-Route Traffic Customer Text
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${customerTrafficSmsEnabled ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {customerTrafficSmsEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Automatically dispatches SMS text to customers with updated arrival times when truck GPS detects unexpected traffic delays.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={customerTrafficSmsEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsCustomerTrafficSms: e.target.checked });
-                                        toast.success(e.target.checked ? 'En-Route Traffic Alerts enabled.' : 'En-Route Traffic Alerts disabled.');
-                                    }}
-                                    className="rounded text-blue-600 focus:ring-blue-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable Customer Traffic SMS</span>
-                            </label>
-                            {customerTrafficSmsEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Delay Threshold:</span>
-                                    <select
-                                        value={trafficThresholdMin}
-                                        onChange={(e) => {
-                                            const val = parseInt(e.target.value);
-                                            onUpdateSettings({ trackerAlertCustomerTrafficThresholdMin: val });
-                                            toast.success(`Traffic threshold set to ${val} mins.`);
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value={5}>5 Minutes Delay</option>
-                                        <option value={10}>10 Minutes Delay (Standard)</option>
-                                        <option value={15}>15 Minutes Delay</option>
-                                        <option value={20}>20 Minutes Delay</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-traffic-sms"
+                            label="1. En-Route Traffic Customer Text"
+                            help="Automatically dispatches an SMS text to customers with updated arrival times when truck GPS detects unexpected traffic delays."
+                            value={customerTrafficSmsEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsCustomerTrafficSms: val });
+                                toast.success(val ? 'En-Route Traffic Alerts enabled.' : 'En-Route Traffic Alerts disabled.');
+                            }}
+                            trueLabel="Enabled — Auto-text customers when truck is delayed in traffic"
+                            falseLabel="Disabled — Do not send automatic traffic delay texts"
+                        />
+                        {customerTrafficSmsEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-traffic-threshold"
+                                label="Delay Threshold"
+                                value={String(trafficThresholdMin)}
+                                onChange={(raw) => {
+                                    const val = parseInt(raw, 10);
+                                    onUpdateSettings({ trackerAlertCustomerTrafficThresholdMin: val });
+                                    toast.success(`Traffic threshold set to ${val} mins.`);
+                                }}
+                                options={[
+                                    { value: '5', label: '5 Minutes Delay' },
+                                    { value: '10', label: '10 Minutes Delay (Standard)' },
+                                    { value: '15', label: '15 Minutes Delay' },
+                                    { value: '20', label: '20 Minutes Delay' },
+                                ]}
+                            />
+                        )}
                     </div>
 
                     {/* Mode 2: After-Hours Theft Geofence Alert */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        afterHoursTheftEnabled ? 'bg-red-50/50 border-red-300 ring-2 ring-red-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        afterHoursTheftEnabled ? 'bg-red-50/40 border-red-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-red-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <ShieldAlert className="w-4 h-4" /> After-Hours Theft Geofence
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${afterHoursTheftEnabled ? 'bg-red-100 text-red-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {afterHoursTheftEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Dispatches emergency SMS to owner & dispatcher if a service van or trailer moves outside standard operational hours.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={afterHoursTheftEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsAfterHoursTheft: e.target.checked });
-                                        toast.success(e.target.checked ? 'After-Hours Theft Alerts enabled.' : 'After-Hours Theft Alerts disabled.');
-                                    }}
-                                    className="rounded text-red-600 focus:ring-red-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable After-Hours Theft Alert</span>
-                            </label>
-                            {afterHoursTheftEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Monitoring Window:</span>
-                                    <select
-                                        value={afterHoursWindow}
-                                        onChange={(e) => {
-                                            onUpdateSettings({ trackerAlertsAfterHoursWindow: e.target.value });
-                                            toast.success('Updated After-Hours monitoring window.');
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value="8pm_6am">8 PM - 6 AM (Nightly)</option>
-                                        <option value="6pm_6am">6 PM - 6 AM (Extended)</option>
-                                        <option value="24_7_weekend">24/7 Weekends & Nights</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-after-hours-theft"
+                            label="2. After-Hours Theft Geofence Alert"
+                            help="Dispatches emergency SMS to owner & dispatcher if a service van or trailer moves outside standard operational hours."
+                            value={afterHoursTheftEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsAfterHoursTheft: val });
+                                toast.success(val ? 'After-Hours Theft Alerts enabled.' : 'After-Hours Theft Alerts disabled.');
+                            }}
+                            trueLabel="Enabled — Alert owner & dispatcher on unauthorized movement"
+                            falseLabel="Disabled — No after-hours movement alerts"
+                        />
+                        {afterHoursTheftEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-after-hours-window"
+                                label="Monitoring Window"
+                                value={afterHoursWindow}
+                                onChange={(val) => {
+                                    onUpdateSettings({ trackerAlertsAfterHoursWindow: val });
+                                    toast.success('Updated After-Hours monitoring window.');
+                                }}
+                                options={[
+                                    { value: '8pm_6am', label: '8 PM – 6 AM (Nightly)' },
+                                    { value: '6pm_6am', label: '6 PM – 6 AM (Extended)' },
+                                    { value: '24_7_weekend', label: '24/7 Weekends & Nights' },
+                                ]}
+                            />
+                        )}
                     </div>
 
                     {/* Mode 3: Engine Idle & Telemetry Alert */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        engineIdleEnabled ? 'bg-amber-50/50 border-amber-300 ring-2 ring-amber-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        engineIdleEnabled ? 'bg-amber-50/40 border-amber-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-amber-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <Truck className="w-4 h-4" /> Engine Idle & Telemetry
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${engineIdleEnabled ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {engineIdleEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Monitors vehicle cellular telemetry and alerts fleet managers when service trucks idle continuously beyond allowed threshold.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={engineIdleEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsEngineIdle: e.target.checked });
-                                        toast.success(e.target.checked ? 'Engine Idle Alerts enabled.' : 'Engine Idle Alerts disabled.');
-                                    }}
-                                    className="rounded text-amber-600 focus:ring-amber-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable Engine Idle Alert</span>
-                            </label>
-                            {engineIdleEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Max Idle Threshold:</span>
-                                    <select
-                                        value={engineIdleThresholdMin}
-                                        onChange={(e) => {
-                                            const val = parseInt(e.target.value);
-                                            onUpdateSettings({ trackerAlertsEngineIdleThresholdMin: val });
-                                            toast.success(`Max idle threshold set to ${val} mins.`);
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value={10}>10 Minutes Max</option>
-                                        <option value={15}>15 Minutes Max (Standard)</option>
-                                        <option value={30}>30 Minutes Max</option>
-                                        <option value={45}>45 Minutes Max</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-engine-idle"
+                            label="3. Engine Idle & Telemetry Alert"
+                            help="Monitors vehicle cellular telemetry and alerts fleet managers when service trucks idle continuously beyond allowed threshold."
+                            value={engineIdleEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsEngineIdle: val });
+                                toast.success(val ? 'Engine Idle Alerts enabled.' : 'Engine Idle Alerts disabled.');
+                            }}
+                            trueLabel="Enabled — Alert fleet managers on excessive engine idling"
+                            falseLabel="Disabled — Do not monitor idle thresholds"
+                        />
+                        {engineIdleEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-idle-threshold"
+                                label="Max Idle Threshold"
+                                value={String(engineIdleThresholdMin)}
+                                onChange={(raw) => {
+                                    const val = parseInt(raw, 10);
+                                    onUpdateSettings({ trackerAlertsEngineIdleThresholdMin: val });
+                                    toast.success(`Max idle threshold set to ${val} mins.`);
+                                }}
+                                options={[
+                                    { value: '10', label: '10 Minutes Max' },
+                                    { value: '15', label: '15 Minutes Max (Standard)' },
+                                    { value: '30', label: '30 Minutes Max' },
+                                    { value: '45', label: '45 Minutes Max' },
+                                ]}
+                            />
+                        )}
                     </div>
 
                     {/* Mode 4: Auto Jobsite Arrival Check-In */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        jobsiteArrivalEnabled ? 'bg-emerald-50/50 border-emerald-300 ring-2 ring-emerald-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        jobsiteArrivalEnabled ? 'bg-emerald-50/40 border-emerald-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-emerald-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <MapPin className="w-4 h-4" /> Auto Jobsite Arrival Check-In
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${jobsiteArrivalEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {jobsiteArrivalEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Automatically timestamps technician job start & completion when truck GPS crosses customer property geofence.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={jobsiteArrivalEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsJobsiteArrivalCheckin: e.target.checked });
-                                        toast.success(e.target.checked ? 'Auto Jobsite Check-In enabled.' : 'Auto Jobsite Check-In disabled.');
-                                    }}
-                                    className="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable Auto Check-In</span>
-                            </label>
-                            {jobsiteArrivalEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Geofence Check-In Radius:</span>
-                                    <select
-                                        value={jobsiteArrivalRadiusFt}
-                                        onChange={(e) => {
-                                            const val = parseInt(e.target.value);
-                                            onUpdateSettings({ trackerAlertsJobsiteArrivalRadiusFt: val });
-                                            toast.success(`Check-in radius set to ${val} ft.`);
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value={100}>100 Feet (Tight Gate)</option>
-                                        <option value={250}>250 Feet (Standard Property)</option>
-                                        <option value={500}>500 Feet (Large Industrial Site)</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-jobsite-checkin"
+                            label="4. Auto Jobsite Arrival Check-In"
+                            help="Automatically timestamps technician job start & completion when truck GPS crosses customer property geofence."
+                            value={jobsiteArrivalEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsJobsiteArrivalCheckin: val });
+                                toast.success(val ? 'Auto Jobsite Check-In enabled.' : 'Auto Jobsite Check-In disabled.');
+                            }}
+                            trueLabel="Enabled — Auto-timestamp arrival inside property geofence"
+                            falseLabel="Disabled — Manual job clock-in only"
+                        />
+                        {jobsiteArrivalEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-checkin-radius"
+                                label="Geofence Check-In Radius"
+                                value={String(jobsiteArrivalRadiusFt)}
+                                onChange={(raw) => {
+                                    const val = parseInt(raw, 10);
+                                    onUpdateSettings({ trackerAlertsJobsiteArrivalRadiusFt: val });
+                                    toast.success(`Check-in radius set to ${val} ft.`);
+                                }}
+                                options={[
+                                    { value: '100', label: '100 Feet (Tight Gate)' },
+                                    { value: '250', label: '250 Feet (Standard Property)' },
+                                    { value: '500', label: '500 Feet (Large Industrial Site)' },
+                                ]}
+                            />
+                        )}
                     </div>
 
                     {/* Mode 5: Safety Inspection Due Alert */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        safetyInspectionEnabled ? 'bg-purple-50/50 border-purple-300 ring-2 ring-purple-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        safetyInspectionEnabled ? 'bg-purple-50/40 border-purple-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-purple-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <HardHat className="w-4 h-4" /> Safety Inspection Due Alert
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${safetyInspectionEnabled ? 'bg-purple-100 text-purple-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {safetyInspectionEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Auto-alerts technician & safety officer when tagged gas detectors, safety harnesses, or ladders are due for calibration.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={safetyInspectionEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsSafetyInspectionDue: e.target.checked });
-                                        toast.success(e.target.checked ? 'Safety Inspection Alerts enabled.' : 'Safety Inspection Alerts disabled.');
-                                    }}
-                                    className="rounded text-purple-600 focus:ring-purple-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable Safety Inspection Alert</span>
-                            </label>
-                            {safetyInspectionEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Advance Lead Time Notice:</span>
-                                    <select
-                                        value={safetyLeadDays}
-                                        onChange={(e) => {
-                                            const val = parseInt(e.target.value);
-                                            onUpdateSettings({ trackerAlertsSafetyLeadDays: val });
-                                            toast.success(`Safety lead time set to ${val} days notice.`);
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value={7}>7 Days Notice</option>
-                                        <option value={14}>14 Days Notice (Standard)</option>
-                                        <option value={30}>30 Days Notice</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-safety-inspection"
+                            label="5. Safety Inspection Due Alert"
+                            help="Auto-alerts technician & safety officer when tagged gas detectors, safety harnesses, or ladders are due for calibration."
+                            value={safetyInspectionEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsSafetyInspectionDue: val });
+                                toast.success(val ? 'Safety Inspection Alerts enabled.' : 'Safety Inspection Alerts disabled.');
+                            }}
+                            trueLabel="Enabled — Alert ahead of safety calibration due dates"
+                            falseLabel="Disabled — Track safety inspections manually"
+                        />
+                        {safetyInspectionEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-safety-lead-days"
+                                label="Advance Lead Time Notice"
+                                value={String(safetyLeadDays)}
+                                onChange={(raw) => {
+                                    const val = parseInt(raw, 10);
+                                    onUpdateSettings({ trackerAlertsSafetyLeadDays: val });
+                                    toast.success(`Safety lead time set to ${val} days notice.`);
+                                }}
+                                options={[
+                                    { value: '7', label: '7 Days Notice' },
+                                    { value: '14', label: '14 Days Notice (Standard)' },
+                                    { value: '30', label: '30 Days Notice' },
+                                ]}
+                            />
+                        )}
                     </div>
 
                     {/* Mode 6: Jobsite Lockbox Anti-Theft Sensor */}
-                    <div className={`p-5 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
-                        lockboxAntiTheftEnabled ? 'bg-indigo-50/50 border-indigo-300 ring-2 ring-indigo-500/10 shadow-sm' : 'bg-slate-50 border-slate-200 opacity-75'
+                    <div className={`p-4 rounded-xl border transition-all space-y-3 ${
+                        lockboxAntiTheftEnabled ? 'bg-indigo-50/40 border-indigo-200' : 'bg-slate-50/70 border-slate-200'
                     }`}>
-                        <div className="space-y-2">
-                            <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2 text-indigo-700 font-extrabold text-xs uppercase tracking-wider">
-                                    <Package className="w-4 h-4" /> Jobsite Lockbox Anti-Theft
-                                </div>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${lockboxAntiTheftEnabled ? 'bg-indigo-100 text-indigo-800' : 'bg-slate-200 text-slate-600'}`}>
-                                    {lockboxAntiTheftEnabled ? '✓ Enabled' : 'Disabled'}
-                                </span>
-                            </div>
-                            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                                Triggers high-frequency satellite GPS tracking if a jobsite equipment lockbox is opened without an active job dispatch.
-                            </p>
-                        </div>
-                        <div className="pt-3 border-t border-slate-200/80 space-y-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={lockboxAntiTheftEnabled}
-                                    onChange={(e) => {
-                                        onUpdateSettings({ trackerAlertsLockboxAntiTheft: e.target.checked });
-                                        toast.success(e.target.checked ? 'Lockbox Anti-Theft enabled.' : 'Lockbox Anti-Theft disabled.');
-                                    }}
-                                    className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
-                                />
-                                <span className="text-xs font-extrabold text-slate-800">Enable Lockbox Sensor</span>
-                            </label>
-                            {lockboxAntiTheftEnabled && (
-                                <div className="space-y-1">
-                                    <span className="text-[11px] font-bold text-slate-500">Sensor Sensitivity:</span>
-                                    <select
-                                        value={lockboxSensitivity}
-                                        onChange={(e) => {
-                                            onUpdateSettings({ trackerAlertsLockboxSensitivity: e.target.value });
-                                            toast.success('Updated lockbox sensor sensitivity.');
-                                        }}
-                                        className="w-full px-2.5 py-1.5 border rounded-lg text-xs font-bold text-slate-800 bg-white"
-                                    >
-                                        <option value="low">Low (Standard Access)</option>
-                                        <option value="medium">Medium (Vibration Sensor)</option>
-                                        <option value="high">High (Instant Satellite Emergency)</option>
-                                    </select>
-                                </div>
-                            )}
-                        </div>
+                        <SettingsBooleanSelect
+                            id="tracker-mode-lockbox"
+                            label="6. Jobsite Lockbox Anti-Theft Sensor"
+                            help="Triggers high-frequency satellite GPS tracking if a jobsite equipment lockbox is opened without an active job dispatch."
+                            value={lockboxAntiTheftEnabled}
+                            onChange={(val) => {
+                                onUpdateSettings({ trackerAlertsLockboxAntiTheft: val });
+                                toast.success(val ? 'Lockbox Anti-Theft enabled.' : 'Lockbox Anti-Theft disabled.');
+                            }}
+                            trueLabel="Enabled — High-frequency GPS alert on unscheduled opening"
+                            falseLabel="Disabled — Lockbox sensor alerts turned off"
+                        />
+                        {lockboxAntiTheftEnabled && (
+                            <SettingsSelectRow
+                                id="tracker-lockbox-sensitivity"
+                                label="Sensor Sensitivity"
+                                value={lockboxSensitivity}
+                                onChange={(val) => {
+                                    onUpdateSettings({ trackerAlertsLockboxSensitivity: val });
+                                    toast.success('Updated lockbox sensor sensitivity.');
+                                }}
+                                options={[
+                                    { value: 'low', label: 'Low (Standard Access)' },
+                                    { value: 'medium', label: 'Medium (Vibration Sensor)' },
+                                    { value: 'high', label: 'High (Instant Satellite Emergency)' },
+                                ]}
+                            />
+                        )}
                     </div>
                 </div>
-            </div>
+            </SettingsSectionAccordion>
 
             {/* Ecosystem Login Pass-Through Modal */}
             <TrackerPassThroughModal

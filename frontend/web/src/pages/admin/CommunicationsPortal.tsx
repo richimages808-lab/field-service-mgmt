@@ -19,6 +19,13 @@ import { Link, useNavigate } from 'react-router-dom';
 import { PortalTicket, Quote } from '../../types';
 import { InlineAIQuotePanel } from '../../components/InlineAIQuotePanel';
 import { SMSAutomationManager } from '../../components/admin/SMSAutomationManager';
+import { AutomationModesPanel } from '../../components/settings/AutomationModesPanel';
+import {
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+    SettingsBooleanSelect,
+} from '../../components/settings/SettingsDropdownUI';
+import { useOrgWorkflow } from '../../lib/workflowSettings';
 
 /* ═══════════════════════════════════════════════════
  *  INTEGRATION PLATFORM DEFINITIONS
@@ -213,10 +220,7 @@ export const CommunicationsPortal: React.FC = () => {
     const [logoUrl, setLogoUrl] = useState('');
     const [uploadingLogo, setUploadingLogo] = useState(false);
     const [saving, setSaving] = useState(false);
-
-    // Auto-quote toggle
-    const [autoQuoteEnabled, setAutoQuoteEnabled] = useState(false);
-    const [savingAutoQuote, setSavingAutoQuote] = useState(false);
+    const { org: liveOrg } = useOrgWorkflow();
 
     // Human transfer (call forwarding)
     const [humanTransferEnabled, setHumanTransferEnabled] = useState(false);
@@ -318,8 +322,6 @@ export const CommunicationsPortal: React.FC = () => {
                     if (data.branding?.logoUrl) {
                         setLogoUrl(data.branding.logoUrl);
                     }
-                    // Load auto-quote setting
-                    setAutoQuoteEnabled(data.autoQuoteEnabled ?? false);
                     // Load human transfer settings
                     setHumanTransferEnabled(!!data.callForwardNumber);
                     setCallForwardNumber(data.callForwardNumber || '');
@@ -1336,292 +1338,162 @@ export const CommunicationsPortal: React.FC = () => {
                 </div>
             </div>
 
-            {/* AI Auto-Quote Toggle */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-                <div className="px-6 py-5 flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                        <div className={`p-3 rounded-xl transition-colors ${autoQuoteEnabled ? 'bg-gradient-to-br from-purple-100 to-blue-100' : 'bg-gray-100'}`}>
-                            <Sparkles className={`w-6 h-6 ${autoQuoteEnabled ? 'text-purple-600' : 'text-gray-400'}`} />
-                        </div>
-                        <div>
-                            <h3 className="text-base font-bold text-gray-900">AI Auto-Quote Generation</h3>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                {autoQuoteEnabled
-                                    ? 'Every portal submission and AI voice call auto-generates a full AI quote with labor, materials, and pricing'
-                                    : 'Disabled — dispatchers manually create quotes from the inbox'
-                                }
-                            </p>
-                        </div>
-                    </div>
-                    <button
-                        onClick={async () => {
-                            if (!orgId) return;
-                            setSavingAutoQuote(true);
-                            try {
-                                const newVal = !autoQuoteEnabled;
-                                await updateDoc(doc(db, 'organizations', orgId), { autoQuoteEnabled: newVal });
-                                setAutoQuoteEnabled(newVal);
-                                toast.success(newVal ? 'AI Auto-Quote enabled' : 'AI Auto-Quote disabled');
-                            } catch (err) {
-                                toast.error('Failed to update setting');
-                            } finally {
-                                setSavingAutoQuote(false);
-                            }
-                        }}
-                        disabled={savingAutoQuote}
-                        className={`relative flex items-center w-14 h-7 rounded-full transition-all duration-300 ${
-                            autoQuoteEnabled
-                                ? 'bg-gradient-to-r from-purple-500 to-blue-500 shadow-lg shadow-purple-200'
-                                : 'bg-gray-300'
-                        } ${savingAutoQuote ? 'opacity-50' : 'cursor-pointer'}`}
-                    >
-                        <span className={`absolute w-5 h-5 bg-white rounded-full shadow-md transform transition-transform duration-300 ${
-                            autoQuoteEnabled ? 'translate-x-8' : 'translate-x-1'
-                        }`} />
-                    </button>
-                </div>
-                {autoQuoteEnabled && (
-                    <div className="px-6 py-3 bg-gradient-to-r from-purple-50/50 to-blue-50/50 border-t border-gray-100">
-                        <div className="flex items-center gap-6 text-xs text-gray-500">
-                            <span className="flex items-center gap-1.5">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-purple-500" /> Labor (diagnostic + repair + cleanup)
-                            </span>
-                            <span className="flex items-center gap-1.5">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-purple-500" /> Materials from inventory
-                            </span>
-                            <span className="flex items-center gap-1.5">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-purple-500" /> Equipment fees
-                            </span>
-                            <span className="flex items-center gap-1.5">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-purple-500" /> Job history calibration
-                            </span>
-                        </div>
-                    </div>
-                )}
-            </div>
+            {/* Quotes Automation Mode (Separated from Scheduling & Jobs) */}
+            {orgId && (
+                <AutomationModesPanel
+                    orgId={orgId}
+                    orgData={liveOrg}
+                    sections={['quotes']}
+                />
+            )}
 
-            {/* ─── Human Transfer / Call Forwarding Toggle ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-                <div className="px-6 py-5 flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                        <div className={`p-3 rounded-xl transition-colors ${humanTransferEnabled ? 'bg-gradient-to-br from-emerald-100 to-teal-100' : 'bg-gray-100'}`}>
-                            <PhoneForwarded className={`w-6 h-6 ${humanTransferEnabled ? 'text-emerald-600' : 'text-gray-400'}`} />
-                        </div>
-                        <div>
-                            <h3 className="text-base font-bold text-gray-900">Talk to a Human</h3>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                {humanTransferEnabled
-                                    ? 'Callers can request to speak with a real person — calls forward to your number'
-                                    : 'Disabled — callers can only leave a voicemail if the AI can\'t help'
-                                }
-                            </p>
-                        </div>
-                    </div>
-                    <button
-                        onClick={async () => {
+            {/* ─── Human Transfer / Call Forwarding Dropdown ─── */}
+            <SettingsSectionAccordion
+                id="comms-human-transfer"
+                title="Talk to a Human (Call Forwarding)"
+                subtitle="Choose whether callers can request a real person and where calls should forward."
+                icon={<PhoneForwarded className="w-4 h-4" />}
+                summary={humanTransferEnabled ? (callForwardNumber ? `Forward to ${callForwardNumber}` : 'Enabled — set number') : 'Disabled (voicemail only)'}
+                defaultOpen={humanTransferEnabled}
+            >
+                <div className="space-y-4">
+                    <SettingsBooleanSelect
+                        id="comms-human-transfer-toggle"
+                        label="Allow Callers to Talk to a Human"
+                        value={humanTransferEnabled}
+                        disabled={savingHumanTransfer}
+                        onChange={async (newVal) => {
                             if (!orgId) return;
                             setSavingHumanTransfer(true);
                             try {
-                                const newVal = !humanTransferEnabled;
                                 if (!newVal) {
-                                    // Disabling — clear the forward number
                                     await updateDoc(doc(db, 'organizations', orgId), { callForwardNumber: '' });
                                     setCallForwardNumber('');
                                 }
                                 setHumanTransferEnabled(newVal);
                                 if (!newVal) toast.success('Human transfer disabled');
-                            } catch (err) {
+                            } catch {
                                 toast.error('Failed to update setting');
                             } finally {
                                 setSavingHumanTransfer(false);
                             }
                         }}
-                        disabled={savingHumanTransfer}
-                        className={`relative flex items-center w-14 h-7 rounded-full transition-all duration-300 ${
-                            humanTransferEnabled
-                                ? 'bg-gradient-to-r from-emerald-500 to-teal-500 shadow-lg shadow-emerald-200'
-                                : 'bg-gray-300'
-                        } ${savingHumanTransfer ? 'opacity-50' : 'cursor-pointer'}`}
-                    >
-                        <span className={`absolute w-5 h-5 bg-white rounded-full shadow-md transform transition-transform duration-300 ${
-                            humanTransferEnabled ? 'translate-x-8' : 'translate-x-1'
-                        }`} />
-                    </button>
-                </div>
-                {humanTransferEnabled && (
-                    <div className="px-6 py-4 bg-gradient-to-r from-emerald-50/50 to-teal-50/50 border-t border-gray-100">
-                        <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Forward Calls To</label>
-                        <div className="flex items-center gap-3">
-                            <div className="relative flex-1 max-w-sm">
-                                <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                                <input
-                                    type="tel"
-                                    value={callForwardNumber}
-                                    onChange={e => setCallForwardNumber(e.target.value)}
-                                    placeholder="+1 (555) 123-4567"
-                                    className="w-full pl-10 pr-4 py-2.5 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-sm"
-                                />
+                        trueLabel="Enabled — Forward callers who ask for a real person"
+                        falseLabel="Disabled — Voicemail only if AI cannot assist"
+                        trueDescription="Callers can request to speak with a real person — calls forward to your number below."
+                        falseDescription="Callers can only leave a voicemail if the AI cannot help."
+                    />
+
+                    {humanTransferEnabled && (
+                        <div className="p-4 bg-emerald-50/50 border border-emerald-200/80 rounded-xl">
+                            <label className="block text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">Forward Calls To</label>
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                                <div className="relative flex-1 max-w-sm">
+                                    <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                                    <input
+                                        type="tel"
+                                        value={callForwardNumber}
+                                        onChange={e => setCallForwardNumber(e.target.value)}
+                                        placeholder="+1 (555) 123-4567"
+                                        className="w-full pl-10 pr-4 py-2.5 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none bg-white text-sm"
+                                    />
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        if (!orgId || !callForwardNumber.trim()) {
+                                            toast.error('Please enter a phone number');
+                                            return;
+                                        }
+                                        setSavingHumanTransfer(true);
+                                        try {
+                                            await updateDoc(doc(db, 'organizations', orgId), {
+                                                callForwardNumber: callForwardNumber.trim()
+                                            });
+                                            toast.success('Forward number saved');
+                                        } catch {
+                                            toast.error('Failed to save number');
+                                        } finally {
+                                            setSavingHumanTransfer(false);
+                                        }
+                                    }}
+                                    disabled={savingHumanTransfer || !callForwardNumber.trim()}
+                                    className="px-5 py-2.5 bg-emerald-600 text-white text-sm font-bold rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                                >
+                                    <Check className="w-4 h-4" /> Save Number
+                                </button>
                             </div>
-                            <button
-                                onClick={async () => {
-                                    if (!orgId || !callForwardNumber.trim()) {
-                                        toast.error('Please enter a phone number');
-                                        return;
-                                    }
-                                    setSavingHumanTransfer(true);
-                                    try {
-                                        await updateDoc(doc(db, 'organizations', orgId), {
-                                            callForwardNumber: callForwardNumber.trim()
-                                        });
-                                        toast.success('Forward number saved');
-                                    } catch (err) {
-                                        toast.error('Failed to save number');
-                                    } finally {
-                                        setSavingHumanTransfer(false);
-                                    }
-                                }}
-                                disabled={savingHumanTransfer || !callForwardNumber.trim()}
-                                className="px-5 py-2.5 bg-emerald-600 text-white text-sm font-bold rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 flex items-center gap-1.5"
-                            >
-                                <Check className="w-4 h-4" /> Save
-                            </button>
-                        </div>
-                        <p className="text-xs text-gray-400 mt-2 flex items-center gap-1.5">
-                            <Headphones className="w-3 h-3" />
-                            When a caller says "talk to a person" or similar, the AI will transfer them to this number
-                        </p>
-                    </div>
-                )}
-            </div>
-
-            {/* ─── Callback Mode Toggle ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-                <div className="px-6 py-5">
-                    <div className="flex items-center gap-4 mb-4">
-                        <div className={`p-3 rounded-xl transition-colors ${
-                            callbackMode === 'with_quote' ? 'bg-gradient-to-br from-blue-100 to-cyan-100' :
-                            callbackMode === 'schedule_only' ? 'bg-gradient-to-br from-amber-100 to-yellow-100' :
-                            'bg-gray-100'
-                        }`}>
-                            <CalendarCheck className={`w-6 h-6 ${
-                                callbackMode === 'with_quote' ? 'text-blue-600' :
-                                callbackMode === 'schedule_only' ? 'text-amber-600' :
-                                'text-gray-400'
-                            }`} />
-                        </div>
-                        <div>
-                            <h3 className="text-base font-bold text-gray-900">Outbound Callback Mode</h3>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                Controls how the AI calls customers back after a quote is approved
+                            <p className="text-xs text-gray-500 mt-2 flex items-center gap-1.5">
+                                <Headphones className="w-3.5 h-3.5" />
+                                When a caller says "talk to a person" or similar, the AI will transfer them to this number.
                             </p>
                         </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {/* With Quote */}
-                        <button
-                            onClick={async () => {
-                                if (!orgId) return;
-                                setSavingCallbackMode(true);
-                                try {
-                                    await updateDoc(doc(db, 'organizations', orgId), {
-                                        callbackMode: 'with_quote',
-                                        autoCallbackEnabled: true
-                                    });
-                                    setCallbackMode('with_quote');
-                                    toast.success('Callback mode: Full quote + scheduling');
-                                } catch { toast.error('Failed to update'); }
-                                finally { setSavingCallbackMode(false); }
-                            }}
-                            disabled={savingCallbackMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                callbackMode === 'with_quote'
-                                    ? 'border-blue-500 bg-blue-50/50 shadow-md shadow-blue-100'
-                                    : 'border-gray-200 hover:border-blue-300 bg-white'
-                            }`}
-                        >
-                            {callbackMode === 'with_quote' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-blue-500" />
-                                </div>
-                            )}
-                            <DollarSign className={`w-5 h-5 mb-2 ${callbackMode === 'with_quote' ? 'text-blue-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">Full Callback</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                AI shares the approved quote amount and schedules the appointment
-                            </p>
-                        </button>
-
-                        {/* Schedule Only */}
-                        <button
-                            onClick={async () => {
-                                if (!orgId) return;
-                                setSavingCallbackMode(true);
-                                try {
-                                    await updateDoc(doc(db, 'organizations', orgId), {
-                                        callbackMode: 'schedule_only',
-                                        autoCallbackEnabled: true
-                                    });
-                                    setCallbackMode('schedule_only');
-                                    toast.success('Callback mode: Scheduling only');
-                                } catch { toast.error('Failed to update'); }
-                                finally { setSavingCallbackMode(false); }
-                            }}
-                            disabled={savingCallbackMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                callbackMode === 'schedule_only'
-                                    ? 'border-amber-500 bg-amber-50/50 shadow-md shadow-amber-100'
-                                    : 'border-gray-200 hover:border-amber-300 bg-white'
-                            }`}
-                        >
-                            {callbackMode === 'schedule_only' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-amber-500" />
-                                </div>
-                            )}
-                            <CalendarCheck className={`w-5 h-5 mb-2 ${callbackMode === 'schedule_only' ? 'text-amber-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">Schedule Only</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                AI calls to schedule but does not share the quote amount with the customer
-                            </p>
-                        </button>
-
-                        {/* No Callback */}
-                        <button
-                            onClick={async () => {
-                                if (!orgId) return;
-                                setSavingCallbackMode(true);
-                                try {
-                                    await updateDoc(doc(db, 'organizations', orgId), {
-                                        callbackMode: 'none',
-                                        autoCallbackEnabled: false
-                                    });
-                                    setCallbackMode('none');
-                                    toast.success('Outbound callbacks disabled');
-                                } catch { toast.error('Failed to update'); }
-                                finally { setSavingCallbackMode(false); }
-                            }}
-                            disabled={savingCallbackMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                callbackMode === 'none'
-                                    ? 'border-gray-500 bg-gray-50 shadow-md shadow-gray-100'
-                                    : 'border-gray-200 hover:border-gray-400 bg-white'
-                            }`}
-                        >
-                            {callbackMode === 'none' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-gray-500" />
-                                </div>
-                            )}
-                            <PhoneOff className={`w-5 h-5 mb-2 ${callbackMode === 'none' ? 'text-gray-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">No Callback</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                Disabled — no automated outbound calls after quote approval
-                            </p>
-                        </button>
-                    </div>
+                    )}
                 </div>
-            </div>
+            </SettingsSectionAccordion>
+
+            {/* ─── Outbound Callback Mode Dropdown ─── */}
+            <SettingsSectionAccordion
+                id="comms-callback-mode"
+                title="Outbound AI Callback Mode"
+                subtitle="Controls how the AI phone agent calls customers back after a quote is approved."
+                icon={<CalendarCheck className="w-4 h-4" />}
+                summary={
+                    callbackMode === 'with_quote'
+                        ? 'Full Callback (Quote + Scheduling)'
+                        : callbackMode === 'schedule_only'
+                            ? 'Schedule Only'
+                            : 'No Callback'
+                }
+                defaultOpen={true}
+            >
+                <SettingsSelectRow
+                    id="comms-callback-mode-select"
+                    label="Post-Approval AI Phone Callback Behavior"
+                    value={callbackMode}
+                    disabled={savingCallbackMode}
+                    onChange={async (nextVal) => {
+                        if (!orgId) return;
+                        const mode = nextVal as 'with_quote' | 'schedule_only' | 'none';
+                        setSavingCallbackMode(true);
+                        try {
+                            await updateDoc(doc(db, 'organizations', orgId), {
+                                callbackMode: mode,
+                                autoCallbackEnabled: mode !== 'none'
+                            });
+                            setCallbackMode(mode);
+                            toast.success(
+                                mode === 'with_quote'
+                                    ? 'Callback mode: Full quote + scheduling'
+                                    : mode === 'schedule_only'
+                                        ? 'Callback mode: Scheduling only'
+                                        : 'Outbound callbacks disabled'
+                            );
+                        } catch {
+                            toast.error('Failed to update');
+                        } finally {
+                            setSavingCallbackMode(false);
+                        }
+                    }}
+                    options={[
+                        {
+                            value: 'with_quote',
+                            label: 'Full Callback — Share approved quote amount and schedule',
+                            description: 'AI shares the approved quote amount and schedules the appointment with the customer.',
+                        },
+                        {
+                            value: 'schedule_only',
+                            label: 'Schedule Only — Call to schedule without quote total',
+                            description: 'AI calls to schedule the appointment without discussing quote pricing over the phone.',
+                        },
+                        {
+                            value: 'none',
+                            label: 'No Callback — Disabled after quote approval',
+                            description: 'Disables automated outbound AI phone calls after a quote is approved.',
+                        },
+                    ]}
+                />
+            </SettingsSectionAccordion>
 
             {/* Quick Links */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
@@ -1963,29 +1835,20 @@ export const CommunicationsPortal: React.FC = () => {
                         </div>
 
                         {/* Sync Frequency */}
-                        <div>
-                            <h4 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3 flex items-center gap-2">
-                                <Clock className="w-3.5 h-3.5" /> Sync Frequency
-                            </h4>
-                            <div className="flex flex-wrap gap-2">
-                                {[
-                                    { value: 'realtime', label: 'Real-time (Webhook)' },
-                                    { value: '5min', label: 'Every 5 min' },
-                                    { value: '15min', label: 'Every 15 min' },
-                                    { value: '30min', label: 'Every 30 min' },
-                                    { value: '1hour', label: 'Every hour' },
-                                ].map(opt => (
-                                    <button key={opt.value}
-                                        onClick={() => setSyncFrequency(opt.value)}
-                                        className={`px-4 py-2 rounded-lg text-sm font-medium border transition-all ${syncFrequency === opt.value
-                                            ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                                            : 'bg-white text-gray-600 border-gray-200 hover:border-blue-300'
-                                            }`}>
-                                        {opt.label}
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
+                        <SettingsSelectRow
+                            id="comms-integration-sync-frequency"
+                            label="Sync Frequency"
+                            help="How frequently tickets and updates should sync from this integration."
+                            value={syncFrequency}
+                            onChange={setSyncFrequency}
+                            options={[
+                                { value: 'realtime', label: 'Real-time (Webhook)' },
+                                { value: '5min', label: 'Every 5 minutes' },
+                                { value: '15min', label: 'Every 15 minutes' },
+                                { value: '30min', label: 'Every 30 minutes' },
+                                { value: '1hour', label: 'Every hour' },
+                            ]}
+                        />
 
                         {/* Save / Cancel */}
                         <div className="flex items-center justify-end gap-3 pt-4 border-t border-gray-100">
@@ -2191,61 +2054,66 @@ export const CommunicationsPortal: React.FC = () => {
     );
 
     const renderPortal = () => (
-        <div className="space-y-6">
-            <div className="bg-white rounded-xl border border-gray-200 p-6">
-                <h3 className="text-lg font-bold text-gray-900 mb-1 flex items-center gap-2">
-                    <Globe className="w-5 h-5 text-gray-500" /> Public Portal
-                </h3>
-                <p className="text-sm text-gray-500 mb-6">Your customer-facing website with booking form.</p>
+        <div className="space-y-4">
+            <SettingsSectionAccordion
+                id="comms-public-portal"
+                title="Public Customer Portal"
+                subtitle="Configure your customer-facing booking portal availability, URL slug, and brand logo."
+                icon={<Globe className="w-4 h-4" />}
+                summary={portalConfig.isActive ? `Live at /p/${portalConfig.slug || 'my-business'}` : 'Disabled'}
+                defaultOpen={true}
+            >
+                <div className="space-y-5">
+                    <SettingsBooleanSelect
+                        id="comms-portal-enabled"
+                        label="Public Customer Portal Status"
+                        value={portalConfig.isActive}
+                        onChange={(val) => setPortalConfig(prev => ({ ...prev, isActive: val }))}
+                        trueLabel="Enabled — Public booking portal is live"
+                        falseLabel="Disabled — Public booking portal is hidden"
+                        trueDescription="Customers can access your booking & quote request portal at your public slug URL."
+                        falseDescription="Temporarily disables public access to your customer booking portal."
+                    />
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div>
-                        <div className="flex items-center justify-between mb-4">
-                            <span className="text-sm font-medium text-gray-700">Enable Public Portal</span>
-                            <label className="relative inline-flex items-center cursor-pointer">
-                                <input type="checkbox" checked={portalConfig.isActive}
-                                    onChange={e => setPortalConfig(prev => ({ ...prev, isActive: e.target.checked }))}
-                                    className="sr-only peer" />
-                                <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600" />
-                            </label>
-                        </div>
-
-                        <label className="block text-sm font-medium text-gray-700 mb-1">URL Slug</label>
-                        <div className="flex items-center">
-                            <span className="bg-gray-100 border border-r-0 border-gray-200 px-3 py-2.5 rounded-l-lg text-gray-500 text-sm">/p/</span>
-                            <input type="text" value={portalConfig.slug}
-                                onChange={e => setPortalConfig(prev => ({ ...prev, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') }))}
-                                className="w-full px-4 py-2.5 border border-gray-200 rounded-r-lg outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-                                placeholder="my-business" />
-                        </div>
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Company Logo</label>
-                        <div className="flex items-center gap-4">
-                            <div className="h-16 w-16 bg-gray-100 rounded-xl border border-gray-200 flex items-center justify-center overflow-hidden flex-shrink-0">
-                                {logoUrl ? <img src={logoUrl} alt="Logo" className="h-full w-full object-contain p-1" /> : <ImageIcon className="w-6 h-6 text-gray-400" />}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">URL Slug</label>
+                            <div className="flex items-center">
+                                <span className="bg-gray-100 border border-r-0 border-gray-200 px-3 py-2.5 rounded-l-lg text-gray-500 text-sm">/p/</span>
+                                <input type="text" value={portalConfig.slug}
+                                    onChange={e => setPortalConfig(prev => ({ ...prev, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') }))}
+                                    className="w-full px-4 py-2.5 border border-gray-200 rounded-r-lg outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+                                    placeholder="my-business" />
                             </div>
-                            <label className="cursor-pointer bg-white py-2.5 px-4 border border-gray-200 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 inline-flex items-center gap-2">
-                                <Upload className="w-4 h-4" /> {uploadingLogo ? 'Uploading...' : 'Upload'}
-                                <input type="file" className="sr-only" accept="image/*" onChange={handleLogoUpload} disabled={uploadingLogo} />
-                            </label>
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-2">Company Logo</label>
+                            <div className="flex items-center gap-4">
+                                <div className="h-16 w-16 bg-gray-100 rounded-xl border border-gray-200 flex items-center justify-center overflow-hidden flex-shrink-0">
+                                    {logoUrl ? <img src={logoUrl} alt="Logo" className="h-full w-full object-contain p-1" /> : <ImageIcon className="w-6 h-6 text-gray-400" />}
+                                </div>
+                                <label className="cursor-pointer bg-white py-2.5 px-4 border border-gray-200 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 inline-flex items-center gap-2">
+                                    <Upload className="w-4 h-4" /> {uploadingLogo ? 'Uploading...' : 'Upload'}
+                                    <input type="file" className="sr-only" accept="image/*" onChange={handleLogoUpload} disabled={uploadingLogo} />
+                                </label>
+                            </div>
                         </div>
                     </div>
-                </div>
 
-                {portalConfig.isActive && portalConfig.slug && (
-                    <div className="mt-6 pt-6 border-t border-gray-100 flex items-center gap-3">
-                        <a href={`/p/${portalConfig.slug}`} target="_blank" rel="noreferrer"
-                            className="bg-gray-900 text-white px-5 py-2.5 rounded-lg text-sm font-medium hover:bg-black transition-colors inline-flex items-center gap-2">
-                            <ExternalLink className="w-4 h-4" /> View Portal
-                        </a>
-                        <Link to="/settings"
-                            className="text-sm font-medium text-blue-600 hover:text-blue-700 flex items-center gap-1">
-                            Full Website Builder in Org Settings <ArrowRight className="w-3.5 h-3.5" />
-                        </Link>
-                    </div>
-                )}
-            </div>
+                    {portalConfig.isActive && portalConfig.slug && (
+                        <div className="pt-4 border-t border-gray-100 flex flex-wrap items-center gap-3">
+                            <a href={`/p/${portalConfig.slug}`} target="_blank" rel="noreferrer"
+                                className="bg-gray-900 text-white px-5 py-2.5 rounded-lg text-sm font-medium hover:bg-black transition-colors inline-flex items-center gap-2">
+                                <ExternalLink className="w-4 h-4" /> View Portal
+                            </a>
+                            <Link to="/settings"
+                                className="text-sm font-medium text-blue-600 hover:text-blue-700 flex items-center gap-1">
+                                Full Website Builder in Org Settings <ArrowRight className="w-3.5 h-3.5" />
+                            </Link>
+                        </div>
+                    )}
+                </div>
+            </SettingsSectionAccordion>
         </div>
     );
 

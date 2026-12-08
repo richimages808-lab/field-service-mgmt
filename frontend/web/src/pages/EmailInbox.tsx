@@ -9,9 +9,10 @@ import {
     Send, Search, RefreshCw, Tag, ExternalLink, Clock, AtSign,
     ChevronDown, ChevronUp, X, Filter, MailPlus, Edit3, Paperclip, FileText, Download,
     Trash2, Settings, Save, Palette, Type, Image as ImageIcon, Globe, Phone, User,
-    Calendar, ArrowUpDown, SlidersHorizontal, GripVertical, AlertTriangle, Building2, Link2
+    Calendar, ArrowUpDown, SlidersHorizontal, GripVertical, AlertTriangle, Building2, Link2, Copy
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { formatServiceEmailAddress, formatAliasEmailAddress, copyTextToClipboard } from '../lib/emailAddressUtils';
 import { ComposeEmailModal } from '../components/ComposeEmailModal';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
@@ -813,7 +814,26 @@ export const EmailInbox: React.FC = () => {
                             <Mail className="w-5 h-5 text-indigo-600" />
                             Inbox
                         </h2>
-                        <p className="text-xs text-gray-400 mt-0.5">{emailPrefix ? `@${emailPrefix}.dispatch-box.com` : 'No Prefix'}</p>
+                        {emailPrefix ? (
+                            <div className="flex items-center gap-1.5 mt-1">
+                                <code className="text-[11px] text-gray-500 font-mono truncate select-all">
+                                    {formatServiceEmailAddress(emailPrefix)}
+                                </code>
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        const addr = formatServiceEmailAddress(emailPrefix);
+                                        if (await copyTextToClipboard(addr)) toast.success(`Copied ${addr}`);
+                                    }}
+                                    className="p-1 rounded hover:bg-gray-100 text-gray-400 hover:text-indigo-600 transition-colors shrink-0"
+                                    title={`Copy ${formatServiceEmailAddress(emailPrefix)}`}
+                                >
+                                    <Copy className="w-3 h-3" />
+                                </button>
+                            </div>
+                        ) : (
+                            <p className="text-xs text-gray-400 mt-0.5">No Prefix</p>
+                        )}
                     </div>
                     <button
                         onClick={() => setComposeOpen(true)}
@@ -862,26 +882,51 @@ export const EmailInbox: React.FC = () => {
                             {mailboxes.map(box => {
                                 const color = getMailboxColor(box === 'all' ? 'primary' : box);
                                 const count = unreadCounts[box] || 0;
+                                const boxEmail = box === 'all'
+                                    ? ''
+                                    : box === 'primary'
+                                        ? formatServiceEmailAddress(emailPrefix)
+                                        : formatAliasEmailAddress(box, emailPrefix);
                                 return (
-                                    <button
+                                    <div
                                         key={box}
-                                        onClick={() => { setActiveMailbox(box); setSelectedId(null); }}
-                                        className={`w-full flex items-center gap-2.5 px-4 py-2 text-sm transition-colors ${
+                                        className={`group w-full flex items-center gap-1 pr-2 transition-colors ${
                                             activeMailbox === box
                                                 ? 'bg-gray-100 text-gray-900 font-medium'
                                                 : 'text-gray-500 hover:bg-gray-50'
                                         }`}
                                     >
-                                        {box === 'all' ? (
-                                            <Mail className="w-3.5 h-3.5" />
-                                        ) : (
-                                            <div className={`w-2.5 h-2.5 rounded-full ${color.dot}`} />
+                                        <button
+                                            type="button"
+                                            onClick={() => { setActiveMailbox(box); setSelectedId(null); }}
+                                            className="flex-1 flex items-center gap-2.5 pl-4 py-2 text-sm min-w-0"
+                                        >
+                                            {box === 'all' ? (
+                                                <Mail className="w-3.5 h-3.5 shrink-0" />
+                                            ) : (
+                                                <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${color.dot}`} />
+                                            )}
+                                            <span className="capitalize flex-1 text-left text-xs truncate">{box === 'all' ? 'All Mailboxes' : box}</span>
+                                            {count > 0 && (
+                                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-gray-200 text-gray-600">{count}</span>
+                                            )}
+                                        </button>
+                                        {boxEmail && (
+                                            <button
+                                                type="button"
+                                                onClick={async (e) => {
+                                                    e.stopPropagation();
+                                                    if (await copyTextToClipboard(boxEmail)) {
+                                                        toast.success(`Copied ${boxEmail}`);
+                                                    }
+                                                }}
+                                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-indigo-100 text-gray-400 hover:text-indigo-700 transition-opacity shrink-0"
+                                                title={`Copy ${boxEmail}`}
+                                            >
+                                                <Copy className="w-3 h-3" />
+                                            </button>
                                         )}
-                                        <span className="capitalize flex-1 text-left text-xs">{box === 'all' ? 'All Mailboxes' : box}</span>
-                                        {count > 0 && (
-                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-gray-200 text-gray-600">{count}</span>
-                                        )}
-                                    </button>
+                                    </div>
                                 );
                             })}
                         </div>

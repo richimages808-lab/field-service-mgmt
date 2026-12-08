@@ -5,6 +5,7 @@ import { Parser } from "json2csv";
 import * as xlsx from "xlsx";
 import PDFDocument = require("pdfkit");
 import { ScheduledReport } from "./types/ScheduledReport";
+import { getApprovedA2pSmsNumber } from "./twilio/voiceConfig";
 
 // Initialize Twilio
 const twilio = require("twilio");
@@ -646,7 +647,8 @@ async function dispatchViaSMS(report: ScheduledReport, fileBuffer: Buffer, conte
 
         const msgOptions: any = {
             body: msgBody,
-            to: normalizedDest
+            to: normalizedDest,
+            from: getApprovedA2pSmsNumber()
         };
 
         if (TWILIO_MESSAGING_SERVICE_SID) {

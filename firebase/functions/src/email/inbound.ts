@@ -5,6 +5,7 @@ import * as sgMail from "@sendgrid/mail";
 import { logGeminiUsage } from "../billing";
 import { v4 as uuidv4 } from "uuid";
 import { renderEmailLayout, renderEmailButton } from "./emailTemplate";
+import { isAutoQuoteDraftEnabled, isFullQuoteAutomationEnabled, shouldAutoSendQuote } from "../twilio/voiceConfig";
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -82,6 +83,7 @@ interface OrganizationData {
         replyTo?: string;
     };
     autoQuoteEnabled?: boolean;
+    autoApproveScheduling?: boolean;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -392,25 +394,49 @@ async function handleTrustedSender(
 
     console.log(`Ticket created: ${ticketRef.id} for trusted sender ${email}`);
 
-    // Auto-quote if enabled
-    const shouldAutoQuote = org.inboundEmail?.autoQuoteOnEmail === true || org.autoQuoteEnabled === true;
+    // Auto-quote respects separated Quotes Automation ('manual' | 'partial' | 'auto')
+    const hasExplicitQuoteAuto = typeof (org as any)?.automation?.quotes === 'string';
+    const shouldAutoQuote = hasExplicitQuoteAuto
+        ? isAutoQuoteDraftEnabled(org)
+        : (org.inboundEmail?.autoQuoteOnEmail === true || isAutoQuoteDraftEnabled(org));
+    const fullAutoQuote = isFullQuoteAutomationEnabled(org);
     let autoQuoteInfo = '';
 
     if (shouldAutoQuote) {
         try {
             const { autoCreateJobAndQuote } = require("../portal");
+            const custName = existingCustomer?.data()?.name || ticketData.customerName || displayName;
+            const custPhone = existingCustomer?.data()?.phone || ticketData.customerPhone || '';
+            const custAddress = existingCustomer?.data()?.address || ticketData.customerAddress || '';
             const result = await autoCreateJobAndQuote(org.id, ticketRef.id, {
-                customerName: existingCustomer?.data()?.name || ticketData.customerName || displayName,
-                customerPhone: existingCustomer?.data()?.phone || ticketData.customerPhone || '',
+                customerName: custName,
+                customerPhone: custPhone,
                 customerEmail: email,
-                address: existingCustomer?.data()?.address || ticketData.customerAddress || '',
+                address: custAddress,
                 description: ticketData.issueDescription,
                 urgency: ticketData.urgency?.toLowerCase() || 'normal',
                 customerId: existingCustomer?.id || customerRef.id,
                 photoUrls: [],
             });
-            if (result.quoteId && !result.scopeReview?.outOfScope) {
-                autoQuoteInfo = `\nWe've prepared an initial estimate for your review.`;
+            if (
+                result.quoteId &&
+                shouldAutoSendQuote({ fullAutoQuote, outOfScope: result.scopeReview?.outOfScope })
+            ) {
+                const { dispatchAutoApprovedQuote } = require("./quoteNotifications");
+                const dispatchRes = await dispatchAutoApprovedQuote({
+                    orgId: org.id,
+                    quoteId: result.quoteId,
+                    jobId: result.jobId,
+                    customerName: custName,
+                    customerEmail: email,
+                    customerPhone: custPhone || undefined,
+                    preferredChannel: 'email',
+                });
+                autoQuoteInfo = dispatchRes?.quoteUrl
+                    ? `\nWe've prepared an initial estimate for your review: ${dispatchRes.quoteUrl}`
+                    : `\nWe've prepared an initial estimate for your review.`;
+            } else {
+                console.log(`[InboundEmail] Quote ${result.quoteId || 'none'} held in draft for dispatcher/tech review (fullAuto=${fullAutoQuote}, outOfScope=${Boolean(result.scopeReview?.outOfScope)})`);
             }
         } catch (err) {
             console.error("Auto-quote on email failed (non-fatal):", err);

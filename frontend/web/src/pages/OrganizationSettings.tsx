@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useSearchParams, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
 import { usePlanFeatures } from '../hooks/usePlanFeatures';
-import { doc, updateDoc, collection, query, where, onSnapshot, getDocs, addDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, updateDoc, collection, query, where, onSnapshot, getDocs, addDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, functions } from '../firebase';
 import { httpsCallable } from 'firebase/functions';
 import toast from 'react-hot-toast';
@@ -56,10 +56,15 @@ import {
     Briefcase,
     Car,
     Check,
+    Copy,
     LayoutGrid,
     Boxes,
     Warehouse,
-    ClipboardCheck
+    ClipboardCheck,
+    Download,
+    FileText,
+    History,
+    RotateCcw
 } from 'lucide-react';
 import { NavigationLayoutSettings } from '../components/settings/NavigationLayoutSettings';
 import { WorkflowSetup } from '../components/settings/WorkflowSetup';
@@ -77,17 +82,43 @@ import { AdminIntegrations } from './admin/AdminIntegrations';
 import { AIPhoneAgent } from './admin/AIPhoneAgent';
 import { TextingSettings } from '../components/settings/TextingSettings';
 import { TrackerAccountLogin } from '../types';
+import { AutomationModesPanel } from '../components/settings/AutomationModesPanel';
+import {
+    formatServiceEmailAddress,
+    formatAliasEmailAddress,
+    extractAliasLabel,
+    buildStoredAliasEntry,
+    copyTextToClipboard
+} from '../lib/emailAddressUtils';
+import {
+    SettingsBooleanSelect,
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+} from '../components/settings/SettingsDropdownUI';
+import { useOrgWorkflow } from '../lib/workflowSettings';
 import {
     ALL_JURISDICTIONS,
     TERM_CATEGORIES,
     generateSystemDefaultTerms,
     resolveQuoteTerms,
+    getConfiguredRegions,
+    appendRegionVersionSnapshot,
     type OrgTermsConfig,
     type TermSectionOverride,
     type TermCategory,
     type TermItem,
+    type JurisdictionDocumentMeta,
+    type JurisdictionLegalQAItem,
+    type LegalDocumentVersion,
     getCountryForJurisdiction
 } from '../lib/quoteTerms';
+import {
+    exportLegalDocumentPDF,
+    exportLegalDocumentWord,
+    formatLegalDocumentPlainText,
+    buildLegalDocumentMailtoUrl,
+    type LegalExportDocumentPayload
+} from '../lib/legalDocExport';
 
 /** Convert a company name into a URL-safe slug: "ACME HVAC Services" → "acme-hvac-services" */
 const slugify = (name: string): string =>
@@ -246,6 +277,7 @@ export type SettingsTabId =
     | 'branding'
     | 'billing'
     | 'financial'
+    | 'policies'
     | 'vendors'
     | 'modules'
     | 'legal'
@@ -260,6 +292,7 @@ export type SettingsTabId =
 
 export const OrganizationSettings: React.FC = () => {
     const { user, organization } = useAuth();
+    const { org: liveOrg } = useOrgWorkflow();
     const { plan, getDaysUntilTrialExpires } = usePlanFeatures();
     const location = useLocation();
     const [searchParams, setSearchParams] = useSearchParams();
@@ -373,6 +406,68 @@ export const OrganizationSettings: React.FC = () => {
     const [activeTab, setActiveTabState] = useState<SettingsTabId>(
         tabParam || (isOnboardingPath ? 'onboarding' : 'profile')
     );
+    const [rateAiPrompt, setRateAiPrompt] = useState('');
+    const [isSuggestingRates, setIsSuggestingRates] = useState(false);
+    const [rateAiRationale, setRateAiRationale] = useState('');
+    const [newAliasInput, setNewAliasInput] = useState('');
+    const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
+    const [savingAliases, setSavingAliases] = useState(false);
+
+    const handleCopyEmail = async (address: string) => {
+        if (!address) return;
+        const ok = await copyTextToClipboard(address);
+        if (ok) {
+            setCopiedEmail(address);
+            toast.success(`Copied ${address}`);
+            window.setTimeout(() => {
+                setCopiedEmail(prev => (prev === address ? null : prev));
+            }, 2200);
+        } else {
+            toast.error('Could not copy automatically — highlight the address and press Ctrl+C');
+        }
+    };
+
+    const persistEmailAliases = async (updatedAliases: string[], successMessage?: string) => {
+        setSettings(prev => ({ ...prev, emailAliases: updatedAliases }));
+        setSaveSuccess(false);
+        if (organization?.id) {
+            setSavingAliases(true);
+            try {
+                await updateDoc(doc(db, 'organizations', organization.id), {
+                    'inboundEmail.aliases': updatedAliases,
+                });
+                if (successMessage) toast.success(successMessage);
+            } catch (e) {
+                console.warn('Could not immediately save email aliases to Firestore (will apply on Save):', e);
+                if (successMessage) toast.success(`${successMessage} (click Save Changes to sync)`);
+            } finally {
+                setSavingAliases(false);
+            }
+        } else if (successMessage) {
+            toast.success(successMessage);
+        }
+    };
+
+    const handleAddAlias = () => {
+        const entry = buildStoredAliasEntry(newAliasInput, settings.emailPrefix);
+        if (!entry) {
+            toast.error('Enter a valid department alias (letters, numbers, and hyphens only).');
+            return;
+        }
+        const duplicate = settings.emailAliases.some(
+            (existing) => existing.toLowerCase() === entry.storedAlias.toLowerCase()
+                || formatAliasEmailAddress(existing, settings.emailPrefix) === entry.fullAddress
+        );
+        if (duplicate) {
+            toast.error(`${entry.fullAddress} is already in your aliases.`);
+            return;
+        }
+        setNewAliasInput('');
+        void persistEmailAliases(
+            [...settings.emailAliases, entry.storedAlias],
+            `Added ${entry.fullAddress} — click Copy to test`
+        );
+    };
 
     const setActiveTab = (tab: SettingsTabId) => {
         setActiveTabState(tab);
@@ -397,14 +492,18 @@ export const OrganizationSettings: React.FC = () => {
             driveTimeCharge: 'financial',
             defaultDriveTime: 'financial',
             driveTime: 'financial',
-            equipmentPolicy: 'financial',
-            equipmentQuotePolicy: 'financial',
             baseHourlyRate: 'financial',
             materialMarkup: 'financial',
-            operatingHours: 'financial',
             defaultTaxRate: 'financial',
             serviceLocations: 'financial',
             upfrontPayment: 'financial',
+            operatingHours: 'scheduling',
+            dispatchMode: 'scheduling',
+            jobNotifEnabled: 'scheduling',
+            equipmentPolicy: 'policies',
+            equipmentQuotePolicy: 'policies',
+            scopeApprovalPolicy: 'policies',
+            deletePermissions: 'policies',
             stripe: 'integrations',
             sms: 'sms',
             voice: 'voice',
@@ -847,25 +946,15 @@ export const OrganizationSettings: React.FC = () => {
                 },
                 'settings.serviceLocations': settings.serviceLocations || [],
                 'settings.termsConfig': settings.termsConfig || {},
-                'settings.operatingHoursStart': settings.operatingHoursStart,
-                'settings.operatingHoursEnd': settings.operatingHoursEnd,
-                'settings.timezone': settings.timezone,
                 'settings.defaultSourcingStrategy': settings.defaultSourcingStrategy || 'optimal',
                 'settings.defaultVendorId': settings.defaultVendorId || '',
                 'settings.situationRules': settings.situationRules || {},
-                'settings.dispatchMode': settings.dispatchMode || 'assign_and_schedule',
                 'settings.deleteJobRoles': settings.deleteJobRoles || ['admin', 'owner', 'dispatcher'],
                 'settings.deleteQuoteRoles': settings.deleteQuoteRoles || ['admin', 'owner', 'dispatcher'],
-                'settings.jobScheduledNotification': {
-                    enabled: settings.jobNotifEnabled ?? true,
-                    timing: settings.jobNotifTiming || 'delayed',
-                    delayMinutes: Number(settings.jobNotifDelayMinutes) || 30,
-                    defaultChannel: settings.jobNotifDefaultChannel || 'customer_preference',
-                    resetTimerOnReschedule: settings.jobNotifResetOnReschedule ?? true,
-                    includeTrackingLink: true
-                },
                 'rateCard.baseHourlyRate': settings.baseHourlyRate,
+                'settings.defaultHourlyRate': settings.baseHourlyRate,
                 'rateCard.materialMarkup': settings.materialMarkup,
+                'settings.materialMarkup': settings.materialMarkup,
                 'settings.equipmentQuotePolicy': settings.equipmentQuotePolicy || 'one_time_only',
                 'settings.autoQueueEquipmentPO': settings.autoQueueEquipmentPO ?? true,
                 'rateCard.driveTimeCharge': settings.driveTimeCharge,
@@ -880,6 +969,30 @@ export const OrganizationSettings: React.FC = () => {
                 'portalConfig.isActive': true,
                 updatedAt: new Date()
             });
+
+            // Sync requireTermsAgreement setting to open, non-overridden quotes so public links reflect org policy immediately
+            if (organization?.id) {
+                try {
+                    const requireTerms = settings.termsConfig?.requireTermsAgreement !== false;
+                    const quotesSnap = await getDocs(
+                        query(
+                            collection(db, 'quotes'),
+                            where('org_id', '==', organization.id),
+                            where('status', 'in', ['draft', 'sent', 'viewed', 'tech_review'])
+                        )
+                    );
+                    const toSync = quotesSnap.docs.filter(d => !d.data()?.agreement?.termsOverridden && d.data()?.agreement?.termsRequired !== requireTerms);
+                    for (let i = 0; i < toSync.length; i += 400) {
+                        const batch = writeBatch(db);
+                        toSync.slice(i, i + 400).forEach(qDoc => {
+                            batch.update(qDoc.ref, { 'agreement.termsRequired': requireTerms });
+                        });
+                        await batch.commit();
+                    }
+                } catch (syncErr) {
+                    console.warn('Could not sync termsRequired to active quotes (non-fatal):', syncErr);
+                }
+            }
 
             // Sync active services into products_services catalog
             if (organization?.id && settings.servicesOffered && settings.servicesOffered.length > 0) {
@@ -1052,6 +1165,29 @@ export const OrganizationSettings: React.FC = () => {
     };
 
     const [isGeneratingServices, setIsGeneratingServices] = useState(false);
+    const [forceOpenServicesSection, setForceOpenServicesSection] = useState(false);
+
+    const handleClearIndustry = async () => {
+        setSettings(prev => ({
+            ...prev,
+            industry: '',
+            businessType: '',
+            businessSubSpecialty: '',
+        }));
+        setSaveSuccess(false);
+        if (organization?.id) {
+            try {
+                await updateDoc(doc(db, 'organizations', organization.id), {
+                    'settings.industry': '',
+                    'settings.businessType': '',
+                    'settings.businessSubSpecialty': '',
+                });
+            } catch (e) {
+                console.warn('Could not immediately clear industry fields in Firestore (will apply on Save):', e);
+            }
+        }
+        toast.success('Business type cleared. Pick or type a new trade anytime.');
+    };
 
     const handleSelectIndustry = async (sector: IndustrySector, specialty: IndustrySpecialty, isCustom = false) => {
         const sectorName = sector.name;
@@ -1096,11 +1232,58 @@ export const OrganizationSettings: React.FC = () => {
             }
 
             toast.success(`Loaded ${specialty.standardServices.length} operational service scopes & inventory categories for ${specialtyName}`);
+            setForceOpenServicesSection(true);
             return;
         }
 
-        // If custom or no preconfigured services, call AI generator
+        // If custom or no preconfigured services, call AI / resilient fallback generator
+        setForceOpenServicesSection(true);
         await generateServicesWithAI(specialtyName, sectorName);
+    };
+
+    const suggestRatesWithAI = async () => {
+        setIsSuggestingRates(true);
+        const toastId = toast.loading('AI is suggesting typical labor, markup, and trip rates...');
+        try {
+            const locStr = [
+                settings.primaryServiceLocation?.city,
+                settings.primaryServiceLocation?.state,
+            ].filter(Boolean).join(', ');
+            const autoFillFn = httpsCallable(functions, 'autoFillServicesAndRatesWithAI');
+            const res = await autoFillFn({
+                orgId: organization?.id,
+                promptText: rateAiPrompt.trim(),
+                serviceTypeFocus: 'service',
+                businessName: settings.businessName || settings.name,
+                industry: settings.industry,
+                businessType: settings.businessType,
+                location: locStr,
+                currentRates: {
+                    baseHourlyRate: settings.baseHourlyRate,
+                    materialMarkup: settings.materialMarkup,
+                    driveTimeCharge: settings.driveTimeCharge,
+                },
+            });
+            const data = res.data as any;
+            if (data?.rates) {
+                setSettings(prev => ({
+                    ...prev,
+                    baseHourlyRate: Number(data.rates.baseHourlyRate) || prev.baseHourlyRate,
+                    materialMarkup: Number(data.rates.materialMarkup ?? prev.materialMarkup),
+                    driveTimeCharge: Number(data.rates.driveTimeCharge ?? prev.driveTimeCharge),
+                }));
+                setRateAiRationale(data.rates.rationale || '');
+                setSaveSuccess(false);
+                toast.success('AI filled suggested rates — review or adjust manually, then click Save.', { id: toastId });
+            } else {
+                toast.error('AI could not generate rate suggestions.', { id: toastId });
+            }
+        } catch (err: any) {
+            console.error('[AI Rates] Failed to suggest rates:', err);
+            toast.error(err?.message || 'Failed to suggest rates with AI.', { id: toastId });
+        } finally {
+            setIsSuggestingRates(false);
+        }
     };
 
     const generateServicesWithAI = async (businessType: string, industry: string, refinementPrompt?: string) => {
@@ -1152,29 +1335,36 @@ export const OrganizationSettings: React.FC = () => {
                     }
                 }
 
-                toast.success(`AI populated ${newServices.length} hierarchical trade capabilities & categories!`, { id: toastId });
+            toast.success(`Populated ${newServices.length} trade capabilities & categories!`, { id: toastId });
+            setForceOpenServicesSection(true);
             } else {
                 throw new Error('AI returned no services');
             }
         } catch (err: any) {
             console.warn('[AI Services] Fallback to local catalog:', err);
-            // Search built-in catalog for matching sector or specialty
-            const fallbackSector = BUILTIN_INDUSTRY_CATALOG.find(s =>
-                s.name.toLowerCase().includes((industry || '').toLowerCase()) ||
-                s.specialties.some(sp => sp.name.toLowerCase().includes((businessType || '').toLowerCase()))
-            ) || BUILTIN_INDUSTRY_CATALOG[0];
+            const btLower = (businessType || '').toLowerCase();
+            const indLower = (industry || '').toLowerCase();
+            const matchedSector = BUILTIN_INDUSTRY_CATALOG.find(s =>
+                (btLower && (s.name.toLowerCase().includes(btLower) || s.specialties.some(sp => sp.name.toLowerCase().includes(btLower) || sp.keywords.some(k => btLower.includes(k.toLowerCase()))))) ||
+                (indLower && (s.name.toLowerCase().includes(indLower) || s.specialties.some(sp => sp.name.toLowerCase().includes(indLower))))
+            );
 
-            const fallbackServices = fallbackSector.specialties[0]?.standardServices || [];
-            if (fallbackServices.length > 0) {
+            const matchedSpecialty = matchedSector?.specialties.find(sp =>
+                btLower && (sp.name.toLowerCase().includes(btLower) || sp.keywords.some(k => btLower.includes(k.toLowerCase())))
+            ) || matchedSector?.specialties[0];
+
+            const fallbackServices = matchedSpecialty?.standardServices || [];
+            if (fallbackServices.length > 0 && !refinementPrompt) {
                 const mappedFallback: CatalogServiceItem[] = fallbackServices.map(s => ({
                     ...s,
                     active: true,
                     isFlatFee: Boolean(s.isFlatFee ?? (s.category === 'diagnostic' || s.category === 'maintenance' || (s.unit_price && s.unit_price > 0)))
                 }));
-                const defaultInv = getDefaultInventorySettings(fallbackSector.name);
+                const defaultInv = getDefaultInventorySettings(matchedSpecialty?.name || businessType || matchedSector?.name || 'General');
 
                 setSettings(prev => ({
                     ...prev,
+                    industry: matchedSector?.name || prev.industry,
                     servicesOffered: mappedFallback
                 }));
 
@@ -1182,6 +1372,7 @@ export const OrganizationSettings: React.FC = () => {
                     try {
                         const orgRef = doc(db, 'organizations', organization.id);
                         await updateDoc(orgRef, {
+                            ...(matchedSector?.name ? { 'settings.industry': matchedSector.name } : {}),
                             'settings.servicesOffered': mappedFallback,
                             'inventorySettings.workCategories': defaultInv.workCategories,
                             'inventorySettings.toolCategories': defaultInv.toolCategories,
@@ -1192,9 +1383,11 @@ export const OrganizationSettings: React.FC = () => {
                     }
                 }
 
-                toast.success(`Loaded standard trade capabilities for ${fallbackSector.name}`, { id: toastId });
+                toast.success(`Loaded standard trade capabilities for ${matchedSpecialty?.name || businessType || matchedSector?.name}`, { id: toastId });
+                setForceOpenServicesSection(true);
             } else {
-                toast.error(`Unable to auto-generate services for this trade. You can add them manually.`, { id: toastId });
+                toast.error('Could not auto-lookup services automatically. You can add scopes directly below in Section 4.', { id: toastId });
+                setForceOpenServicesSection(true);
             }
         } finally {
             setIsGeneratingServices(false);
@@ -1208,7 +1401,7 @@ export const OrganizationSettings: React.FC = () => {
             label: 'Getting Started',
             tabs: [
                 { id: 'onboarding', label: 'Setup Checklist', icon: Sparkles },
-                { id: 'workflow', label: 'Workflow Setup', icon: Workflow },
+                { id: 'workflow', label: 'Workflow & Automation', icon: Workflow },
             ]
         },
         {
@@ -1225,6 +1418,7 @@ export const OrganizationSettings: React.FC = () => {
                 { id: 'modules', label: 'Active Modules', icon: Puzzle },
                 { id: 'services', label: 'Services Catalog', icon: Briefcase },
                 { id: 'scheduling', label: 'Scheduling Rules', icon: Calendar },
+                { id: 'policies', label: 'Job & Quote Policies', icon: Shield },
                 { id: 'trackers', label: 'Asset Trackers & Alerts', icon: Radio },
                 { id: 'categories', label: 'Categories', icon: Tags },
             ]
@@ -1233,7 +1427,7 @@ export const OrganizationSettings: React.FC = () => {
             label: 'Financial',
             tabs: [
                 { id: 'billing', label: 'Plan & Billing', icon: CreditCard },
-                { id: 'financial', label: 'Rates & Taxes', icon: DollarSign },
+                { id: 'financial', label: 'Rates, Taxes & Deposits', icon: DollarSign },
                 { id: 'vendors', label: 'Vendors & Suppliers', icon: Box },
                 { id: 'integrations', label: 'Integrations & Payments', icon: Globe },
             ]
@@ -1257,11 +1451,11 @@ export const OrganizationSettings: React.FC = () => {
         <div className="max-w-7xl mx-auto">
             <div className="mb-6">
                 <h1 className="text-3xl font-bold text-gray-900">Organization Settings</h1>
-                <p className="text-gray-500 mt-1">Manage your organization profile and preferences</p>
+                <p className="text-gray-500 mt-1">All setup forms and company options organized into clean dropdown sections</p>
             </div>
 
             {/* Settings layout: vertical sidebar + content */}
-            <div className="flex gap-6">
+            <div className="flex flex-col md:flex-row gap-6">
                 {/* Left sidebar nav */}
                 <nav className="hidden md:block w-56 flex-shrink-0" aria-label="Settings sections">
                     <div className="bg-white rounded-lg shadow-sm border border-gray-100 py-2 sticky top-20">
@@ -1290,27 +1484,19 @@ export const OrganizationSettings: React.FC = () => {
                     </div>
                 </nav>
 
-                {/* Mobile: horizontal tab scroller (fallback for small screens) */}
-                <div className="md:hidden w-full mb-4">
-                    <div className="bg-white rounded-lg shadow-sm border border-gray-100 overflow-x-auto">
-                        <div className="flex px-2 py-1 gap-1">
-                            {tabs.map((tab) => {
-                                const Icon = tab.icon;
-                                return (
-                                    <button
-                                        key={tab.id}
-                                        onClick={() => setActiveTab(tab.id)}
-                                        className={`flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${activeTab === tab.id
-                                            ? 'bg-blue-50 text-blue-700'
-                                            : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'
-                                            }`}
-                                    >
-                                        <Icon className="w-3.5 h-3.5 flex-shrink-0" />
-                                        {tab.label}
-                                    </button>
-                                );
-                            })}
-                        </div>
+                {/* Mobile: grouped dropdown selector */}
+                <div className="md:hidden w-full">
+                    <div className="bg-white rounded-xl shadow-xs border border-gray-200 p-3">
+                        <SettingsSelectRow
+                            id="mobile-settings-tab-select"
+                            label="Settings Category"
+                            value={activeTab}
+                            onChange={(val) => setActiveTab(val as SettingsTabId)}
+                            groups={tabGroups.map(g => ({
+                                label: g.label,
+                                options: g.tabs.map(t => ({ value: t.id, label: t.label })),
+                            }))}
+                        />
                     </div>
                 </div>
 
@@ -1393,21 +1579,20 @@ export const OrganizationSettings: React.FC = () => {
 
                     {/* Profile Tab */}
                     {activeTab === 'profile' && (
-                        <div className="space-y-8">
-                            {/* Highlight Banner if linked from Setup Checklist */}
+                        <div className="space-y-4">
                             {highlightParam === 'companyInfo' && (
-                                <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-4 flex items-start justify-between gap-3 shadow-sm animate-in fade-in duration-200">
+                                <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-4 flex items-start justify-between gap-3 shadow-sm">
                                     <div className="flex items-start gap-3">
                                         <Sparkles className="w-5 h-5 text-amber-600 mt-0.5 flex-shrink-0" />
                                         <div>
                                             <h4 className="font-bold text-amber-900 text-sm flex items-center gap-2">
-                                                Setup Checklist: Company Profile, Service Locations & Services Catalog
+                                                Setup Checklist: Company Profile, Service Locations &amp; Trade Capabilities
                                                 <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-amber-200 text-amber-900">
                                                     Action Needed
                                                 </span>
                                             </h4>
                                             <p className="text-xs text-amber-800 mt-1 leading-relaxed">
-                                                Define your business name, pick your service trade, configure service areas, and let AI automatically draft your standard services catalog below.
+                                                Expand each dropdown section below to configure your legal brand, trade specialty, service areas, and standard service capabilities.
                                             </p>
                                         </div>
                                     </div>
@@ -1422,23 +1607,17 @@ export const OrganizationSettings: React.FC = () => {
                                 </div>
                             )}
 
-                            {/* Section 1: Business Identity & Branding */}
-                            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
-                                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                                    <div className="flex items-center gap-2.5">
-                                        <div className="p-2 rounded-xl bg-indigo-50 text-indigo-600">
-                                            <Building2 className="w-5 h-5" />
-                                        </div>
-                                        <div>
-                                            <h2 className="text-base font-bold text-slate-900">Company Identification & Brand</h2>
-                                            <p className="text-xs text-slate-500">Core legal name, customer-facing brand, and primary contact details</p>
-                                        </div>
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                        {getPlanBadge()}
-                                    </div>
-                                </div>
-
+                            <SettingsSectionAccordion
+                                id="profile-section-brand"
+                                title="1. Company Identification & Brand"
+                                subtitle="Core legal entity name, customer-facing DBA name, and primary contact info"
+                                summary={settings.dbaName || settings.name || 'Not configured'}
+                                badge={getPlanBadge()}
+                                icon={<Building2 className="w-5 h-5" />}
+                                iconBgClassName="bg-indigo-50 text-indigo-600"
+                                defaultOpen={true}
+                                forceOpen={highlightParam === 'companyInfo'}
+                            >
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div>
                                         <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1529,85 +1708,95 @@ export const OrganizationSettings: React.FC = () => {
                                         <p className="text-[11px] text-slate-400 mt-1">Unique platform tenant identifier</p>
                                     </div>
                                 </div>
-                            </div>
+                            </SettingsSectionAccordion>
 
-                            {/* Section 2: Industry Trade & Business Specialty (AI-Powered) */}
-                            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-                                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                                    <div className="flex items-center gap-2.5">
-                                        <div className="p-2 rounded-xl bg-purple-50 text-purple-600">
-                                            <Briefcase className="w-5 h-5" />
-                                        </div>
-                                        <div>
-                                            <h2 className="text-base font-bold text-slate-900">Industry Trade & Business Specialty</h2>
-                                            <p className="text-xs text-slate-500">
-                                                Search or type your trade to automatically configure relevant services and market rates
-                                            </p>
-                                        </div>
-                                    </div>
-                                    {settings.businessType && (
-                                        <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-purple-100 text-purple-800 flex items-center gap-1">
-                                            <Sparkles className="w-3 h-3" />
-                                            {settings.businessType}
-                                        </span>
-                                    )}
-                                </div>
-
+                            <SettingsSectionAccordion
+                                id="profile-section-industry"
+                                title="2. Industry Trade & Business Specialty"
+                                subtitle="Search or pick your trade to configure relevant services and AI scope boundaries"
+                                summary={settings.businessType || settings.industry || 'Not selected'}
+                                icon={<Briefcase className="w-5 h-5" />}
+                                iconBgClassName="bg-purple-50 text-purple-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'companyInfo'}
+                            >
                                 <div className="space-y-3">
                                     <label className="block text-xs font-semibold text-slate-700">
-                                        Select Trade Sector & Business Specialty (Searchable Dropdown)
+                                        Select Trade Sector &amp; Business Specialty
                                     </label>
                                     <IndustrySearchDropdown
                                         selectedSectorName={settings.industry}
                                         selectedSpecialtyName={settings.businessType}
                                         onSelect={handleSelectIndustry}
+                                        onClear={handleClearIndustry}
                                         orgId={organization?.id}
                                     />
-                                    <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
+                                    <div className="flex items-center justify-between text-xs text-slate-500 pt-1 flex-wrap gap-2">
                                         <span>
-                                            💡 You can type any trade (e.g. "Residential Plumbing", "HVAC", "Pool Cleaning", "Luxury Landscaping") or type a custom niche.
+                                            Type any trade (e.g. &quot;Residential Plumbing&quot;, &quot;HVAC&quot;, &quot;Low Voltage Cabling&quot;) or clear to pick another.
                                         </span>
-                                        {settings.businessType && (
-                                            <button
-                                                type="button"
-                                                onClick={() => generateServicesWithAI(settings.businessType, settings.industry)}
-                                                disabled={isGeneratingServices}
-                                                className="text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1"
-                                            >
-                                                <Sparkles className="w-3.5 h-3.5" />
-                                                Regenerate Services with AI
-                                            </button>
-                                        )}
+                                        <div className="flex items-center gap-3">
+                                            {(settings.businessType || settings.industry) && (
+                                                <button
+                                                    type="button"
+                                                    onClick={handleClearIndustry}
+                                                    className="text-rose-600 hover:text-rose-800 font-medium inline-flex items-center gap-1"
+                                                >
+                                                    <X className="w-3.5 h-3.5" />
+                                                    Clear Business Type
+                                                </button>
+                                            )}
+                                            {(settings.businessType || settings.industry) && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => generateServicesWithAI(settings.businessType || settings.industry, settings.industry)}
+                                                    disabled={isGeneratingServices}
+                                                    className="text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                                                >
+                                                    {isGeneratingServices ? (
+                                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                    ) : (
+                                                        <Sparkles className="w-3.5 h-3.5" />
+                                                    )}
+                                                    Lookup / Populate Services for Trade
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
+                            </SettingsSectionAccordion>
 
-                            {/* Section 3: Service Locations & Dispatch Coverage */}
-                            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-                                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                                    <div className="flex items-center gap-2.5">
-                                        <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600">
-                                            <MapPin className="w-5 h-5" />
-                                        </div>
-                                        <div>
-                                            <h2 className="text-base font-bold text-slate-900">Service Locations & Dispatch Radius</h2>
-                                            <p className="text-xs text-slate-500">
-                                                Define headquarters base address, covered cities/neighborhoods, and dispatch radius
-                                            </p>
-                                        </div>
-                                    </div>
-                                </div>
-
+                            <SettingsSectionAccordion
+                                id="setting-field-address"
+                                title="3. Service Locations & Dispatch Radius"
+                                subtitle="Define headquarters starting address, covered cities, and dispatch radius"
+                                summary={settings.primaryServiceLocation?.city
+                                    ? `${settings.primaryServiceLocation.city}, ${settings.primaryServiceLocation.state || ''} • ${settings.serviceAreas?.length || 0} areas`
+                                    : `${settings.serviceAreas?.length || 0} areas`}
+                                icon={<MapPin className="w-5 h-5" />}
+                                iconBgClassName="bg-emerald-50 text-emerald-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'address' || highlightParam === 'companyInfo'}
+                                highlighted={highlightParam === 'address'}
+                            >
                                 <ServiceLocationsManager
                                     primaryLocation={settings.primaryServiceLocation || {}}
                                     onPrimaryLocationChange={(loc) => handleInputChange('primaryServiceLocation', loc)}
                                     serviceAreas={settings.serviceAreas || []}
                                     onServiceAreasChange={(areas) => handleInputChange('serviceAreas', areas)}
                                 />
-                            </div>
+                            </SettingsSectionAccordion>
 
-                            {/* Section 4: Trade Capabilities & Services Hierarchy (AI Scope Grounding) */}
-                            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+                            <SettingsSectionAccordion
+                                id="profile-section-services"
+                                title="4. Trade Capabilities & AI Service Scopes"
+                                subtitle="Active capabilities synced into your catalog and used to ground AI estimates"
+                                summary={`${(settings.servicesOffered || []).filter((s: any) => s.active !== false).length} active scopes`}
+                                icon={<Wrench className="w-5 h-5" />}
+                                iconBgClassName="bg-blue-50 text-blue-600"
+                                defaultOpen={false}
+                                forceOpen={forceOpenServicesSection}
+                            >
                                 <CompanyServicesManager
                                     services={settings.servicesOffered || []}
                                     onChange={(updated) => handleInputChange('servicesOffered', updated)}
@@ -1618,325 +1807,315 @@ export const OrganizationSettings: React.FC = () => {
                                     }}
                                     isGeneratingAI={isGeneratingServices}
                                 />
-                            </div>
-
-
-                            {/* Floating / Sticky Save Bar */}
-                            <div className="sticky bottom-6 z-20 bg-white/95 backdrop-blur-md border border-slate-300 rounded-2xl p-4 shadow-xl flex items-center justify-between gap-4">
-                                <div className="flex items-center gap-2">
-                                    <CheckCircle className={`w-5 h-5 ${saveSuccess ? 'text-emerald-600' : 'text-slate-400'}`} />
-                                    <div>
-                                        <div className="text-xs font-semibold text-slate-900">
-                                            {saveSuccess ? 'All changes saved to cloud!' : 'Ready to save profile & sync services'}
-                                        </div>
-                                        <div className="text-[11px] text-slate-500">
-                                            Active services will sync directly into your billable catalog for New Job, Quotes, and Customer Portal.
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <button
-                                    type="button"
-                                    onClick={handleSave}
-                                    disabled={isSaving}
-                                    className="px-6 py-2.5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-md transition-all flex items-center gap-2 disabled:opacity-50 flex-shrink-0"
-                                >
-                                    {isSaving ? (
-                                        <>
-                                            <Loader2 className="w-4 h-4 animate-spin" />
-                                            Saving & Syncing...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <Save className="w-4 h-4" />
-                                            Save Profile & Sync Catalog
-                                        </>
-                                    )}
-                                </button>
-                            </div>
+                            </SettingsSectionAccordion>
                         </div>
                     )}
 
                     {/* Email Settings Tab */}
                     {activeTab === 'email' && (
-                        <div className="space-y-6">
-                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                                 <div>
-                                    <h4 className="font-semibold text-indigo-900 text-sm">Email Routing & Automation</h4>
+                                    <h4 className="font-semibold text-indigo-900 text-sm">Email Routing &amp; Automation</h4>
                                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                                        Configure your service inbox. Your custom prefix creates your inbound email address (<span className="font-mono">prefix@dispatch-box.com</span>). Aliases let you route department emails. Forwarding forwards emails to your personal inbox, and Reply-As Proxy allows you to respond dynamically through our servers, shielding your personal address.
+                                        Configure your service inbox (<span className="font-mono">{settings.emailPrefix || 'prefix'}@dispatch-box.com</span>), department aliases, inbound forwarding, auto-replies, and signature.
                                     </p>
                                 </div>
                             </div>
-                            <div>
-                                <h2 className="text-lg font-semibold text-gray-900 mb-4">Email Configuration</h2>
 
-                                <div className="space-y-4">
-                                    <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
-                                        <div className="flex items-start gap-3">
-                                            <Mail className="w-5 h-5 text-blue-600 mt-0.5" />
-                                            <div>
-                                                <h3 className="font-medium text-blue-900">Service Email Address</h3>
-                                                <p className="text-sm text-blue-700 mt-1">
-                                                    {settings.emailPrefix ? (
-                                                        <>Your service email: <span className="font-mono font-semibold">{settings.emailPrefix}@dispatch-box.com</span></>
-                                                    ) : (
-                                                        'No email prefix configured. Contact support to set up your service email.'
-                                                    )}
-                                                </p>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1">
-                                            From Name (Outbound Emails)
-                                        </label>
-                                        <input
-                                            type="text"
-                                            value={settings.fromName}
-                                            onChange={(e) => handleInputChange('fromName', e.target.value)}
-                                            className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                            placeholder="ACME HVAC Support"
-                                        />
-                                        <p className="text-xs text-gray-400 mt-1">This name will appear in emails sent to customers</p>
-                                    </div>
-
-                                    {/* Email Aliases Management */}
-                                    <div className="border-t pt-4">
-                                        <div className="flex items-center gap-2 mb-3">
-                                            <AtSign className="w-4 h-4 text-indigo-600" />
-                                            <div>
-                                                <label className="text-sm font-medium text-gray-700">
-                                                    Email Aliases
-                                                </label>
-                                                <p className="text-xs text-gray-500">
-                                                    Create department addresses that route to your organization. Just type the prefix — <span className="font-mono font-semibold">.{settings.emailPrefix || 'yourcompany'}@dispatch-box.com</span> is added automatically.
-                                                </p>
-                                            </div>
-                                        </div>
-
-                                        {/* Existing aliases — show as tag chips */}
-                                        {settings.emailAliases.length > 0 && (
-                                            <div className="flex flex-wrap gap-2 mb-3">
-                                                {settings.emailAliases.map((alias, i) => {
-                                                    // Derive display label: "support.hitopplumbers" → "support"
-                                                    const prefix = settings.emailPrefix || '';
-                                                    const label = prefix && alias.endsWith(`.${prefix}`)
-                                                        ? alias.replace(`.${prefix}`, '')
-                                                        : alias;
-                                                    return (
-                                                        <span
-                                                            key={i}
-                                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-50 border border-indigo-200 text-sm text-indigo-800 font-medium"
-                                                            title={`${alias}@dispatch-box.com`}
-                                                        >
-                                                            <Mail className="w-3.5 h-3.5 text-indigo-500" />
-                                                            <span className="font-semibold">{label}</span>
-                                                            <span className="text-indigo-400 font-normal">.{prefix}@dispatch-box.com</span>
-                                                            <button
-                                                                onClick={() => {
-                                                                    handleInputChange('emailAliases',
-                                                                        settings.emailAliases.filter((_: string, idx: number) => idx !== i)
-                                                                    );
-                                                                }}
-                                                                className="ml-1 p-0.5 rounded-full hover:bg-indigo-200 transition-colors"
-                                                                title="Remove alias"
-                                                            >
-                                                                <X className="w-3 h-3 text-indigo-600" />
-                                                            </button>
-                                                        </span>
-                                                    );
-                                                })}
-                                            </div>
+                            <SettingsSectionAccordion
+                                id="email-section-routing"
+                                title="1. Service Email & Department Aliases"
+                                subtitle="Outbound sender name and custom department @dispatch-box.com aliases"
+                                summary={`${formatServiceEmailAddress(settings.emailPrefix) || 'unconfigured@dispatch-box.com'} • ${settings.emailAliases.length} aliases`}
+                                icon={<Mail className="w-5 h-5" />}
+                                iconBgClassName="bg-blue-50 text-blue-600"
+                                defaultOpen={true}
+                            >
+                                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+                                    <div className="text-sm text-blue-900 flex flex-wrap items-center gap-2 min-w-0">
+                                        {settings.emailPrefix ? (
+                                            <>
+                                                <span className="font-medium text-blue-800">Service Email:</span>
+                                                <code className="font-mono font-semibold text-blue-950 bg-white/80 px-2 py-0.5 rounded-md border border-blue-200 select-all">
+                                                    {formatServiceEmailAddress(settings.emailPrefix)}
+                                                </code>
+                                            </>
+                                        ) : (
+                                            <span>No email prefix configured. Contact support to set up your service email.</span>
                                         )}
-
-                                        {/* Add new alias — user types only the label, company suffix is fixed */}
+                                    </div>
+                                    {settings.emailPrefix && (
                                         <div className="flex items-center gap-2">
-                                            <div className="relative flex-1 max-w-md">
-                                                <input
-                                                    type="text"
-                                                    id="new-alias-input"
-                                                    placeholder="e.g., support"
-                                                    className="w-full px-4 py-2 pr-56 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent text-sm font-mono"
-                                                    onKeyDown={(e) => {
-                                                        if (e.key === 'Enter') {
-                                                            e.preventDefault();
-                                                            const input = e.target as HTMLInputElement;
-                                                            const label = input.value.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
-                                                            const fullAlias = label ? `${label}.${settings.emailPrefix}` : '';
-                                                            if (fullAlias && !settings.emailAliases.includes(fullAlias)) {
-                                                                handleInputChange('emailAliases', [...settings.emailAliases, fullAlias]);
-                                                                input.value = '';
-                                                            }
-                                                        }
-                                                    }}
-                                                />
-                                                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400 pointer-events-none font-mono">
-                                                    .{settings.emailPrefix || 'yourcompany'}@dispatch-box.com
-                                                </span>
-                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleCopyEmail(formatServiceEmailAddress(settings.emailPrefix))}
+                                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                                                    copiedEmail === formatServiceEmailAddress(settings.emailPrefix)
+                                                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                                                        : 'bg-white border-blue-300 text-blue-800 hover:bg-blue-600 hover:text-white hover:border-blue-600'
+                                                }`}
+                                                title="Copy full service email address"
+                                            >
+                                                {copiedEmail === formatServiceEmailAddress(settings.emailPrefix) ? (
+                                                    <><Check className="w-3.5 h-3.5" /> Copied</>
+                                                ) : (
+                                                    <><Copy className="w-3.5 h-3.5" /> Copy</>
+                                                )}
+                                            </button>
+                                            <a
+                                                href={`mailto:${formatServiceEmailAddress(settings.emailPrefix)}?subject=${encodeURIComponent(`Test email to ${formatServiceEmailAddress(settings.emailPrefix)}`)}`}
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-blue-200 text-blue-700 hover:bg-blue-100 transition-colors"
+                                                title="Open your mail client to send a test email"
+                                            >
+                                                <Mail className="w-3.5 h-3.5" /> Test Email
+                                            </a>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                        From Name (Outbound Emails)
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={settings.fromName}
+                                        onChange={(e) => handleInputChange('fromName', e.target.value)}
+                                        className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500"
+                                        placeholder="ACME HVAC Support"
+                                    />
+                                </div>
+
+                                <div className="pt-2 border-t border-slate-100">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                                        <label className="block text-xs font-semibold text-slate-700">Email Aliases</label>
+                                        {settings.emailAliases.length > 0 && (
                                             <button
                                                 type="button"
                                                 onClick={() => {
-                                                    const input = document.getElementById('new-alias-input') as HTMLInputElement;
-                                                    if (!input) return;
-                                                    const label = input.value.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
-                                                    const fullAlias = label ? `${label}.${settings.emailPrefix}` : '';
-                                                    if (fullAlias && !settings.emailAliases.includes(fullAlias)) {
-                                                        handleInputChange('emailAliases', [...settings.emailAliases, fullAlias]);
-                                                        input.value = '';
+                                                    const all = [
+                                                        ...(settings.emailPrefix ? [formatServiceEmailAddress(settings.emailPrefix)] : []),
+                                                        ...settings.emailAliases.map((a) => formatAliasEmailAddress(a, settings.emailPrefix)),
+                                                    ].filter(Boolean);
+                                                    void handleCopyEmail(all.join(', '));
+                                                }}
+                                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 text-[11px] font-semibold transition-colors"
+                                                title="Copy primary email and all department aliases"
+                                            >
+                                                <Copy className="w-3 h-3" /> Copy All ({settings.emailAliases.length + (settings.emailPrefix ? 1 : 0)})
+                                            </button>
+                                        )}
+                                    </div>
+                                    <p className="text-xs text-slate-500 mb-2.5">
+                                        Department addresses routed to your inbox (<span className="font-mono">.{settings.emailPrefix || 'yourcompany'}@dispatch-box.com</span>). Click Copy or send a test email anytime.
+                                    </p>
+
+                                    {settings.emailAliases.length > 0 && (
+                                        <div className="flex flex-wrap gap-2 mb-3">
+                                            {settings.emailAliases.map((alias, i) => {
+                                                const fullEmail = formatAliasEmailAddress(alias, settings.emailPrefix);
+                                                const aliasLabel = extractAliasLabel(alias, settings.emailPrefix);
+                                                const isCopied = copiedEmail === fullEmail;
+                                                return (
+                                                    <div
+                                                        key={fullEmail || i}
+                                                        className={`inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-xl border text-xs transition-colors ${
+                                                            isCopied
+                                                                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                                                                : 'bg-indigo-50/70 border-indigo-200 text-indigo-900'
+                                                        }`}
+                                                    >
+                                                        <code className="font-mono font-medium select-all cursor-text">{fullEmail}</code>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleCopyEmail(fullEmail)}
+                                                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                                                                isCopied
+                                                                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                                                                    : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-600 hover:text-white hover:border-indigo-600'
+                                                            }`}
+                                                            title={`Copy ${fullEmail}`}
+                                                        >
+                                                            {isCopied ? (
+                                                                <><Check className="w-3 h-3" /> Copied</>
+                                                            ) : (
+                                                                <><Copy className="w-3 h-3" /> Copy</>
+                                                            )}
+                                                        </button>
+                                                        <a
+                                                            href={`mailto:${fullEmail}?subject=${encodeURIComponent(`Test email to ${aliasLabel || fullEmail}`)}`}
+                                                            className="p-1 rounded-lg text-indigo-600 hover:bg-indigo-200/70 transition-colors"
+                                                            title={`Send test email to ${fullEmail}`}
+                                                        >
+                                                            <Mail className="w-3.5 h-3.5" />
+                                                        </a>
+                                                        <button
+                                                            type="button"
+                                                            disabled={savingAliases}
+                                                            onClick={() => persistEmailAliases(
+                                                                settings.emailAliases.filter((_: string, idx: number) => idx !== i),
+                                                                `Removed ${fullEmail}`
+                                                            )}
+                                                            className="p-1 rounded-lg text-indigo-400 hover:text-red-600 hover:bg-red-50 transition-colors disabled:opacity-50"
+                                                            title={`Remove ${fullEmail}`}
+                                                        >
+                                                            <X className="w-3.5 h-3.5" />
+                                                        </button>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <div className="flex items-stretch flex-1 min-w-[260px] max-w-lg rounded-xl border border-slate-300 bg-white overflow-hidden focus-within:ring-2 focus-within:ring-indigo-500 focus-within:border-indigo-500">
+                                            <input
+                                                type="text"
+                                                id="new-alias-input"
+                                                value={newAliasInput}
+                                                onChange={(e) => setNewAliasInput(e.target.value)}
+                                                placeholder="e.g., support"
+                                                className="flex-1 min-w-[110px] px-3.5 py-2 border-0 focus:outline-none text-sm font-mono bg-transparent"
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Enter') {
+                                                        e.preventDefault();
+                                                        handleAddAlias();
                                                     }
                                                 }}
-                                                className="flex items-center gap-1.5 px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 transition-colors"
-                                            >
-                                                <Plus className="w-4 h-4" />
-                                                Add
-                                            </button>
+                                            />
+                                            <span className="inline-flex items-center px-3 bg-slate-50 border-l border-slate-200 text-xs text-slate-500 font-mono whitespace-nowrap">
+                                                .{settings.emailPrefix || 'yourcompany'}@dispatch-box.com
+                                            </span>
                                         </div>
-
-                                        {settings.emailAliases.length === 0 && (
-                                            <div className="mt-3 bg-gray-50 border border-gray-200 rounded-lg p-3">
-                                                <p className="text-xs text-gray-500">
-                                                    💡 <strong>Tip:</strong> Type a department name like <span className="font-mono font-semibold">support</span>, <span className="font-mono font-semibold">billing</span>, or <span className="font-mono font-semibold">emergency</span> and it becomes <span className="font-mono">support.{settings.emailPrefix || 'yourcompany'}@dispatch-box.com</span>. Each alias routes to your org and tags the ticket for department filtering.
-                                                </p>
-                                            </div>
-                                        )}
+                                        <button
+                                            type="button"
+                                            disabled={savingAliases}
+                                            onClick={handleAddAlias}
+                                            className="flex items-center gap-1.5 px-4 py-2 bg-indigo-600 text-white text-xs font-semibold rounded-xl hover:bg-indigo-700 disabled:opacity-50"
+                                        >
+                                            <Plus className="w-3.5 h-3.5" /> Add
+                                        </button>
                                     </div>
-
-
-                                    <div className="border-t pt-4">
-                                        <div className="flex items-center justify-between mb-3">
-                                            <div>
-                                                <label className="text-sm font-medium text-gray-700">
-                                                    Forward Inbound Emails
-                                                </label>
-                                                <p className="text-xs text-gray-500">Forward a copy of every non-spam inbound email to your personal inbox</p>
-                                            </div>
-                                            <button
-                                                onClick={() => handleInputChange('forwardingEnabled', !settings.forwardingEnabled)}
-                                                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${settings.forwardingEnabled ? 'bg-blue-600' : 'bg-gray-200'
-                                                    }`}
-                                            >
-                                                <span
-                                                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${settings.forwardingEnabled ? 'translate-x-6' : 'translate-x-1'
-                                                        }`}
-                                                />
-                                            </button>
-                                        </div>
-
-                                        {settings.forwardingEnabled && (
-                                            <div className="space-y-4 ml-1 pl-4 border-l-2 border-blue-100">
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-700 mb-1">
-                                                        Forward To
-                                                    </label>
-                                                    <input
-                                                        type="email"
-                                                        value={settings.forwardTo}
-                                                        onChange={(e) => handleInputChange('forwardTo', e.target.value)}
-                                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                                        placeholder="owner@acmeplumbing.com"
-                                                    />
-                                                    <p className="text-xs text-gray-400 mt-1">Your real email address where forwarded emails will arrive</p>
-                                                </div>
-
-                                                <div className="flex items-center justify-between">
-                                                    <div>
-                                                        <label className="text-sm font-medium text-gray-700">
-                                                            Reply-As Proxy
-                                                        </label>
-                                                        <p className="text-xs text-gray-500">When you reply to forwarded emails, your reply will be sent from your {settings.emailPrefix || 'service'}@dispatch-box.com address instead of your personal email</p>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleInputChange('replyAsProxy', !settings.replyAsProxy)}
-                                                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors flex-shrink-0 ml-4 ${settings.replyAsProxy ? 'bg-indigo-600' : 'bg-gray-200'
-                                                            }`}
-                                                    >
-                                                        <span
-                                                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${settings.replyAsProxy ? 'translate-x-6' : 'translate-x-1'
-                                                                }`}
-                                                        />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    <div className="border-t pt-4">
-                                        <div className="flex items-center justify-between mb-3">
-                                            <div>
-                                                <label className="text-sm font-medium text-gray-700">
-                                                    Auto-Reply
-                                                </label>
-                                                <p className="text-xs text-gray-500">Send automatic confirmation when customers email you</p>
-                                            </div>
-                                            <button
-                                                onClick={() => handleInputChange('autoReplyEnabled', !settings.autoReplyEnabled)}
-                                                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${settings.autoReplyEnabled ? 'bg-blue-600' : 'bg-gray-200'
-                                                    }`}
-                                            >
-                                                <span
-                                                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${settings.autoReplyEnabled ? 'translate-x-6' : 'translate-x-1'
-                                                        }`}
-                                                />
-                                            </button>
-                                        </div>
-
-                                        {settings.autoReplyEnabled && (
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">
-                                                    Auto-Reply Template
-                                                </label>
-                                                <textarea
-                                                    value={settings.autoReplyTemplate}
-                                                    onChange={(e) => handleInputChange('autoReplyTemplate', e.target.value)}
-                                                    rows={4}
-                                                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                                    placeholder="Thank you for contacting us..."
-                                                />
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    <div className="border-t pt-4">
-                                        <div className="flex items-center justify-between mb-3">
-                                            <div>
-                                                <label className="text-sm font-medium text-gray-700">
-                                                    Email Signature
-                                                </label>
-                                                <p className="text-xs text-gray-500">Automatically append a signature to outgoing emails</p>
-                                            </div>
-                                            <button
-                                                onClick={() => handleInputChange('emailSignatureEnabled', !settings.emailSignatureEnabled)}
-                                                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${settings.emailSignatureEnabled ? 'bg-blue-600' : 'bg-gray-200'
-                                                    }`}
-                                            >
-                                                <span
-                                                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${settings.emailSignatureEnabled ? 'translate-x-6' : 'translate-x-1'
-                                                        }`}
-                                                />
-                                            </button>
-                                        </div>
-
-                                        {settings.emailSignatureEnabled && (
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-2">
-                                                    Signature Builder
-                                                </label>
-                                                <EmailSignatureBuilder
-                                                    value={settings.emailSignature || ''}
-                                                    onChange={(val) => handleInputChange('emailSignature', val)}
-                                                    orgPrimaryColor={settings.primaryColor || '#4F46E5'}
-                                                    orgLogoUrl={settings.logoUrl || ''}
-                                                    orgName={settings.name || ''}
-                                                />
-                                            </div>
-                                        )}
-                                    </div>
+                                    {(() => {
+                                        const preview = buildStoredAliasEntry(newAliasInput, settings.emailPrefix);
+                                        if (!preview) return null;
+                                        return (
+                                            <p className="text-[11px] text-slate-500 mt-1.5">
+                                                New address:{' '}
+                                                <code className="font-mono font-semibold text-indigo-700 select-all">
+                                                    {preview.fullAddress}
+                                                </code>
+                                            </p>
+                                        );
+                                    })()}
                                 </div>
-                            </div>
+                            </SettingsSectionAccordion>
+
+                            <SettingsSectionAccordion
+                                id="email-section-forwarding"
+                                title="2. Inbound Email Forwarding & Reply Proxy"
+                                subtitle="Forward incoming emails to an external address and mask replies"
+                                summary={settings.forwardingEnabled ? `Forward to ${settings.forwardTo || 'pending'}` : 'Disabled'}
+                                icon={<AtSign className="w-5 h-5" />}
+                                iconBgClassName="bg-indigo-50 text-indigo-600"
+                                defaultOpen={false}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsBooleanSelect
+                                        id="email-forwarding-enabled"
+                                        label="Forward Inbound Emails"
+                                        value={settings.forwardingEnabled}
+                                        onChange={(val) => handleInputChange('forwardingEnabled', val)}
+                                        trueLabel="Enabled — Forward non-spam inbound emails"
+                                        falseLabel="Disabled — Keep in DispatchBox Inbox only"
+                                        trueDescription="Forwards a copy of incoming messages to your personal inbox."
+                                        falseDescription="All incoming emails stay strictly inside DispatchBox Email Inbox."
+                                    />
+
+                                    {settings.forwardingEnabled && (
+                                        <SettingsBooleanSelect
+                                            id="email-reply-proxy"
+                                            label="Reply-As Proxy"
+                                            value={settings.replyAsProxy}
+                                            onChange={(val) => handleInputChange('replyAsProxy', val)}
+                                            trueLabel="Enabled — Replies send via @dispatch-box.com"
+                                            falseLabel="Disabled — Normal direct reply"
+                                            trueDescription={`Shields your personal email by routing replies through ${settings.emailPrefix || 'service'}@dispatch-box.com.`}
+                                        />
+                                    )}
+                                </div>
+
+                                {settings.forwardingEnabled && (
+                                    <div>
+                                        <label className="block text-xs font-semibold text-slate-700 mb-1">Forward To Email</label>
+                                        <input
+                                            type="email"
+                                            value={settings.forwardTo}
+                                            onChange={(e) => handleInputChange('forwardTo', e.target.value)}
+                                            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500"
+                                            placeholder="owner@acmeplumbing.com"
+                                        />
+                                    </div>
+                                )}
+                            </SettingsSectionAccordion>
+
+                            <SettingsSectionAccordion
+                                id="email-section-autoreply"
+                                title="3. Inbound Auto-Reply & Signature"
+                                subtitle="Configure automatic acknowledgement replies and branded outgoing signature"
+                                summary={`Auto-Reply: ${settings.autoReplyEnabled ? 'On' : 'Off'} • Signature: ${settings.emailSignatureEnabled ? 'On' : 'Off'}`}
+                                icon={<CheckCircle className="w-5 h-5" />}
+                                iconBgClassName="bg-emerald-50 text-emerald-600"
+                                defaultOpen={false}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsBooleanSelect
+                                        id="email-autoreply-enabled"
+                                        label="Auto-Reply to Customer Emails"
+                                        value={settings.autoReplyEnabled}
+                                        onChange={(val) => handleInputChange('autoReplyEnabled', val)}
+                                        trueLabel="Enabled — Send confirmation reply"
+                                        falseLabel="Disabled — No automatic reply"
+                                    />
+
+                                    <SettingsBooleanSelect
+                                        id="email-signature-enabled"
+                                        label="Append Email Signature"
+                                        value={settings.emailSignatureEnabled}
+                                        onChange={(val) => handleInputChange('emailSignatureEnabled', val)}
+                                        trueLabel="Enabled — Append branded signature"
+                                        falseLabel="Disabled — No signature"
+                                    />
+                                </div>
+
+                                {settings.autoReplyEnabled && (
+                                    <div>
+                                        <label className="block text-xs font-semibold text-slate-700 mb-1">Auto-Reply Template</label>
+                                        <textarea
+                                            value={settings.autoReplyTemplate}
+                                            onChange={(e) => handleInputChange('autoReplyTemplate', e.target.value)}
+                                            rows={3}
+                                            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500"
+                                            placeholder="Thank you for contacting us..."
+                                        />
+                                    </div>
+                                )}
+
+                                {settings.emailSignatureEnabled && (
+                                    <div className="pt-2 border-t border-slate-100">
+                                        <label className="block text-xs font-semibold text-slate-700 mb-2">Signature Builder</label>
+                                        <EmailSignatureBuilder
+                                            value={settings.emailSignature || ''}
+                                            onChange={(val) => handleInputChange('emailSignature', val)}
+                                            orgPrimaryColor={settings.primaryColor || '#4F46E5'}
+                                            orgLogoUrl={settings.logoUrl || ''}
+                                            orgName={settings.name || ''}
+                                        />
+                                    </div>
+                                )}
+                            </SettingsSectionAccordion>
                         </div>
                     )}
 
@@ -1956,451 +2135,221 @@ export const OrganizationSettings: React.FC = () => {
                         </div>
                     )}
 
-                    {/* Financial Settings Tab */}
+                    {/* Financial Settings Tab (Rates, Taxes & Deposits) */}
                     {activeTab === 'financial' && (
-                        <div className="space-y-6">
-                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                                 <div>
-                                    <h4 className="font-semibold text-indigo-900 text-sm">Financial Rates, Taxes & Procurement</h4>
+                                    <h4 className="font-semibold text-indigo-900 text-sm">Rates, Taxes &amp; Deposits</h4>
                                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                                        Configure your pricing parameters. Your Hourly Rate, Markup, and Travel Fees are used by the AI to compute quote recommendations. Location-Based Tax rates automatically apply sales taxes based on job locations. Upfront Payment policies require deposits prior to job booking.
+                                        Configure hourly labor rates, material markups, travel fees, regional sales tax rules, and upfront deposit policies.
                                     </p>
                                 </div>
                             </div>
-                            <div>
-                                <h2 className="text-lg font-semibold text-gray-900 mb-4">Financial Settings</h2>
-                                <div className="space-y-4">
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                        <div
-                                            id="setting-field-baseHourlyRate"
-                                            className={`p-3 rounded-xl transition-all duration-500 ${highlightParam === 'baseHourlyRate' ? 'bg-amber-50 ring-4 ring-amber-400 shadow-lg' : ''}`}
-                                        >
-                                            <div className="flex items-center justify-between mb-1">
-                                                <label className="block text-sm font-medium text-gray-700">
-                                                    Base Hourly Rate ($/hr)
-                                                </label>
-                                                {highlightParam === 'baseHourlyRate' && (
-                                                    <span className="text-[10px] font-bold text-amber-800 bg-amber-200 px-2 py-0.5 rounded-full uppercase tracking-wider animate-pulse">
-                                                        Required
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <div className="relative max-w-xs">
-                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
-                                                <input
-                                                    type="number"
-                                                    value={settings.baseHourlyRate}
-                                                    onChange={(e) => handleInputChange('baseHourlyRate', parseFloat(e.target.value) || 0)}
-                                                    min="0"
-                                                    className={`w-full px-4 py-2 pl-7 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent ${highlightParam === 'baseHourlyRate' ? 'border-amber-400 bg-white font-semibold text-gray-900 ring-2 ring-amber-300' : 'border-gray-300'}`}
-                                                />
-                                            </div>
-                                            <p className="text-xs text-gray-500 mt-1">Default hourly labor rate used by AI to generate quote estimates.</p>
-                                        </div>
-                                        <div
-                                            id="setting-field-materialMarkup"
-                                            className={`p-3 rounded-xl transition-all duration-500 ${highlightParam === 'materialMarkup' ? 'bg-amber-50 ring-4 ring-amber-400 shadow-lg' : ''}`}
-                                        >
-                                            <div className="flex items-center justify-between mb-1">
-                                                <label className="block text-sm font-medium text-gray-700">
-                                                    Default Material Markup (%)
-                                                </label>
-                                                {highlightParam === 'materialMarkup' && (
-                                                    <span className="text-[10px] font-bold text-amber-800 bg-amber-200 px-2 py-0.5 rounded-full uppercase tracking-wider animate-pulse">
-                                                        Required
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <div className="relative max-w-xs">
-                                                <input
-                                                    type="number"
-                                                    value={settings.materialMarkup}
-                                                    onChange={(e) => handleInputChange('materialMarkup', parseFloat(e.target.value) || 0)}
-                                                    min="0"
-                                                    className={`w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent ${highlightParam === 'materialMarkup' ? 'border-amber-400 bg-white font-semibold text-gray-900 ring-2 ring-amber-300' : 'border-gray-300'}`}
-                                                />
-                                                <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                                                    <span className="text-gray-500">%</span>
-                                                </div>
-                                            </div>
-                                            <p className="text-xs text-gray-500 mt-1">Default markup added to materials inventory prices on quotes.</p>
-                                        </div>
-                                    </div>
 
-                                    {/* Drive Time & Travel Settings (Separated Duration and Fee) */}
-                                    <div
-                                        id="setting-field-driveTimeCharge"
-                                        className={`p-4 rounded-xl border transition-all duration-500 ${
-                                            highlightParam === 'driveTimeCharge' || highlightParam === 'defaultDriveTime' || highlightParam === 'driveTime'
-                                                ? 'bg-amber-50/80 border-amber-400 ring-4 ring-amber-300/80 shadow-md'
-                                                : 'bg-gray-50/70 border-gray-200'
-                                        }`}
-                                    >
-                                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                                            <div className="flex items-center gap-2">
-                                                <Car className="w-4 h-4 text-blue-600" />
-                                                <h4 className="text-sm font-semibold text-gray-900">
-                                                    Drive Time & Travel Settings
-                                                </h4>
-                                                <span className="text-[11px] font-medium bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full border border-gray-200">
-                                                    Optional
-                                                </span>
-                                            </div>
-                                            {(highlightParam === 'driveTimeCharge' || highlightParam === 'defaultDriveTime' || highlightParam === 'driveTime') && (
-                                                <div className="flex items-center gap-2">
-                                                    <span className="text-[10px] font-bold text-amber-800 bg-amber-200 px-2.5 py-1 rounded-full uppercase tracking-wider animate-pulse">
-                                                        Action Requested
-                                                    </span>
-                                                    <button
-                                                        type="button"
-                                                        onClick={handleSave}
-                                                        disabled={isSaving}
-                                                        className="text-xs bg-blue-600 hover:bg-blue-700 text-white font-medium px-3 py-1 rounded-lg flex items-center gap-1 shadow-sm transition"
-                                                    >
-                                                        <Save className="w-3 h-3" />
-                                                        Save Changes
-                                                    </button>
-                                                </div>
+                            {/* 1. Standard Rates, Markup & Drive Time */}
+                            <SettingsSectionAccordion
+                                id="setting-field-baseHourlyRate"
+                                title="1. Labor Rate, Material Markup & Travel Fees"
+                                subtitle="Default rates used by estimators and AI quotes for labor, parts markup, and trip charges"
+                                summary={`$${settings.baseHourlyRate}/hr • ${settings.materialMarkup}% markup • $${settings.driveTimeCharge || 0} travel`}
+                                icon={<DollarSign className="w-5 h-5" />}
+                                iconBgClassName="bg-emerald-50 text-emerald-600"
+                                defaultOpen={true}
+                                forceOpen={['baseHourlyRate', 'materialMarkup', 'driveTimeCharge', 'defaultDriveTime', 'driveTime'].includes(highlightParam || '')}
+                                highlighted={['baseHourlyRate', 'materialMarkup', 'driveTimeCharge', 'defaultDriveTime', 'driveTime'].includes(highlightParam || '')}
+                            >
+                                {/* Small AI Quick Auto-Fill Bar for Default Rates */}
+                                <div className="bg-indigo-50/70 border border-indigo-200/80 rounded-xl p-3 space-y-2 mb-4">
+                                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                                        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900 shrink-0">
+                                            <Sparkles className="w-4 h-4 text-indigo-600" />
+                                            <span>AI Auto-Fill Rates:</span>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            value={rateAiPrompt}
+                                            onChange={(e) => setRateAiPrompt(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    suggestRatesWithAI();
+                                                }
+                                            }}
+                                            placeholder={`Typical jobs for ${settings.businessType || settings.industry || 'your company'} (optional)...`}
+                                            className="flex-1 px-3 py-1.5 text-xs border border-indigo-200 rounded-lg bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={suggestRatesWithAI}
+                                            disabled={isSuggestingRates}
+                                            className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
+                                        >
+                                            {isSuggestingRates ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                                            {isSuggestingRates ? 'Estimating...' : 'Suggest Rates'}
+                                        </button>
+                                    </div>
+                                    {rateAiRationale && (
+                                        <p className="text-[11px] text-indigo-800">{rateAiRationale} Edit any field below and click Save Changes.</p>
+                                    )}
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <div>
+                                        <div className="flex items-center justify-between mb-1">
+                                            <label className="block text-xs font-semibold text-slate-800">Base Hourly Rate ($/hr)</label>
+                                            {highlightParam === 'baseHourlyRate' && (
+                                                <span className="text-[10px] font-bold text-amber-800 bg-amber-200 px-2 py-0.5 rounded-full uppercase">Required</span>
                                             )}
                                         </div>
-                                        <p className="text-xs text-gray-500 mb-4 leading-relaxed">
-                                            Configure your optional default drive time duration and travel fee separately. You may specify transit duration without a fee, charge a fee without a default duration, configure both, or leave both disabled.
-                                        </p>
-
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                            {/* Field 1: Optional Default Drive Time (Duration) */}
-                                            <div className="bg-white p-3.5 rounded-lg border border-gray-200 shadow-sm flex flex-col justify-between">
-                                                <div>
-                                                    <div className="flex items-center justify-between mb-1.5">
-                                                        <label className="block text-xs font-semibold text-gray-800 flex items-center gap-1.5">
-                                                            <Clock className="w-3.5 h-3.5 text-orange-500" />
-                                                            Default Drive Time (Duration)
-                                                        </label>
-                                                        <span className="text-[10px] text-gray-400 uppercase font-medium">Optional</span>
-                                                    </div>
-                                                    <div className="relative">
-                                                        <input
-                                                            type="number"
-                                                            value={settings.defaultDriveTimeMinutes || ''}
-                                                            onChange={(e) => handleInputChange('defaultDriveTimeMinutes', Math.max(0, parseInt(e.target.value) || 0))}
-                                                            placeholder="0 (None / Disabled)"
-                                                            min="0"
-                                                            step="5"
-                                                            className="w-full px-3 py-2 pr-14 border border-gray-300 rounded-lg text-sm text-gray-900 focus:ring-2 focus:ring-blue-500 focus:border-transparent placeholder-gray-400"
-                                                        />
-                                                        <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none text-xs text-gray-500 font-medium">
-                                                            mins
-                                                        </div>
-                                                    </div>
-                                                    <div className="flex items-center gap-1.5 mt-2 text-[11px] text-gray-500">
-                                                        <span>Presets:</span>
-                                                        {[15, 30, 45, 60].map((mins) => (
-                                                            <button
-                                                                key={mins}
-                                                                type="button"
-                                                                onClick={() => handleInputChange('defaultDriveTimeMinutes', mins)}
-                                                                className={`px-1.5 py-0.5 rounded border text-[10px] transition ${
-                                                                    settings.defaultDriveTimeMinutes === mins
-                                                                        ? 'bg-blue-50 border-blue-400 text-blue-700 font-bold'
-                                                                        : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-600'
-                                                                }`}
-                                                            >
-                                                                {mins}m
-                                                            </button>
-                                                        ))}
-                                                        {settings.defaultDriveTimeMinutes ? (
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleInputChange('defaultDriveTimeMinutes', 0)}
-                                                                className="text-[10px] text-red-500 hover:underline ml-auto"
-                                                            >
-                                                                Clear
-                                                            </button>
-                                                        ) : null}
-                                                    </div>
-                                                </div>
-                                                <p className="text-[11px] text-gray-500 mt-3 leading-relaxed border-t pt-2">
-                                                    Estimated transit buffer in minutes between jobs. Used by the Solopreneur Calendar and Dispatcher to prevent overlapping appointments.
-                                                </p>
-                                            </div>
-
-                                            {/* Field 2: Optional Drive Time Cost (Fee) */}
-                                            <div className="bg-white p-3.5 rounded-lg border border-gray-200 shadow-sm flex flex-col justify-between">
-                                                <div>
-                                                    <div className="flex items-center justify-between mb-1.5">
-                                                        <label className="block text-xs font-semibold text-gray-800 flex items-center gap-1.5">
-                                                            <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
-                                                            Drive Time Cost / Travel Fee ($)
-                                                        </label>
-                                                        <span className="text-[10px] text-gray-400 uppercase font-medium">Optional</span>
-                                                    </div>
-                                                    <div className="relative">
-                                                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 text-sm font-medium">$</span>
-                                                        <input
-                                                            type="number"
-                                                            value={settings.driveTimeCharge || ''}
-                                                            onChange={(e) => handleInputChange('driveTimeCharge', Math.max(0, parseFloat(e.target.value) || 0))}
-                                                            placeholder="0.00 (No fee)"
-                                                            min="0"
-                                                            step="5"
-                                                            className="w-full px-3 py-2 pl-7 pr-12 border border-gray-300 rounded-lg text-sm text-gray-900 focus:ring-2 focus:ring-blue-500 focus:border-transparent placeholder-gray-400"
-                                                        />
-                                                        <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none text-xs text-gray-500 font-medium">
-                                                            flat fee
-                                                        </div>
-                                                    </div>
-                                                    <div className="flex items-center gap-1.5 mt-2 text-[11px] text-gray-500">
-                                                        <span>Presets:</span>
-                                                        {[25, 35, 50, 75].map((amt) => (
-                                                            <button
-                                                                key={amt}
-                                                                type="button"
-                                                                onClick={() => handleInputChange('driveTimeCharge', amt)}
-                                                                className={`px-1.5 py-0.5 rounded border text-[10px] transition ${
-                                                                    settings.driveTimeCharge === amt
-                                                                        ? 'bg-emerald-50 border-emerald-400 text-emerald-700 font-bold'
-                                                                        : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-600'
-                                                                }`}
-                                                            >
-                                                                ${amt}
-                                                            </button>
-                                                        ))}
-                                                        {settings.driveTimeCharge ? (
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleInputChange('driveTimeCharge', 0)}
-                                                                className="text-[10px] text-red-500 hover:underline ml-auto"
-                                                            >
-                                                                Clear ($0)
-                                                            </button>
-                                                        ) : null}
-                                                    </div>
-                                                </div>
-                                                <p className="text-[11px] text-gray-500 mt-3 leading-relaxed border-t pt-2">
-                                                    Flat travel charge or dispatch fee added to job estimates and customer quotes to recover fuel, mileage, and transit expenses.
-                                                </p>
-                                            </div>
+                                        <div className="relative">
+                                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-sm">$</span>
+                                            <input
+                                                type="number"
+                                                value={settings.baseHourlyRate}
+                                                onChange={(e) => handleInputChange('baseHourlyRate', parseFloat(e.target.value) || 0)}
+                                                min="0"
+                                                className="w-full px-4 py-2 pl-7 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500"
+                                            />
                                         </div>
+                                        <p className="text-xs text-slate-500 mt-1">Default hourly labor rate used for quotes and T&amp;M billing.</p>
                                     </div>
 
-                                    {/* Equipment Quoting & Tool Procurement Policy */}
-                                    <div
-                                        id="setting-field-equipmentPolicy"
-                                        className={`border-t pt-5 mt-5 p-4 rounded-xl border border-slate-200 bg-white transition-all duration-500 ${
-                                            highlightParam === 'equipmentPolicy' || highlightParam === 'equipmentQuotePolicy'
-                                                ? 'bg-amber-50/80 border-amber-400 ring-4 ring-amber-300/80 shadow-md'
-                                                : 'bg-slate-50/50'
-                                        }`}
-                                    >
-                                        <div className="flex items-center gap-2 mb-2">
-                                            <Wrench className="w-5 h-5 text-indigo-600" />
-                                            <div>
-                                                <h4 className="text-sm font-bold text-gray-900">
-                                                    Equipment Quoting & Tool Procurement Policy
-                                                </h4>
-                                                <p className="text-xs text-gray-500">
-                                                    Control how AI and estimators handle tools and equipment on customer quotes vs internal procurement.
-                                                </p>
-                                            </div>
+                                    <div id="setting-field-materialMarkup">
+                                        <div className="flex items-center justify-between mb-1">
+                                            <label className="block text-xs font-semibold text-slate-800">Default Material Markup (%)</label>
+                                            {highlightParam === 'materialMarkup' && (
+                                                <span className="text-[10px] font-bold text-amber-800 bg-amber-200 px-2 py-0.5 rounded-full uppercase">Required</span>
+                                            )}
                                         </div>
-
-                                        <div className="space-y-4 mt-4">
-                                            <div>
-                                                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">
-                                                    Default Equipment Quoting Behavior
-                                                </label>
-                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                                    {[
-                                                        {
-                                                            id: 'one_time_only',
-                                                            title: 'One-Time / Rentals Only',
-                                                            badge: 'Recommended',
-                                                            badgeColor: 'bg-emerald-100 text-emerald-800',
-                                                            desc: 'Charge customers only for job-specific or disposable equipment. Reusable shop tools (e.g., wrenches, snakes) are absorbed by the company ($0.00) and queued for purchase.'
-                                                        },
-                                                        {
-                                                            id: 'all',
-                                                            title: 'Bill All Equipment',
-                                                            badge: 'Full Pass-Through',
-                                                            badgeColor: 'bg-blue-100 text-blue-800',
-                                                            desc: 'Every equipment item identified by AI or added by estimators is marked up and billed to the customer by default.'
-                                                        },
-                                                        {
-                                                            id: 'internal_only',
-                                                            title: 'Internal Only ($0.00)',
-                                                            badge: 'Company Absorbed',
-                                                            badgeColor: 'bg-purple-100 text-purple-800',
-                                                            desc: 'Equipment is never billed directly to the customer. All equipment needs are routed to the procurement purchase order queue.'
-                                                        }
-                                                    ].map((opt) => {
-                                                        const isSelected = (settings.equipmentQuotePolicy || 'one_time_only') === opt.id;
-                                                        return (
-                                                            <div
-                                                                key={opt.id}
-                                                                onClick={() => handleInputChange('equipmentQuotePolicy', opt.id)}
-                                                                className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
-                                                                    isSelected
-                                                                        ? 'border-indigo-600 bg-indigo-50/70 shadow-xs ring-1 ring-indigo-500'
-                                                                        : 'border-slate-200 hover:border-slate-300 bg-white'
-                                                                }`}
-                                                            >
-                                                                <div className="flex items-center justify-between gap-1 mb-1">
-                                                                    <span className="font-bold text-xs text-slate-900">{opt.title}</span>
-                                                                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${opt.badgeColor}`}>
-                                                                        {opt.badge}
-                                                                    </span>
-                                                                </div>
-                                                                <p className="text-[11px] text-slate-500 leading-relaxed">
-                                                                    {opt.desc}
-                                                                </p>
-                                                            </div>
-                                                        );
-                                                    })}
-                                                </div>
-                                            </div>
-
-                                            <div className="pt-2">
-                                                <label className="flex items-start gap-2.5 cursor-pointer">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={settings.autoQueueEquipmentPO ?? true}
-                                                        onChange={(e) => handleInputChange('autoQueueEquipmentPO', e.target.checked)}
-                                                        className="w-4 h-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500 mt-0.5"
-                                                    />
-                                                    <div className="text-xs">
-                                                        <span className="font-semibold text-gray-800">
-                                                            Automatically Queue Equipment in Procurement Backlog
-                                                        </span>
-                                                        <p className="text-gray-500 mt-0.5">
-                                                            When equipment items are added to quotes (especially company-funded tools), automatically surface them in <strong>Purchase Orders &gt; Backlog</strong> so purchasing managers can issue POs.
-                                                        </p>
-                                                    </div>
-                                                </label>
-                                            </div>
+                                        <div className="relative">
+                                            <input
+                                                type="number"
+                                                value={settings.materialMarkup}
+                                                onChange={(e) => handleInputChange('materialMarkup', parseFloat(e.target.value) || 0)}
+                                                min="0"
+                                                className="w-full px-4 py-2 pr-8 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500"
+                                            />
+                                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 text-sm">%</span>
                                         </div>
+                                        <p className="text-xs text-slate-500 mt-1">Markup automatically added over supplier part costs.</p>
                                     </div>
+                                </div>
 
-                                    {/* Operating Hours & Timezone */}
-                                    <div
-                                        id="setting-field-operatingHours"
-                                        className={`border-t pt-5 mt-5 p-3 rounded-xl transition-all duration-500 ${highlightParam === 'operatingHours' ? 'bg-amber-50 ring-4 ring-amber-400 shadow-lg' : ''}`}
-                                    >
-                                        <h3 className="text-sm font-semibold text-gray-900 mb-1 flex items-center gap-2">
-                                            <Clock className="w-4 h-4 text-blue-600" />
-                                            Operating Hours & Time Zone
-                                        </h3>
-                                        <p className="text-xs text-gray-500 mb-3">Set your company's time zone and working hours. The Schedule Appointment picker will only show time slots during these hours, adjusted for your time zone.</p>
-                                        
-                                        {/* Timezone */}
-                                        <div className="mb-4 max-w-md">
-                                            <label className="block text-sm font-medium text-gray-700 mb-1">Company Time Zone</label>
-                                            <select
-                                                value={settings.timezone}
-                                                onChange={(e) => handleInputChange('timezone', e.target.value)}
-                                                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                            >
-                                                <optgroup label="US Time Zones">
-                                                    <option value="America/New_York">Eastern Time (ET) — New York</option>
-                                                    <option value="America/Chicago">Central Time (CT) — Chicago</option>
-                                                    <option value="America/Denver">Mountain Time (MT) — Denver</option>
-                                                    <option value="America/Phoenix">Mountain Time (no DST) — Phoenix</option>
-                                                    <option value="America/Los_Angeles">Pacific Time (PT) — Los Angeles</option>
-                                                    <option value="America/Anchorage">Alaska Time (AKT) — Anchorage</option>
-                                                    <option value="Pacific/Honolulu">Hawaii Time (HST) — Honolulu</option>
-                                                </optgroup>
-                                                <optgroup label="Other">
-                                                    <option value="America/Toronto">Eastern — Toronto</option>
-                                                    <option value="America/Vancouver">Pacific — Vancouver</option>
-                                                    <option value="Europe/London">GMT — London</option>
-                                                    <option value="Europe/Berlin">CET — Berlin</option>
-                                                    <option value="Asia/Tokyo">JST — Tokyo</option>
-                                                    <option value="Australia/Sydney">AEST — Sydney</option>
-                                                </optgroup>
-                                            </select>
-                                            <p className="text-[10px] text-gray-400 mt-1">
-                                                Your browser detected: {Intl.DateTimeFormat().resolvedOptions().timeZone}
-                                            </p>
-                                        </div>
-
-                                        {/* Start/End Hours */}
-                                        <div className="grid grid-cols-2 gap-4 max-w-md">
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">Start Time</label>
-                                                <select
-                                                    value={settings.operatingHoursStart}
-                                                    onChange={(e) => handleInputChange('operatingHoursStart', parseInt(e.target.value))}
-                                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                                >
-                                                    {Array.from({ length: 18 }, (_, i) => i + 5).map(h => (
-                                                        <option key={h} value={h}>
-                                                            {h === 0 ? '12:00 AM' : h < 12 ? `${h}:00 AM` : h === 12 ? '12:00 PM' : `${h - 12}:00 PM`}
-                                                        </option>
-                                                    ))}
-                                                </select>
-                                            </div>
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">End Time</label>
-                                                <select
-                                                    value={settings.operatingHoursEnd}
-                                                    onChange={(e) => handleInputChange('operatingHoursEnd', parseInt(e.target.value))}
-                                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                                                >
-                                                    {Array.from({ length: 18 }, (_, i) => i + 5).map(h => (
-                                                        <option key={h} value={h} disabled={h <= settings.operatingHoursStart}>
-                                                            {h === 0 ? '12:00 AM' : h < 12 ? `${h}:00 AM` : h === 12 ? '12:00 PM' : `${h - 12}:00 PM`}
-                                                        </option>
-                                                    ))}
-                                                </select>
-                                            </div>
-                                        </div>
-                                        <p className="text-[10px] text-gray-400 mt-2">
-                                            Schedule available {settings.operatingHoursStart < 12 ? `${settings.operatingHoursStart}:00 AM` : settings.operatingHoursStart === 12 ? '12:00 PM' : `${settings.operatingHoursStart - 12}:00 PM`}
-                                            {' – '}
-                                            {settings.operatingHoursEnd < 12 ? `${settings.operatingHoursEnd}:00 AM` : settings.operatingHoursEnd === 12 ? '12:00 PM' : `${settings.operatingHoursEnd - 12}:00 PM`}
-                                            {' '}({settings.timezone.replace(/_/g, ' ').split('/').pop()})
-                                        </p>
-                                    </div>
-
-
-                                    {user?.site_admin && (
+                                <div id="setting-field-driveTimeCharge" className="pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                                        <SettingsSelectRow
+                                            id="fin-drive-time-preset"
+                                            label="Default Drive Time Buffer (Optional)"
+                                            value={[0, 15, 30, 45, 60].includes(settings.defaultDriveTimeMinutes || 0) ? String(settings.defaultDriveTimeMinutes || 0) : 'custom'}
+                                            onChange={(val) => {
+                                                if (val !== 'custom') handleInputChange('defaultDriveTimeMinutes', parseInt(val, 10));
+                                            }}
+                                            options={[
+                                                { value: '0', label: 'None (0 minutes)', description: 'No fixed default transit buffer between jobs.' },
+                                                { value: '15', label: '15 Minutes', description: 'Adds 15 minutes estimated travel buffer between appointments.' },
+                                                { value: '30', label: '30 Minutes', description: 'Adds 30 minutes estimated travel buffer between appointments.' },
+                                                { value: '45', label: '45 Minutes', description: 'Adds 45 minutes estimated travel buffer between appointments.' },
+                                                { value: '60', label: '60 Minutes (1 Hour)', description: 'Adds 1 hour estimated travel buffer between appointments.' },
+                                                ...([0, 15, 30, 45, 60].includes(settings.defaultDriveTimeMinutes || 0) ? [] : [{ value: 'custom', label: `Custom (${settings.defaultDriveTimeMinutes}m)` }]),
+                                            ]}
+                                        />
+                                        <div className="mt-2 flex items-center gap-2">
+                                            <span className="text-[11px] text-slate-500">Or exact mins:</span>
+                                            <input
+                                                type="number"
+                                                value={settings.defaultDriveTimeMinutes || ''}
+                                                onChange={(e) => handleInputChange('defaultDriveTimeMinutes', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                                                placeholder="0"
+                                                min="0"
+                                                step="5"
+                                                className="w-24 px-2.5 py-1 border border-slate-300 rounded-lg text-xs"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <SettingsSelectRow
+                                            id="fin-drive-charge-preset"
+                                            label="Drive Time Cost / Travel Fee (Optional)"
+                                            value={[0, 25, 35, 50, 75].includes(settings.driveTimeCharge || 0) ? String(settings.driveTimeCharge || 0) : 'custom'}
+                                            onChange={(val) => {
+                                                if (val !== 'custom') handleInputChange('driveTimeCharge', parseFloat(val));
+                                            }}
+                                            options={[
+                                                { value: '0', label: 'No Travel Fee ($0.00)', description: 'No automatic trip or dispatch charge added to estimates.' },
+                                                { value: '25', label: '$25.00 Flat Travel Fee', description: 'Adds a $25 trip recovery fee on quotes.' },
+                                                { value: '35', label: '$35.00 Flat Travel Fee', description: 'Adds a $35 trip recovery fee on quotes.' },
+                                                { value: '50', label: '$50.00 Flat Travel Fee', description: 'Adds a $50 trip recovery fee on quotes.' },
+                                                { value: '75', label: '$75.00 Flat Travel Fee', description: 'Adds a $75 trip recovery fee on quotes.' },
+                                                ...([0, 25, 35, 50, 75].includes(settings.driveTimeCharge || 0) ? [] : [{ value: 'custom', label: `Custom ($${settings.driveTimeCharge})` }]),
+                                            ]}
+                                        />
+                                        <div className="mt-2 flex items-center gap-2">
+                                            <span className="text-[11px] text-slate-500">Or exact fee ($):</span>
+                                            <input
+                                                type="number"
+                                                value={settings.driveTimeCharge || ''}
+                                                onChange={(e) => handleInputChange('driveTimeCharge', Math.max(0, parseFloat(e.target.value) || 0))}
+                                                placeholder="0.00"
+                                                min="0"
+                                                step="5"
+                                                className="w-24 px-2.5 py-1 border border-slate-300 rounded-lg text-xs"
+                                            />
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {user?.site_admin && (
+                                    <div className="pt-4 border-t border-slate-100 max-w-xs">
+                                        <label className="block text-xs font-semibold text-slate-800 mb-1">
                                             Default Platform Fee (%)
                                         </label>
-                                        <div className="relative max-w-xs">
+                                        <div className="relative">
                                             <input
                                                 type="number"
                                                 value={settings.defaultPlatformFeePercent || 0}
                                                 onChange={(e) => handleInputChange('defaultPlatformFeePercent', parseFloat(e.target.value) || 0)}
                                                 step="0.01"
                                                 min="0"
-                                                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                                className="w-full px-3.5 py-2 pr-8 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500"
                                             />
-                                            <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                                                <span className="text-gray-500">%</span>
-                                            </div>
+                                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 text-sm">%</span>
                                         </div>
-                                        <p className="text-xs text-gray-500 mt-1">
-                                            This is the percentage of payments you keep (e.g., 4.4%). It should cover Stripe's 2.9% fee plus your desired profit.
-                                        </p>
                                     </div>
-                                    )}
-                                </div>
-                            </div>
+                                )}
+                            </SettingsSectionAccordion>
 
-                            {/* Location-Based Tax Rates Card */}
-                            <div className="border-t pt-6">
-                                <div className="flex items-center gap-3 mb-4">
-                                    <MapPin className="w-5 h-5 text-indigo-600" />
-                                    <div>
-                                        <h3 className="text-lg font-semibold text-gray-900">Location-Based Tax Rates</h3>
-                                        <p className="text-sm text-gray-500">Configure custom tax rates by state or region. Correct rates will auto-resolve on quotes based on the job's address.</p>
+                            {/* 2. Sales Tax & Location-Based Tax Rates */}
+                            <SettingsSectionAccordion
+                                id="setting-field-defaultTaxRate"
+                                title="2. Sales Tax & Location-Based Tax Rates"
+                                subtitle="Fallback sales tax rate and region-specific tax overrides"
+                                summary={`${settings.defaultTaxRate}% default • ${settings.serviceLocations?.length || 0} custom regions`}
+                                icon={<MapPin className="w-5 h-5" />}
+                                iconBgClassName="bg-indigo-50 text-indigo-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'defaultTaxRate' || highlightParam === 'serviceLocations'}
+                                highlighted={highlightParam === 'defaultTaxRate' || highlightParam === 'serviceLocations'}
+                            >
+                                <div className="max-w-xs">
+                                    <label className="block text-xs font-semibold text-slate-800 mb-1">Default Sales Tax Rate (%)</label>
+                                    <div className="relative">
+                                        <input
+                                            type="number"
+                                            value={settings.defaultTaxRate}
+                                            onChange={(e) => handleInputChange('defaultTaxRate', parseFloat(e.target.value) || 0)}
+                                            step="0.001"
+                                            min="0"
+                                            className="w-full px-3.5 py-2 pr-8 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500"
+                                        />
+                                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 text-sm">%</span>
                                     </div>
+                                    <p className="text-xs text-slate-500 mt-1">Applied when a job address does not match a custom service region below.</p>
                                 </div>
 
-                                <div className="space-y-4 max-w-4xl">
-                                    {/* Configured Service Areas List */}
+                                <div className="space-y-4 pt-4 border-t border-slate-100 max-w-4xl">
                                     <div className="bg-slate-50 border border-slate-200 rounded-xl overflow-hidden">
                                         <div className="px-4 py-3 bg-slate-100/50 border-b border-slate-200 flex items-center justify-between">
                                             <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">Active Service Regions ({settings.serviceLocations?.length || 0})</span>
@@ -2419,35 +2368,32 @@ export const OrganizationSettings: React.FC = () => {
                                                             {isEditing ? (
                                                                 <div className="flex flex-1 flex-wrap items-center gap-3">
                                                                     <div className="flex-1 min-w-[120px]">
-                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">State/Area (e.g. HI, CA)</label>
+                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">State/Area</label>
                                                                         <input
                                                                             type="text"
                                                                             value={editingLocState}
                                                                             onChange={(e) => setEditingLocState(e.target.value)}
-                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                                                                            placeholder="e.g. HI"
+                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500"
                                                                         />
                                                                     </div>
                                                                     <div className="flex-1 min-w-[140px]">
-                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">Tax Name (e.g. GET, Sales Tax)</label>
+                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">Tax Name</label>
                                                                         <input
                                                                             type="text"
                                                                             value={editingLocTaxName}
                                                                             onChange={(e) => setEditingLocTaxName(e.target.value)}
-                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                                                                            placeholder="e.g. GET"
+                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500"
                                                                         />
                                                                     </div>
                                                                     <div className="w-[100px]">
-                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">Tax Rate (%)</label>
+                                                                        <label className="block text-[10px] text-slate-500 mb-0.5">Rate (%)</label>
                                                                         <input
                                                                             type="number"
                                                                             value={editingLocTaxRate}
                                                                             onChange={(e) => setEditingLocTaxRate(parseFloat(e.target.value) || 0)}
                                                                             step="0.001"
                                                                             min="0"
-                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent text-right"
-                                                                            placeholder="0.00"
+                                                                            className="w-full text-sm px-3 py-1.5 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 text-right"
                                                                         />
                                                                     </div>
                                                                 </div>
@@ -2466,18 +2412,20 @@ export const OrganizationSettings: React.FC = () => {
                                                                 </div>
                                                             )}
 
-                                                            <div className="flex items-center gap-2 self-end md:self-auto border-t md:border-t-0 pt-2 md:pt-0">
+                                                            <div className="flex items-center gap-2 self-end md:self-auto">
                                                                 {isEditing ? (
                                                                     <>
                                                                         <button
+                                                                            type="button"
                                                                             onClick={handleSaveEditLocation}
-                                                                            className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition"
+                                                                            className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700"
                                                                         >
                                                                             <CheckCircle className="w-3.5 h-3.5" /> Save
                                                                         </button>
                                                                         <button
+                                                                            type="button"
                                                                             onClick={() => setEditingLocId(null)}
-                                                                            className="px-3 py-1.5 bg-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-300 transition"
+                                                                            className="px-3 py-1.5 bg-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-300"
                                                                         >
                                                                             Cancel
                                                                         </button>
@@ -2485,15 +2433,17 @@ export const OrganizationSettings: React.FC = () => {
                                                                 ) : (
                                                                     <>
                                                                         <button
+                                                                            type="button"
                                                                             onClick={() => handleStartEditLocation(loc)}
-                                                                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                                                                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg"
                                                                             title="Edit Location"
                                                                         >
                                                                             <Tags className="w-4 h-4" />
                                                                         </button>
                                                                         <button
+                                                                            type="button"
                                                                             onClick={() => handleDeleteLocation(loc.id)}
-                                                                            className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg transition"
+                                                                            className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg"
                                                                             title="Delete Location"
                                                                         >
                                                                             <X className="w-4 h-4" />
@@ -2508,7 +2458,6 @@ export const OrganizationSettings: React.FC = () => {
                                         )}
                                     </div>
 
-                                    {/* Add New Area Form */}
                                     <div className="bg-white border border-slate-200 rounded-xl p-4">
                                         <h4 className="text-sm font-semibold text-slate-800 mb-3 flex items-center gap-1.5 font-sans">
                                             <Plus className="w-4 h-4 text-indigo-500" /> Add Custom Service Region
@@ -2521,8 +2470,8 @@ export const OrganizationSettings: React.FC = () => {
                                                     value={newLocState}
                                                     onChange={(e) => setNewLocState(e.target.value)}
                                                     disabled={loadingAI}
-                                                    className="w-full text-sm px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-transparent font-sans"
-                                                    placeholder="e.g. Hawaii, California, HI, CA, United Kingdom, Canada, BC"
+                                                    className="w-full text-sm px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                                                    placeholder="e.g. Hawaii, California, HI, CA"
                                                     onKeyDown={(e) => {
                                                         if (e.key === 'Enter' && newLocState.trim() && !loadingAI) {
                                                             e.preventDefault();
@@ -2535,421 +2484,384 @@ export const OrganizationSettings: React.FC = () => {
                                                 type="button"
                                                 onClick={handleAddServiceLocation}
                                                 disabled={loadingAI || !newLocState.trim()}
-                                                className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-bold rounded-lg text-sm hover:from-indigo-700 hover:to-purple-700 transition shadow-sm disabled:opacity-45 disabled:cursor-not-allowed flex items-center justify-center gap-2 h-[38px] flex-shrink-0 font-sans"
+                                                className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-bold rounded-lg text-sm hover:from-indigo-700 hover:to-purple-700 disabled:opacity-45 flex items-center justify-center gap-2 h-[38px]"
                                             >
-                                                {loadingAI ? (
-                                                    <>
-                                                        <Loader2 className="w-4 h-4 animate-spin" />
-                                                        Analyzing...
-                                                    </>
-                                                ) : (
-                                                    <>
-                                                        <Plus className="w-4 h-4" />
-                                                        Add Location
-                                                    </>
-                                                )}
+                                                {loadingAI ? <><Loader2 className="w-4 h-4 animate-spin" /> Analyzing...</> : <><Plus className="w-4 h-4" /> Add Location</>}
                                             </button>
                                         </div>
-                                        <p className="text-[11px] text-slate-400 mt-2 font-sans">
-                                            💡 Enter a state, area, or country. AI will automatically research local tax laws for your trade and pre-fill the correct rates. You can edit them anytime in the list below.
-                                        </p>
                                     </div>
                                 </div>
-                            </div>
+                            </SettingsSectionAccordion>
 
-                            {/* Upfront Payment Policy */}
-                            <div
+                            {/* 3. Upfront Payment & Deposit Policy */}
+                            <SettingsSectionAccordion
                                 id="setting-field-upfrontPayment"
-                                className={`border-t pt-6 p-3 rounded-xl transition-all duration-500 ${highlightParam === 'upfrontPayment' ? 'bg-amber-50 ring-4 ring-amber-400 shadow-lg' : ''}`}
+                                title="3. Upfront Payment & Deposit Policy"
+                                subtitle="Require customers to fund a deposit before approved jobs can be scheduled"
+                                summary={settings.upfrontPaymentEnabled
+                                    ? `Enabled (${(settings.upfrontPaymentRules || []).length || 1} rule${(settings.upfrontPaymentRules || []).length === 1 ? '' : 's'} • ${settings.upfrontDepositPercent}% deposit)`
+                                    : 'Disabled'}
+                                icon={<Shield className="w-5 h-5" />}
+                                iconBgClassName="bg-blue-50 text-blue-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'upfrontPayment'}
+                                highlighted={highlightParam === 'upfrontPayment'}
                             >
-                                <div className="flex items-center justify-between mb-4">
-                                    <div className="flex items-center gap-3">
-                                        <Shield className="w-5 h-5 text-blue-600" />
-                                        <div>
-                                            <h3 className="text-lg font-semibold text-gray-900">Upfront Payment Policy</h3>
-                                            <p className="text-sm text-gray-500">Require customers to pay a deposit before service begins</p>
-                                        </div>
-                                    </div>
-                                    <button
-                                        onClick={() => handleInputChange('upfrontPaymentEnabled', !settings.upfrontPaymentEnabled)}
-                                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${settings.upfrontPaymentEnabled ? 'bg-blue-600' : 'bg-gray-200'}`}
-                                    >
-                                        <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${settings.upfrontPaymentEnabled ? 'translate-x-6' : 'translate-x-1'}`} />
-                                    </button>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsBooleanSelect
+                                        id="fin-upfront-enabled"
+                                        label="Require Upfront Deposit"
+                                        value={settings.upfrontPaymentEnabled}
+                                        onChange={(val) => handleInputChange('upfrontPaymentEnabled', val)}
+                                        trueLabel="Enabled — Collect deposit based on rules below"
+                                        falseLabel="Disabled — Customers approve without upfront payment"
+                                        trueDescription="Quotes display an 'Approve & Pay Deposit' checkout step via Stripe."
+                                        falseDescription="Customers approve quotes with signature only; collect payment on completion."
+                                    />
+
+                                    {settings.upfrontPaymentEnabled && (
+                                        <SettingsSelectRow
+                                            id="fin-upfront-primary-rule"
+                                            label="Deposit Trigger Rule"
+                                            value={(settings.upfrontPaymentRules || []).length > 1
+                                                ? 'multiple'
+                                                : ((settings.upfrontPaymentRules || [])[0] || 'new_customers_only')}
+                                            onChange={(val) => {
+                                                if (val === 'multiple') {
+                                                    if ((settings.upfrontPaymentRules || []).length < 2) {
+                                                        handleInputChange('upfrontPaymentRules', ['new_customers_only', 'over_threshold']);
+                                                    }
+                                                } else {
+                                                    handleInputChange('upfrontPaymentRules', [val]);
+                                                }
+                                            }}
+                                            options={[
+                                                { value: 'always', label: 'Always Require Deposit', description: 'Eliminates payment risk on every quote.' },
+                                                { value: 'new_customers_only', label: 'New Customers Only (Recommended)', description: 'Protects against new-customer no-shows while staying frictionless for repeat clients.' },
+                                                { value: 'over_threshold', label: 'Quotes Over $ Threshold', description: 'Collect deposit only on larger jobs exceeding your dollar limit.' },
+                                                { value: 'materials_only', label: '100% of Materials / Parts Cost', description: 'Customer pays upfront for ordered parts and materials.' },
+                                                { value: 'paid_estimate', label: 'Paid On-Site Estimate Fee', description: 'Charges a flat upfront evaluation fee deducted from final invoice.' },
+                                                { value: 'multiple', label: 'Combine Multiple Rules (Custom Selection)', description: 'Combine multiple rules; highest matching deposit amount applies.' },
+                                            ]}
+                                        />
+                                    )}
                                 </div>
 
                                 {settings.upfrontPaymentEnabled && (
-                                    <div className="ml-1 pl-4 border-l-2 border-blue-100 space-y-4">
-                                        {/* Getting-started guidance */}
-                                        {(settings.upfrontPaymentRules || []).length === 0 && (
-                                            <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start gap-2">
-                                                <Sparkles className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
-                                                <p className="text-sm text-amber-800">
-                                                    <strong>New to deposits?</strong> Start with <em>"New Customers Only"</em> at 50%. This protects you from no-shows while keeping the experience smooth for returning clients. The AI voice agent will automatically mention the deposit and send a secure payment link after scheduling.
-                                                </p>
+                                    <div className="space-y-4 pt-3 border-t border-slate-100">
+                                        {(settings.upfrontPaymentRules || []).length > 1 && (
+                                            <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 space-y-2">
+                                                <span className="text-xs font-bold text-slate-700 uppercase tracking-wide block">Combined Rules (Highest Deposit Wins)</span>
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                                    {[
+                                                        { id: 'always', label: 'Always Require Deposit' },
+                                                        { id: 'new_customers_only', label: 'New Customers Only' },
+                                                        { id: 'over_threshold', label: 'Quotes Over $ Threshold' },
+                                                        { id: 'materials_only', label: '100% of Materials/Parts' },
+                                                        { id: 'paid_estimate', label: 'Paid Estimate Fee' },
+                                                    ].map(rule => {
+                                                        const checked = (settings.upfrontPaymentRules || []).includes(rule.id);
+                                                        return (
+                                                            <label key={rule.id} className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={checked}
+                                                                    onChange={() => {
+                                                                        const curr = settings.upfrontPaymentRules || [];
+                                                                        const next = checked ? curr.filter(r => r !== rule.id) : [...curr, rule.id];
+                                                                        handleInputChange('upfrontPaymentRules', next);
+                                                                    }}
+                                                                    className="w-4 h-4 text-blue-600 rounded"
+                                                                />
+                                                                {rule.label}
+                                                            </label>
+                                                        );
+                                                    })}
+                                                </div>
                                             </div>
                                         )}
 
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700 mb-2">Default Deposit Rules</label>
-                                            <div className="space-y-2 max-w-lg">
-                                                {[
-                                                    { id: 'always', label: 'Always Require Deposit', tip: 'Best for businesses under $50K/yr revenue. Eliminates payment risk but may reduce conversion for price-sensitive customers.' },
-                                                    { id: 'new_customers_only', label: 'New Customers Only', tip: 'Most popular choice. Protects against no-shows from unproven customers while keeping the experience frictionless for repeat clients.' },
-                                                    { id: 'over_threshold', label: 'Quotes Over $ Threshold', tip: 'Industry standard: require 50% deposit for jobs over $500. Covers material costs and commitment without nickel-and-diming small jobs.' },
-                                                    { id: 'materials_only', label: '100% of Materials/Parts Cost', tip: 'Most accepted deposit type — customers understand paying for materials upfront. Ensures you\'re never out-of-pocket on parts.' },
-                                                    { id: 'paid_estimate', label: 'Paid Estimate (flat fee for on-site evaluation)', tip: 'Charge $50–$150 for on-site evaluations. Filters out tire-kickers and compensates your tech\'s time. Deducted from the final invoice if work proceeds.' },
-                                                ].map((rule) => {
-                                                    const isChecked = (settings.upfrontPaymentRules || []).includes(rule.id);
-                                                    return (
-                                                        <div key={rule.id} className={`rounded-lg transition ${isChecked ? 'bg-blue-50 border border-blue-200' : 'hover:bg-gray-50'}`}>
-                                                            <label className="flex items-start gap-3 cursor-pointer p-2.5">
-                                                                <input
-                                                                    type="checkbox"
-                                                                    checked={isChecked}
-                                                                    onChange={() => {
-                                                                        const currentRules = settings.upfrontPaymentRules || [];
-                                                                        const newRules = isChecked
-                                                                            ? currentRules.filter((r) => r !== rule.id)
-                                                                            : [...currentRules, rule.id];
-                                                                        handleInputChange('upfrontPaymentRules', newRules);
-                                                                    }}
-                                                                    className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 mt-0.5"
-                                                                />
-                                                                <div className="flex-1 min-w-0">
-                                                                    <span className="text-sm font-medium text-gray-800">{rule.label}</span>
-                                                                    <p className="text-xs text-gray-500 mt-0.5 leading-relaxed">{rule.tip}</p>
-                                                                </div>
-                                                            </label>
-                                                        </div>
-                                                    );
-                                                })}
-                                            </div>
-                                            <p className="text-xs text-gray-500 mt-2">
-                                                Select all rules that apply. If multiple rules match a quote, the rule yielding the <strong>highest deposit amount</strong> will automatically be applied.
-                                            </p>
-                                        </div>
-
-                                        {(settings.upfrontPaymentRules || []).includes('over_threshold') && (
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">Threshold Amount</label>
-                                                <div className="relative max-w-xs">
-                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                                            {(settings.upfrontPaymentRules || []).includes('over_threshold') && (
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-slate-700 mb-1">Threshold Amount ($)</label>
                                                     <input
                                                         type="number"
                                                         value={settings.upfrontOverThreshold}
                                                         onChange={(e) => handleInputChange('upfrontOverThreshold', parseFloat(e.target.value) || 0)}
                                                         min="0"
                                                         step="50"
-                                                        className="w-full px-4 py-2 pl-7 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                                        className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                                                     />
                                                 </div>
-                                                <p className="text-xs text-gray-500 mt-1">Deposit required for quotes exceeding this amount</p>
-                                            </div>
-                                        )}
+                                            )}
 
-                                        {(settings.upfrontPaymentRules || []).includes('paid_estimate') && (
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">Paid Estimate Fee</label>
-                                                <div className="relative max-w-xs">
-                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+                                            {(settings.upfrontPaymentRules || []).includes('paid_estimate') && (
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-slate-700 mb-1">Paid Estimate Fee ($)</label>
                                                     <input
                                                         type="number"
                                                         value={settings.upfrontPaidEstimateAmount}
                                                         onChange={(e) => handleInputChange('upfrontPaidEstimateAmount', parseFloat(e.target.value) || 0)}
                                                         min="0"
                                                         step="5"
-                                                        className="w-full px-4 py-2 pl-7 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                                        className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                                                     />
                                                 </div>
-                                                <p className="text-xs text-gray-500 mt-1">Flat fee charged upfront for an on-site evaluation. Deducted from the final invoice if work proceeds.</p>
-                                            </div>
-                                        )}
+                                            )}
 
-                                        {(settings.upfrontPaymentRules || []).some(r => ['always', 'new_customers_only', 'over_threshold'].includes(r)) && (
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-700 mb-1">Default Deposit Percentage</label>
-                                                <div className="relative max-w-xs">
+                                            {(settings.upfrontPaymentRules || []).some(r => ['always', 'new_customers_only', 'over_threshold'].includes(r)) && (
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-slate-700 mb-1">Default Deposit (%)</label>
                                                     <input
                                                         type="number"
                                                         value={settings.upfrontDepositPercent}
                                                         onChange={(e) => handleInputChange('upfrontDepositPercent', parseFloat(e.target.value) || 0)}
                                                         min="1"
                                                         max="100"
-                                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                                        className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
                                                     />
-                                                    <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                                                        <span className="text-gray-500">%</span>
-                                                    </div>
                                                 </div>
-                                                <p className="text-xs text-gray-500 mt-1">Percentage of the quote total to collect upfront</p>
-                                            </div>
-                                        )}
+                                            )}
+                                        </div>
 
                                         <div>
-                                            <label className="block text-sm font-medium text-gray-700 mb-1">Payment Disclaimer</label>
+                                            <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Disclaimer</label>
                                             <textarea
                                                 value={settings.upfrontDisclaimerText}
                                                 onChange={(e) => handleInputChange('upfrontDisclaimerText', e.target.value)}
-                                                rows={3}
-                                                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
+                                                rows={2}
+                                                className="w-full px-3.5 py-2 border border-slate-300 rounded-xl text-sm"
                                                 placeholder="This deposit is non-refundable..."
                                             />
-                                            <p className="text-xs text-gray-500 mt-1">Shown to customers on the payment form. Include refund policy and terms.</p>
-                                        </div>
-
-                                        <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 flex items-start gap-2">
-                                            <Info className="w-4 h-4 text-blue-600 mt-0.5 flex-shrink-0" />
-                                            <div className="text-sm text-blue-800">
-                                                <p className="mb-1">When a deposit is required, the <strong>AI voice agent</strong> will automatically tell the customer about the deposit after scheduling and let them know to expect a payment link.</p>
-                                                <p>A secure <strong>Stripe payment link</strong> is sent via text and email. Payment is processed securely — card details never touch your servers — and automatically deducted from the final invoice.</p>
-                                            </div>
                                         </div>
                                     </div>
                                 )}
+                            </SettingsSectionAccordion>
+                        </div>
+                    )}
+
+                    {/* Job & Quote Policies Tab (Operations Governance) */}
+                    {activeTab === 'policies' && (
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
+                                <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
+                                <div>
+                                    <h4 className="font-semibold text-indigo-900 text-sm">Job, Quote &amp; Approval Policies</h4>
+                                    <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
+                                        Configure Quotes &amp; Jobs automation levels, on-site scope change re-approval thresholds, equipment billing behavior, and staff deletion permissions.
+                                    </p>
+                                </div>
                             </div>
 
-                            {/* Scope Change & Modification Approval Policy */}
-                            <div
+                            {organization?.id && (
+                                <SettingsSectionAccordion
+                                    id="policies-section-automation"
+                                    title="1. Quotes & Jobs Automation Levels (Auto-Saves)"
+                                    subtitle="Control whether Quotes and Jobs run manually, AI-assisted, or fully automated"
+                                    icon={<Sparkles className="w-5 h-5" />}
+                                    iconBgClassName="bg-purple-100 text-purple-600"
+                                    defaultOpen={true}
+                                >
+                                    <AutomationModesPanel
+                                        orgId={organization.id}
+                                        orgData={liveOrg || organization}
+                                        sections={['quotes', 'jobs']}
+                                    />
+                                </SettingsSectionAccordion>
+                            )}
+
+                            <SettingsSectionAccordion
                                 id="setting-field-scopeApprovalPolicy"
-                                className="border-t pt-6 p-4 rounded-2xl bg-white border border-slate-200 shadow-xs"
+                                title="2. Scope Change Approval Policy"
+                                subtitle="Define when on-site work additions require customer or dispatcher sign-off"
+                                summary={`${settings.scopeApprovalPolicy.requireApproval} • Approver: ${settings.scopeApprovalPolicy.defaultApprover}`}
+                                icon={<Shield className="w-5 h-5" />}
+                                iconBgClassName="bg-indigo-100 text-indigo-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'scopeApprovalPolicy'}
+                                highlighted={highlightParam === 'scopeApprovalPolicy'}
                             >
-                                <div className="flex items-center justify-between mb-4">
-                                    <div className="flex items-center gap-3">
-                                        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-sm">
-                                            <Shield className="w-5 h-5" />
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsSelectRow
+                                        id="policy-scope-trigger"
+                                        label="When Does a Scope Change Require Approval?"
+                                        value={settings.scopeApprovalPolicy.requireApproval}
+                                        onChange={(val) => {
+                                            setSettings(prev => ({
+                                                ...prev,
+                                                scopeApprovalPolicy: { ...prev.scopeApprovalPolicy, requireApproval: val as any },
+                                            }));
+                                            setSaveSuccess(false);
+                                        }}
+                                        options={[
+                                            { value: 'threshold', label: 'Over Cost / Percentage Threshold', description: 'Re-approval required only when cost increases exceed your dollar or % threshold.' },
+                                            { value: 'always', label: 'Always Require Approval', description: 'Every scope addition or modification requires formal signoff.' },
+                                            { value: 'materials_only', label: 'When Materials Added', description: 'Labor edits are allowed; adding new parts requires signoff.' },
+                                            { value: 'never', label: 'Pre-Authorized On-Site', description: 'Technicians are empowered to amend scope without prior signoff.' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="policy-scope-approver"
+                                        label="Default Approver for Scope Changes"
+                                        value={settings.scopeApprovalPolicy.defaultApprover}
+                                        onChange={(val) => {
+                                            setSettings(prev => ({
+                                                ...prev,
+                                                scopeApprovalPolicy: { ...prev.scopeApprovalPolicy, defaultApprover: val as any },
+                                            }));
+                                            setSaveSuccess(false);
+                                        }}
+                                        options={[
+                                            { value: 'both', label: 'Customer & Dispatcher (Two-tier signoff)', description: 'Both office/dispatcher and the customer must sign off.' },
+                                            { value: 'customer', label: 'Customer Only (SMS, Email, or Portal)', description: 'Sends amendment directly to customer for signature.' },
+                                            { value: 'dispatcher', label: 'Dispatcher Only (Internal review)', description: 'Internal dispatcher reviews without prompting the customer.' },
+                                            { value: 'none', label: 'No Approval (Auto-authorized)', description: 'Amendments apply immediately.' },
+                                        ]}
+                                    />
+                                </div>
+
+                                {settings.scopeApprovalPolicy.requireApproval === 'threshold' && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                                        <div>
+                                            <label className="block text-xs font-semibold text-slate-700 mb-1">Cost Threshold ($)</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                step="25"
+                                                value={settings.scopeApprovalPolicy.costThreshold}
+                                                onChange={(e) => {
+                                                    const val = parseFloat(e.target.value) || 0;
+                                                    setSettings(prev => ({
+                                                        ...prev,
+                                                        scopeApprovalPolicy: { ...prev.scopeApprovalPolicy, costThreshold: val },
+                                                    }));
+                                                    setSaveSuccess(false);
+                                                }}
+                                                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
+                                            />
                                         </div>
                                         <div>
-                                            <div className="flex items-center gap-2">
-                                                <h3 className="text-lg font-bold text-gray-900 font-sans">Scope Change Approval Policy</h3>
-                                                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
-                                                    Change Orders
-                                                </span>
-                                            </div>
-                                            <p className="text-xs text-gray-500 font-sans">Configure when field scope modifications require re-approval and from whom</p>
+                                            <label className="block text-xs font-semibold text-slate-700 mb-1">Percentage Increase (%)</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                max="100"
+                                                value={settings.scopeApprovalPolicy.percentageThreshold}
+                                                onChange={(e) => {
+                                                    const val = parseFloat(e.target.value) || 0;
+                                                    setSettings(prev => ({
+                                                        ...prev,
+                                                        scopeApprovalPolicy: { ...prev.scopeApprovalPolicy, percentageThreshold: val },
+                                                    }));
+                                                    setSaveSuccess(false);
+                                                }}
+                                                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
+                                            />
                                         </div>
                                     </div>
+                                )}
+                            </SettingsSectionAccordion>
+
+                            <SettingsSectionAccordion
+                                id="setting-field-equipmentPolicy"
+                                title="3. Equipment Quoting & Tool Procurement Policy"
+                                subtitle="Control how tools and rentals appear on customer quotes vs internal purchase orders"
+                                summary={settings.equipmentQuotePolicy === 'all' ? 'Bill All Equipment' : settings.equipmentQuotePolicy === 'internal_only' ? 'Internal Only' : 'One-Time / Rentals Only'}
+                                icon={<Wrench className="w-5 h-5" />}
+                                iconBgClassName="bg-amber-50 text-amber-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'equipmentPolicy' || highlightParam === 'equipmentQuotePolicy'}
+                                highlighted={highlightParam === 'equipmentPolicy' || highlightParam === 'equipmentQuotePolicy'}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsSelectRow
+                                        id="policy-equipment-quoting"
+                                        label="Default Equipment Quoting Behavior"
+                                        value={settings.equipmentQuotePolicy || 'one_time_only'}
+                                        onChange={(val) => handleInputChange('equipmentQuotePolicy', val)}
+                                        options={[
+                                            { value: 'one_time_only', label: 'One-Time / Rentals Only (Recommended)', description: 'Bills customers for disposable/job rentals while shop tools ($0) go to procurement.' },
+                                            { value: 'all', label: 'Bill All Equipment (Full Pass-Through)', description: 'Every equipment item identified or added is billed to the customer.' },
+                                            { value: 'internal_only', label: 'Internal Only ($0.00 / Company Absorbed)', description: 'Equipment never bills the customer; all needs route to procurement POs.' },
+                                        ]}
+                                    />
+
+                                    <SettingsBooleanSelect
+                                        id="policy-auto-queue-po"
+                                        label="Auto-Queue Equipment in Procurement Backlog"
+                                        value={settings.autoQueueEquipmentPO ?? true}
+                                        onChange={(val) => handleInputChange('autoQueueEquipmentPO', val)}
+                                        trueLabel="Enabled — Add to Purchase Orders > Backlog"
+                                        falseLabel="Disabled — Manage tool orders manually"
+                                        trueDescription="Surfaces required job tools automatically in Purchase Orders > Backlog."
+                                    />
                                 </div>
+                            </SettingsSectionAccordion>
 
-                                <div className="space-y-4 max-w-2xl">
-                                    {/* Trigger Rule */}
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">
-                                            When does a scope change require approval?
-                                        </label>
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                            {[
-                                                { id: 'threshold', label: 'Over Cost / Percentage Threshold', desc: 'Approval required if cost increases by more than threshold' },
-                                                { id: 'always', label: 'Always Require Approval', desc: 'Any addition or modification to scope requires signoff' },
-                                                { id: 'materials_only', label: 'When Materials Added', desc: 'Labor modifications allowed; new parts require signoff' },
-                                                { id: 'never', label: 'Pre-Authorized On-Site', desc: 'Technicians empowered to amend on-site without prior approval' }
-                                            ].map((rule) => {
-                                                const isSelected = settings.scopeApprovalPolicy.requireApproval === rule.id;
-                                                return (
-                                                    <div
-                                                        key={rule.id}
-                                                        onClick={() => setSettings(prev => ({
-                                                            ...prev,
-                                                            scopeApprovalPolicy: {
-                                                                ...prev.scopeApprovalPolicy,
-                                                                requireApproval: rule.id as any
-                                                            }
-                                                        }))}
-                                                        className={`p-3 rounded-xl border cursor-pointer transition-all ${
-                                                            isSelected
-                                                                ? 'border-indigo-600 bg-indigo-50/70 shadow-xs'
-                                                                : 'border-slate-200 hover:border-slate-300 bg-white'
-                                                        }`}
-                                                    >
-                                                        <div className="font-semibold text-xs text-slate-900">{rule.label}</div>
-                                                        <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">{rule.desc}</div>
-                                                    </div>
-                                                );
-                                            })}
+                            <SettingsSectionAccordion
+                                id="setting-field-deletePermissions"
+                                title="4. Deletion & Audit Permissions"
+                                subtitle="Authorize which staff roles may delete jobs and quotes (all deletions are audit-logged)"
+                                summary={`Jobs: ${settings.deleteJobRoles?.includes('technician') ? 'All Staff' : settings.deleteJobRoles?.includes('dispatcher') ? 'Admin & Dispatch' : 'Admins Only'}`}
+                                icon={<Trash2 className="w-5 h-5" />}
+                                iconBgClassName="bg-red-50 text-red-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'deletePermissions'}
+                            >
+                                {(() => {
+                                    const toTier = (roles: string[] = []) => {
+                                        const hasDisp = roles.includes('dispatcher');
+                                        const hasTech = roles.includes('technician');
+                                        if (hasDisp && hasTech) return 'all_staff';
+                                        if (hasDisp) return 'admin_dispatcher';
+                                        if (hasTech) return 'admin_tech';
+                                        return 'admin_only';
+                                    };
+                                    const fromTier = (tier: string) => {
+                                        if (tier === 'all_staff') return ['admin', 'owner', 'dispatcher', 'technician'];
+                                        if (tier === 'admin_dispatcher') return ['admin', 'owner', 'dispatcher'];
+                                        if (tier === 'admin_tech') return ['admin', 'owner', 'technician'];
+                                        return ['admin', 'owner'];
+                                    };
+                                    const roleOptions = [
+                                        { value: 'admin_only', label: 'Admins & Owners Only', description: 'Strict control — only organization owners and admins can delete records.' },
+                                        { value: 'admin_dispatcher', label: 'Admins, Owners & Dispatchers', description: 'Dispatchers can clean up canceled or duplicate records alongside admins.' },
+                                        { value: 'admin_tech', label: 'Admins, Owners & Technicians', description: 'Field techs can remove drafts they own; dispatchers restricted.' },
+                                        { value: 'all_staff', label: 'All Internal Staff (Admins, Dispatchers & Techs)', description: 'All internal roles can delete records with full audit trail.' },
+                                    ];
+                                    return (
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <SettingsSelectRow
+                                                id="policy-delete-jobs"
+                                                label="Who Can Delete Jobs?"
+                                                value={toTier(settings.deleteJobRoles)}
+                                                onChange={(val) => handleInputChange('deleteJobRoles', fromTier(val))}
+                                                options={roleOptions}
+                                            />
+                                            <SettingsSelectRow
+                                                id="policy-delete-quotes"
+                                                label="Who Can Delete Quotes?"
+                                                value={toTier(settings.deleteQuoteRoles)}
+                                                onChange={(val) => handleInputChange('deleteQuoteRoles', fromTier(val))}
+                                                options={roleOptions}
+                                            />
                                         </div>
-                                    </div>
-
-                                    {/* Default Approver */}
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">
-                                            Who must approve scope changes by default?
-                                        </label>
-                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                                            {[
-                                                { id: 'both', label: 'Customer & Dispatcher', sub: 'Two-tier signoff' },
-                                                { id: 'customer', label: 'Customer Only', sub: 'Via SMS, Email, or Glass' },
-                                                { id: 'dispatcher', label: 'Dispatcher Only', sub: 'Internal review' },
-                                                { id: 'none', label: 'No Approval', sub: 'Auto-authorized' }
-                                            ].map((appr) => {
-                                                const isSelected = settings.scopeApprovalPolicy.defaultApprover === appr.id;
-                                                return (
-                                                    <button
-                                                        key={appr.id}
-                                                        type="button"
-                                                        onClick={() => setSettings(prev => ({
-                                                            ...prev,
-                                                            scopeApprovalPolicy: {
-                                                                ...prev.scopeApprovalPolicy,
-                                                                defaultApprover: appr.id as any
-                                                            }
-                                                        }))}
-                                                        className={`p-2.5 rounded-xl border text-center transition-all ${
-                                                            isSelected
-                                                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                                                        }`}
-                                                    >
-                                                        <div className="text-xs font-bold">{appr.label}</div>
-                                                        <div className={`text-[10px] ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>{appr.sub}</div>
-                                                    </button>
-                                                );
-                                            })}
-                                        </div>
-                                    </div>
-
-                                    {/* Threshold Details if threshold-based */}
-                                    {settings.scopeApprovalPolicy.requireApproval === 'threshold' && (
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                                            <div>
-                                                <label className="block text-xs font-semibold text-slate-700 mb-1 font-sans">
-                                                    Cost Threshold ($)
-                                                </label>
-                                                <div className="relative">
-                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-sans text-xs">$</span>
-                                                    <input
-                                                        type="number"
-                                                        min="0"
-                                                        step="25"
-                                                        value={settings.scopeApprovalPolicy.costThreshold}
-                                                        onChange={e => setSettings(prev => ({
-                                                            ...prev,
-                                                            scopeApprovalPolicy: {
-                                                                ...prev.scopeApprovalPolicy,
-                                                                costThreshold: parseFloat(e.target.value) || 0
-                                                            }
-                                                        }))}
-                                                        className="w-full pl-7 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 bg-white"
-                                                    />
-                                                </div>
-                                                <p className="text-[10px] text-slate-400 mt-1 font-sans">
-                                                    Changes exceeding this dollar amount require re-approval
-                                                </p>
-                                            </div>
-
-                                            <div>
-                                                <label className="block text-xs font-semibold text-slate-700 mb-1 font-sans">
-                                                    Percentage Increase (%)
-                                                </label>
-                                                <div className="relative">
-                                                    <input
-                                                        type="number"
-                                                        min="0"
-                                                        max="100"
-                                                        value={settings.scopeApprovalPolicy.percentageThreshold}
-                                                        onChange={e => setSettings(prev => ({
-                                                            ...prev,
-                                                            scopeApprovalPolicy: {
-                                                                ...prev.scopeApprovalPolicy,
-                                                                percentageThreshold: parseFloat(e.target.value) || 0
-                                                            }
-                                                        }))}
-                                                        className="w-full pl-3 pr-7 py-1.5 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 bg-white"
-                                                    />
-                                                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 font-sans text-xs">%</span>
-                                                </div>
-                                                <p className="text-[10px] text-slate-400 mt-1 font-sans">
-                                                    Changes increasing the quote by more than this % require re-approval
-                                                </p>
-                                            </div>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-
-                            {/* Deletion & Audit Permissions Section */}
-                            <div className="pt-6 border-t border-gray-200 mt-6">
-                                            <div className="flex items-center gap-2 mb-4">
-                                                <Trash2 className="w-5 h-5 text-red-600" />
-                                                <div>
-                                                    <h3 className="text-base font-bold text-gray-900 font-sans">Deletion & Audit Permissions</h3>
-                                                    <p className="text-xs text-gray-500 font-sans">Configure which user roles are authorized to delete jobs and quotes. All deletions record audit logs.</p>
-                                                </div>
-                                            </div>
-
-                                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50 rounded-xl p-4 border border-slate-200 font-sans">
-                                                {/* Job Deletion Permissions */}
-                                                <div>
-                                                    <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2 font-sans">Job Deletion Permission</label>
-                                                    <div className="space-y-2">
-                                                        {[
-                                                            { role: 'admin', label: 'Admins & Owners', locked: true },
-                                                            { role: 'dispatcher', label: 'Dispatchers', locked: false },
-                                                            { role: 'technician', label: 'Technicians', locked: false }
-                                                        ].map(({ role, label, locked }) => {
-                                                            const isChecked = locked || (settings.deleteJobRoles || []).includes(role);
-                                                            return (
-                                                                <label key={role} className="flex items-center gap-2.5 text-xs text-gray-800 font-medium cursor-pointer">
-                                                                    <input
-                                                                        type="checkbox"
-                                                                        checked={isChecked}
-                                                                        disabled={locked}
-                                                                        onChange={(e) => {
-                                                                            const current = settings.deleteJobRoles || ['admin', 'owner'];
-                                                                            const updated = e.target.checked
-                                                                                ? [...current, role]
-                                                                                : current.filter(r => r !== role);
-                                                                            handleInputChange('deleteJobRoles', Array.from(new Set(updated)));
-                                                                        }}
-                                                                        className="rounded text-red-600 focus:ring-red-500 w-4 h-4"
-                                                                    />
-                                                                    <span>{label}</span>
-                                                                    {locked && <span className="text-[10px] text-gray-400 font-normal">(Always Authorized)</span>}
-                                                                </label>
-                                                            );
-                                                        })}
-                                                    </div>
-                                                </div>
-
-                                                {/* Quote Deletion Permissions */}
-                                                <div>
-                                                    <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2 font-sans">Quote Deletion Permission</label>
-                                                    <div className="space-y-2">
-                                                        {[
-                                                            { role: 'admin', label: 'Admins & Owners', locked: true },
-                                                            { role: 'dispatcher', label: 'Dispatchers', locked: false },
-                                                            { role: 'technician', label: 'Technicians', locked: false }
-                                                        ].map(({ role, label, locked }) => {
-                                                            const isChecked = locked || (settings.deleteQuoteRoles || []).includes(role);
-                                                            return (
-                                                                <label key={role} className="flex items-center gap-2.5 text-xs text-gray-800 font-medium cursor-pointer">
-                                                                    <input
-                                                                        type="checkbox"
-                                                                        checked={isChecked}
-                                                                        disabled={locked}
-                                                                        onChange={(e) => {
-                                                                            const current = settings.deleteQuoteRoles || ['admin', 'owner'];
-                                                                            const updated = e.target.checked
-                                                                                ? [...current, role]
-                                                                                : current.filter(r => r !== role);
-                                                                            handleInputChange('deleteQuoteRoles', Array.from(new Set(updated)));
-                                                                        }}
-                                                                        className="rounded text-red-600 focus:ring-red-500 w-4 h-4"
-                                                                    />
-                                                                    <span>{label}</span>
-                                                                    {locked && <span className="text-[10px] text-gray-400 font-normal">(Always Authorized)</span>}
-                                                                </label>
-                                                            );
-                                                        })}
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </div>
+                                    );
+                                })()}
+                            </SettingsSectionAccordion>
                         </div>
                     )}
 
                     {/* Legal & Terms Tab */}
                     {activeTab === 'legal' && (
-                        <LegalTermsTab settings={settings} setSettings={setSettings} setSaveSuccess={setSaveSuccess} />
+                        <LegalTermsTab
+                            settings={settings}
+                            setSettings={setSettings}
+                            setSaveSuccess={setSaveSuccess}
+                            organizationId={organization?.id}
+                        />
                     )}
 
                     {/* Billing Tab */}
@@ -3085,898 +2997,324 @@ export const OrganizationSettings: React.FC = () => {
 
                     {/* Active Modules Tab */}
                     {activeTab === 'modules' && (
-                        <div className="space-y-6">
-                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                                 <div>
-                                    <h4 className="font-semibold text-indigo-900 text-sm">Active Modules Toggle</h4>
+                                    <h4 className="font-semibold text-indigo-900 text-sm">Active Modules &amp; Feature Visibility</h4>
                                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                                        Turn features on or off to match your workflow. Disabling modules hides their navigation items and disables background automation. For example, disabling the Inventory module hides the materials/tools tab, while toggling SMS shuts down automated texting.
+                                        Enable or disable application modules and sub-features below. For Dispatch Mode and Appointment Confirmations, use <strong>Operations → Scheduling Rules</strong>.
                                     </p>
                                 </div>
                             </div>
-                            <div>
-                                <h2 className="text-lg font-semibold text-gray-900 mb-2">Manage Active Modules</h2>
-                                <p className="text-sm text-gray-500 mb-6">Select which operational modules and specific features you would like to enable in the application. Background systems continue to sync data regardless of visibility, ensuring everything stays completely up-to-date.</p>
 
-                                <div className="space-y-6 max-w-3xl">
-                                    {/* MODULE 1: Comms Hub */}
-                                    <div className={`p-5 border-2 rounded-xl transition-all duration-300 ${settings.moduleComms ? 'border-blue-500 bg-blue-50/5' : 'border-gray-200 bg-white'}`}>
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm transition-all duration-300 ${settings.moduleComms ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                    <Mail size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        💬 Communications Hub
-                                                        <span className="text-[10px] font-semibold bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">Email, SMS & AI Phone</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-650 mt-1">Unified inbox workspace, outbound carbon-copy (CC) targets, real-time texting log, and AI receptionist voice summaries.</p>
-                                                </div>
-                                            </div>
-                                            <div className="relative pt-1 flex items-center">
-                                                <input 
-                                                    type="checkbox" 
-                                                    checked={settings.moduleComms} 
-                                                    onChange={(e) => handleModuleToggle('moduleComms', e.target.checked)} 
-                                                    className="sr-only" 
-                                                    id="settings-toggle-comms"
-                                                />
-                                                <label htmlFor="settings-toggle-comms" className="cursor-pointer block">
-                                                    <div className={`w-12 h-6 rounded-full transition-colors ${settings.moduleComms ? 'bg-blue-600' : 'bg-gray-300'}`}>
-                                                        <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-0.5 left-0.5 ${settings.moduleComms ? 'translate-x-6' : ''}`} />
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        </div>
+                            <SettingsSectionAccordion
+                                id="modules-section-comms"
+                                title="1. Communications Hub Modules"
+                                subtitle="Email client, texting log, AI phone receptionist, and follow-up engine"
+                                summary={settings.moduleComms ? 'Enabled' : 'Disabled'}
+                                icon={<Mail className="w-5 h-5" />}
+                                iconBgClassName="bg-blue-50 text-blue-600"
+                                defaultOpen={true}
+                            >
+                                <SettingsBooleanSelect
+                                    id="module-comms-master"
+                                    label="Communications Hub Suite"
+                                    value={settings.moduleComms}
+                                    onChange={(val) => handleModuleToggle('moduleComms', val)}
+                                    trueLabel="Enabled — Show Communications features"
+                                    falseLabel="Disabled — Hide all Communications modules"
+                                />
 
-                                        {settings.moduleComms && (
-                                            <div className="mt-4 pl-16 space-y-3 border-t pt-3 border-blue-100/50">
-                                                {/* Sub-feature: Email */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Mail className="w-4 h-4 text-blue-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Email Client</span>
-                                                            <p className="text-[11px] text-gray-500">Unified double-pane email client</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleEmail', !settings.moduleEmail)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleEmail ? 'bg-blue-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleEmail ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: SMS */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <MessageSquare className="w-4 h-4 text-blue-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Texting & SMS Log</span>
-                                                            <p className="text-[11px] text-gray-500">Real-time SMS notifications and conversation history</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleSms', !settings.moduleSms)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleSms ? 'bg-blue-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleSms ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: AI Phone Agent */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Bot className="w-4 h-4 text-blue-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">AI Voice Receptionist</span>
-                                                            <p className="text-[11px] text-gray-500">AI phone agent reception summaries and transcripts</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleVoiceAgent', !settings.moduleVoiceAgent)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleVoiceAgent ? 'bg-blue-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleVoiceAgent ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Automated Follow-up Engine */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Clock className="w-4 h-4 text-blue-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Automated Follow-up Engine</span>
-                                                            <p className="text-[11px] text-gray-500">Post-job review requests, quote approval cadences, and re-engagement</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleFollowup', !(settings.moduleFollowup ?? true))}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${(settings.moduleFollowup ?? true) ? 'bg-blue-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${(settings.moduleFollowup ?? true) ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        )}
+                                {settings.moduleComms && (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                                        <SettingsBooleanSelect
+                                            id="module-email"
+                                            label="Email Client"
+                                            value={settings.moduleEmail}
+                                            onChange={(val) => handleModuleToggle('moduleEmail', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-sms"
+                                            label="Texting & SMS Log"
+                                            value={settings.moduleSms}
+                                            onChange={(val) => handleModuleToggle('moduleSms', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-voice"
+                                            label="AI Voice Receptionist"
+                                            value={settings.moduleVoiceAgent}
+                                            onChange={(val) => handleModuleToggle('moduleVoiceAgent', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-followup"
+                                            label="Automated Follow-up Engine"
+                                            value={settings.moduleFollowup ?? true}
+                                            onChange={(val) => handleModuleToggle('moduleFollowup', val)}
+                                        />
                                     </div>
+                                )}
+                            </SettingsSectionAccordion>
 
-                                    {/* MODULE 2: Financial */}
-                                    <div className={`p-5 border-2 rounded-xl transition-all duration-300 ${settings.moduleFinancial ? 'border-indigo-500 bg-indigo-50/5' : 'border-gray-200 bg-white'}`}>
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm transition-all duration-300 ${settings.moduleFinancial ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                    <DollarSign size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        💳 Invoicing & Estimates
-                                                        <span className="text-[10px] font-semibold bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full">Billing & Quotes</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-650 mt-1">Draft job estimates with tax and discount overlays, request secure client approvals, and issue card-collectable invoices.</p>
-                                                </div>
-                                            </div>
-                                            <div className="relative pt-1 flex items-center">
-                                                <input 
-                                                    type="checkbox" 
-                                                    checked={settings.moduleFinancial} 
-                                                    onChange={(e) => handleModuleToggle('moduleFinancial', e.target.checked)} 
-                                                    className="sr-only" 
-                                                    id="settings-toggle-financial"
-                                                />
-                                                <label htmlFor="settings-toggle-financial" className="cursor-pointer block">
-                                                    <div className={`w-12 h-6 rounded-full transition-colors ${settings.moduleFinancial ? 'bg-indigo-600' : 'bg-gray-300'}`}>
-                                                        <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-0.5 left-0.5 ${settings.moduleFinancial ? 'translate-x-6' : ''}`} />
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        </div>
+                            <SettingsSectionAccordion
+                                id="modules-section-financial"
+                                title="2. Invoicing & Estimates Modules"
+                                subtitle="Customer quotes/proposals and online card-collectable invoices"
+                                summary={settings.moduleFinancial ? 'Enabled' : 'Disabled'}
+                                icon={<DollarSign className="w-5 h-5" />}
+                                iconBgClassName="bg-indigo-50 text-indigo-600"
+                                defaultOpen={false}
+                            >
+                                <SettingsBooleanSelect
+                                    id="module-financial-master"
+                                    label="Invoicing & Estimates Suite"
+                                    value={settings.moduleFinancial}
+                                    onChange={(val) => handleModuleToggle('moduleFinancial', val)}
+                                    trueLabel="Enabled — Enable billing & estimates"
+                                    falseLabel="Disabled — Hide billing & estimates"
+                                />
 
-                                        {settings.moduleFinancial && (
-                                            <div className="mt-4 pl-16 space-y-3 border-t pt-3 border-indigo-100/50">
-                                                {/* Sub-feature: Quotes */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <ClipboardList className="w-4 h-4 text-indigo-505 text-indigo-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Proposals & Estimates</span>
-                                                            <p className="text-[11px] text-gray-500">Draft proposals and request client digital signoffs</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleQuotes', !settings.moduleQuotes)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleQuotes ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleQuotes ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Invoices */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <CreditCard className="w-4 h-4 text-indigo-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Digital Invoicing</span>
-                                                            <p className="text-[11px] text-gray-500">Generate checkout links and process credit cards</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleInvoices', !settings.moduleInvoices)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleInvoices ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleInvoices ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        )}
+                                {settings.moduleFinancial && (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                                        <SettingsBooleanSelect
+                                            id="module-quotes"
+                                            label="Proposals & Estimates"
+                                            value={settings.moduleQuotes}
+                                            onChange={(val) => handleModuleToggle('moduleQuotes', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-invoices"
+                                            label="Digital Invoicing"
+                                            value={settings.moduleInvoices}
+                                            onChange={(val) => handleModuleToggle('moduleInvoices', val)}
+                                        />
                                     </div>
+                                )}
+                            </SettingsSectionAccordion>
 
-                                    {/* MODULE 3: Inventory */}
-                                    <div className={`p-5 border-2 rounded-xl transition-all duration-300 ${settings.moduleInventory ? 'border-teal-500 bg-teal-50/5' : 'border-gray-200 bg-white'}`}>
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm transition-all duration-300 ${settings.moduleInventory ? 'bg-teal-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                    <Box size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        📦 Inventory Tracking
-                                                        <span className="text-[10px] font-semibold bg-teal-100 text-teal-700 px-2 py-0.5 rounded-full">Materials, Tools & Warehousing</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-655 mt-1">Log parts, track stock levels with reorder thresholds, audit technician tools, and manage pre-dispatch staging docks.</p>
-                                                </div>
-                                            </div>
-                                            <div className="relative pt-1 flex items-center">
-                                                <input 
-                                                    type="checkbox" 
-                                                    checked={settings.moduleInventory} 
-                                                    onChange={(e) => handleModuleToggle('moduleInventory', e.target.checked)} 
-                                                    className="sr-only" 
-                                                    id="settings-toggle-inventory"
-                                                />
-                                                <label htmlFor="settings-toggle-inventory" className="cursor-pointer block">
-                                                    <div className={`w-12 h-6 rounded-full transition-colors ${settings.moduleInventory ? 'bg-teal-600' : 'bg-gray-300'}`}>
-                                                        <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-0.5 left-0.5 ${settings.moduleInventory ? 'translate-x-6' : ''}`} />
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        </div>
-
-                                        {settings.moduleInventory && (
-                                            <div className="mt-4 pl-16 space-y-3 border-t pt-3 border-teal-100/50">
-                                                {/* Sub-feature: Materials */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Package className="w-4 h-4 text-teal-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Materials & Parts Catalog</span>
-                                                            <p className="text-[11px] text-gray-500">Real-time stock counts and low-level reorder alerts</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleMaterials', !settings.moduleMaterials)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleMaterials ? 'bg-teal-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleMaterials ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Tools */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Wrench className="w-4 h-4 text-teal-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Tool Fleet Audit</span>
-                                                            <p className="text-[11px] text-gray-500">Track company tool locations, assignments, and replacement conditions</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleTools', !settings.moduleTools)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleTools ? 'bg-teal-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleTools ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Parts & Prep Hub */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Boxes className="w-4 h-4 text-teal-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Parts & Prep Hub</span>
-                                                            <p className="text-[11px] text-gray-500">Pre-dispatch parts staging dock and technician job kitting</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('modulePartsPrep', !(settings.modulePartsPrep ?? true))}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${(settings.modulePartsPrep ?? true) ? 'bg-teal-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${(settings.modulePartsPrep ?? true) ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Receiving & PO Inspection */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <ClipboardCheck className="w-4 h-4 text-teal-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Receiving & PO Inspection</span>
-                                                            <p className="text-[11px] text-gray-500">Check in delivered shipments, barcode scanning, and PO audits</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleReceiving', !(settings.moduleReceiving ?? true))}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${(settings.moduleReceiving ?? true) ? 'bg-teal-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${(settings.moduleReceiving ?? true) ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                {/* Sub-feature: Warehousing & Bins */}
-                                                <div className="flex items-center justify-between text-sm">
-                                                    <div className="flex items-center gap-2">
-                                                        <Warehouse className="w-4 h-4 text-teal-500" />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800">Warehousing & Bin Locations</span>
-                                                            <p className="text-[11px] text-gray-500">Aisle, rack, and shelf inventory bin organization</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        onClick={() => handleModuleToggle('moduleWarehousing', !(settings.moduleWarehousing ?? true))}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${(settings.moduleWarehousing ?? true) ? 'bg-teal-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${(settings.moduleWarehousing ?? true) ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* MODULE: Asset Trackers & Alerts */}
-                                    <div className={`p-5 border-2 rounded-xl transition-all duration-300 ${(settings.moduleTrackers !== false) ? 'border-emerald-500 bg-emerald-50/5' : 'border-gray-200 bg-white'}`}>
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm transition-all duration-300 ${(settings.moduleTrackers !== false) ? 'bg-emerald-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                    <Radio size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        📡 Asset Trackers & Telemetry
-                                                        <span className="text-[10px] font-semibold bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">IoT & BLE Hardware</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-650 mt-1">Live tracking for BLE beacons (Minew, Pebblebee), Samsung SmartTags, Apple AirTags, and 4G GPS units with left-behind tool alerts and fleet telemetry.</p>
-                                                </div>
-                                            </div>
-                                            <div className="relative pt-1 flex items-center">
-                                                <input 
-                                                    type="checkbox" 
-                                                    checked={settings.moduleTrackers !== false} 
-                                                    onChange={(e) => handleInputChange('moduleTrackers', e.target.checked)} 
-                                                    className="sr-only" 
-                                                    id="settings-toggle-trackers"
-                                                />
-                                                <label htmlFor="settings-toggle-trackers" className="cursor-pointer block">
-                                                    <div className={`w-12 h-6 rounded-full transition-colors ${(settings.moduleTrackers !== false) ? 'bg-emerald-600' : 'bg-gray-300'}`}>
-                                                        <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-0.5 left-0.5 ${(settings.moduleTrackers !== false) ? 'translate-x-6' : ''}`} />
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* MODULE 4: Purchase Orders */}
-                                    <div className={`p-5 border-2 rounded-xl transition-all duration-300 ${settings.modulePurchaseOrders ? 'border-amber-500 bg-amber-50/5' : 'border-gray-200 bg-white'}`}>
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm transition-all duration-300 ${settings.modulePurchaseOrders ? 'bg-amber-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                    <Crown size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        🛒 Purchase Orders & Procurement
-                                                        <span className="text-[10px] font-semibold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">Sourcing Cockpit</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-650 mt-1">Auto-source parts split POs based on job deficits, copy credentials, and track supplier placement audit logs.</p>
-                                                </div>
-                                            </div>
-                                            <div className="relative pt-1 flex items-center">
-                                                <input 
-                                                    type="checkbox" 
-                                                    checked={settings.modulePurchaseOrders} 
-                                                    onChange={(e) => handleModuleToggle('modulePurchaseOrders', e.target.checked)} 
-                                                    className="sr-only" 
-                                                    id="settings-toggle-po"
-                                                />
-                                                <label htmlFor="settings-toggle-po" className="cursor-pointer block">
-                                                    <div className={`w-12 h-6 rounded-full transition-colors ${settings.modulePurchaseOrders ? 'bg-amber-600' : 'bg-gray-300'}`}>
-                                                        <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-0.5 left-0.5 ${settings.modulePurchaseOrders ? 'translate-x-6' : ''}`} />
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* MODULE 5: Work Operations */}
-                                    <div className="p-5 border-2 rounded-xl transition-all duration-300 border-indigo-500 bg-indigo-50/5">
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex items-start gap-4">
-                                                <div className="w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm bg-indigo-650 bg-indigo-600 text-white">
-                                                    <Kanban size={24} />
-                                                </div>
-                                                <div>
-                                                    <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
-                                                        🛠️ Operations & Dispatch
-                                                        <span className="text-[10px] font-semibold bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full">Work Tools</span>
-                                                    </h3>
-                                                    <p className="text-xs text-gray-650 mt-1">Configure layout options for scheduling jobs, mapping coordinates, and organizing job status pipelines.</p>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        <div className="mt-4 pl-16 space-y-3 border-t pt-3 border-indigo-100/50">
-                                            {/* Sub-feature: Kanban */}
-                                            <div className="flex items-center justify-between text-sm">
-                                                <div className="flex items-center gap-2">
-                                                    <Kanban className="w-4 h-4 text-indigo-500" />
-                                                    <div>
-                                                        <span className="font-semibold text-gray-800">Kanban Board</span>
-                                                        <p className="text-[11px] text-gray-500">Visual drag-and-drop jobs backlog dashboard</p>
-                                                    </div>
-                                                </div>
-                                                <button
-                                                    onClick={() => handleModuleToggle('moduleKanban', !settings.moduleKanban)}
-                                                    className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleKanban ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                >
-                                                    <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleKanban ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                </button>
-                                            </div>
-                                            {/* Sub-feature: Calendar */}
-                                            <div className="flex items-center justify-between text-sm">
-                                                <div className="flex items-center gap-2">
-                                                    <Calendar className="w-4 h-4 text-indigo-500" />
-                                                    <div>
-                                                        <span className="font-semibold text-gray-800">Interactive Calendar</span>
-                                                        <p className="text-[11px] text-gray-500">Full multi-view scheduler to dispatch team members</p>
-                                                    </div>
-                                                </div>
-                                                <button
-                                                    onClick={() => handleModuleToggle('moduleCalendar', !settings.moduleCalendar)}
-                                                    className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleCalendar ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                >
-                                                    <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleCalendar ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                </button>
-                                            </div>
-                                            {/* Sub-feature: Dispatch Map */}
-                                            <div className="flex items-center justify-between text-sm">
-                                                <div className="flex items-center gap-2">
-                                                    <MapPin className="w-4 h-4 text-indigo-500" />
-                                                    <div>
-                                                        <span className="font-semibold text-gray-800">Dispatcher Map & GPS</span>
-                                                        <p className="text-[11px] text-gray-500">Real-time street map showing job pins and route lines</p>
-                                                    </div>
-                                                </div>
-                                                <button
-                                                    onClick={() => handleModuleToggle('moduleDispatch', !settings.moduleDispatch)}
-                                                    className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.moduleDispatch ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                >
-                                                    <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.moduleDispatch ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                </button>
-                                            </div>
-
-                                            {/* Dispatch Mode Setting */}
-                                            <div className="mt-4 pt-4 border-t border-indigo-100/50">
-                                                <div className="flex items-center gap-2 mb-3">
-                                                    <Settings className="w-4 h-4 text-indigo-500" />
-                                                    <span className="font-semibold text-gray-800 text-sm">Dispatch Mode</span>
-                                                </div>
-                                                <p className="text-[11px] text-gray-500 mb-3 ml-6">Control how jobs are assigned and who manages the schedule.</p>
-                                                <div className="ml-6 space-y-2">
-                                                    <label className={`flex items-start gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
-                                                        settings.dispatchMode === 'assign_and_schedule' 
-                                                            ? 'border-indigo-500 bg-indigo-50' 
-                                                            : 'border-gray-200 bg-white hover:border-gray-300'
-                                                    }`}>
-                                                        <input
-                                                            type="radio"
-                                                            name="dispatchMode"
-                                                            value="assign_and_schedule"
-                                                            checked={settings.dispatchMode === 'assign_and_schedule'}
-                                                            onChange={() => handleInputChange('dispatchMode', 'assign_and_schedule')}
-                                                            className="mt-0.5 accent-indigo-600"
-                                                        />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800 text-sm">Assign & Schedule</span>
-                                                            <p className="text-[11px] text-gray-500 mt-0.5">Dispatcher assigns techs AND sets the scheduled time. Technicians see their schedule as read-only and can only <strong>request</strong> reschedules — the dispatcher must approve.</p>
-                                                        </div>
-                                                    </label>
-                                                    <label className={`flex items-start gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
-                                                        settings.dispatchMode === 'assign_only' 
-                                                            ? 'border-indigo-500 bg-indigo-50' 
-                                                            : 'border-gray-200 bg-white hover:border-gray-300'
-                                                    }`}>
-                                                        <input
-                                                            type="radio"
-                                                            name="dispatchMode"
-                                                            value="assign_only"
-                                                            checked={settings.dispatchMode === 'assign_only'}
-                                                            onChange={() => handleInputChange('dispatchMode', 'assign_only')}
-                                                            className="mt-0.5 accent-indigo-600"
-                                                        />
-                                                        <div>
-                                                            <span className="font-semibold text-gray-800 text-sm">Assign Only</span>
-                                                            <p className="text-[11px] text-gray-500 mt-0.5">Dispatcher assigns a tech but does <strong>not</strong> set a time. The technician receives the job and schedules it themselves from their dashboard.</p>
-                                                        </div>
-                                                    </label>
-                                                </div>
-                                            </div>
-
-                                            {/* Customer Appointment Confirmation & Dispatch Notifications */}
-                                            <div className="mt-6 pt-5 border-t border-indigo-100/50">
-                                                <div className="flex items-center justify-between mb-2">
-                                                    <div className="flex items-center gap-2">
-                                                        <Bell className="w-4 h-4 text-indigo-500" />
-                                                        <span className="font-semibold text-gray-800 text-sm">Customer Appointment Confirmations</span>
-                                                    </div>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleInputChange('jobNotifEnabled', !settings.jobNotifEnabled)}
-                                                        className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${settings.jobNotifEnabled ? 'bg-indigo-600' : 'bg-gray-200'}`}
-                                                    >
-                                                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${settings.jobNotifEnabled ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                                                    </button>
-                                                </div>
-                                                <p className="text-[11px] text-gray-500 mb-4 ml-6">
-                                                    Automatically notify customers when their job is scheduled and assigned to a technician.
-                                                </p>
-
-                                                {settings.jobNotifEnabled && (
-                                                    <div className="ml-6 space-y-4 bg-gray-50/70 p-4 rounded-xl border border-gray-200/70">
-                                                        {/* Timing Selection */}
-                                                        <div>
-                                                            <label className="block text-xs font-semibold text-gray-700 mb-2">
-                                                                Notification Timing
-                                                            </label>
-                                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                                                                <label className={`flex flex-col p-3 rounded-lg border-2 cursor-pointer transition-all ${
-                                                                    settings.jobNotifTiming === 'delayed'
-                                                                        ? 'border-indigo-500 bg-indigo-50/80 shadow-sm'
-                                                                        : 'border-gray-200 bg-white hover:border-gray-300'
-                                                                }`}>
-                                                                    <div className="flex items-center gap-2">
-                                                                        <input
-                                                                            type="radio"
-                                                                            name="jobNotifTiming"
-                                                                            value="delayed"
-                                                                            checked={settings.jobNotifTiming === 'delayed'}
-                                                                            onChange={() => handleInputChange('jobNotifTiming', 'delayed')}
-                                                                            className="accent-indigo-600"
-                                                                        />
-                                                                        <span className="text-xs font-bold text-gray-800 flex items-center gap-1">
-                                                                            ⏱️ Delayed Buffer
-                                                                        </span>
-                                                                    </div>
-                                                                    <span className="text-[10px] text-gray-500 mt-1 pl-5">
-                                                                        Waits {settings.jobNotifDelayMinutes || 30} min before sending to allow dispatch adjustments.
-                                                                    </span>
-                                                                </label>
-
-                                                                <label className={`flex flex-col p-3 rounded-lg border-2 cursor-pointer transition-all ${
-                                                                    settings.jobNotifTiming === 'instant'
-                                                                        ? 'border-indigo-500 bg-indigo-50/80 shadow-sm'
-                                                                        : 'border-gray-200 bg-white hover:border-gray-300'
-                                                                }`}>
-                                                                    <div className="flex items-center gap-2">
-                                                                        <input
-                                                                            type="radio"
-                                                                            name="jobNotifTiming"
-                                                                            value="instant"
-                                                                            checked={settings.jobNotifTiming === 'instant'}
-                                                                            onChange={() => handleInputChange('jobNotifTiming', 'instant')}
-                                                                            className="accent-indigo-600"
-                                                                        />
-                                                                        <span className="text-xs font-bold text-gray-800 flex items-center gap-1">
-                                                                            ⚡ Instant
-                                                                        </span>
-                                                                    </div>
-                                                                    <span className="text-[10px] text-gray-500 mt-1 pl-5">
-                                                                        Sends immediately as soon as a job is dropped or scheduled.
-                                                                    </span>
-                                                                </label>
-
-                                                                <label className={`flex flex-col p-3 rounded-lg border-2 cursor-pointer transition-all ${
-                                                                    settings.jobNotifTiming === 'manual'
-                                                                        ? 'border-indigo-500 bg-indigo-50/80 shadow-sm'
-                                                                        : 'border-gray-200 bg-white hover:border-gray-300'
-                                                                }`}>
-                                                                    <div className="flex items-center gap-2">
-                                                                        <input
-                                                                            type="radio"
-                                                                            name="jobNotifTiming"
-                                                                            value="manual"
-                                                                            checked={settings.jobNotifTiming === 'manual'}
-                                                                            onChange={() => handleInputChange('jobNotifTiming', 'manual')}
-                                                                            className="accent-indigo-600"
-                                                                        />
-                                                                        <span className="text-xs font-bold text-gray-800 flex items-center gap-1">
-                                                                            ✋ Manual
-                                                                        </span>
-                                                                    </div>
-                                                                    <span className="text-[10px] text-gray-500 mt-1 pl-5">
-                                                                        Auto-send disabled; dispatcher triggers notice on demand.
-                                                                    </span>
-                                                                </label>
-                                                            </div>
-                                                        </div>
-
-                                                        {/* Delay Duration Options */}
-                                                        {settings.jobNotifTiming === 'delayed' && (
-                                                            <div className="flex flex-wrap items-center gap-3 pt-2">
-                                                                <label className="text-xs font-medium text-gray-700">
-                                                                    Schedule Grace Period:
-                                                                </label>
-                                                                <select
-                                                                    value={settings.jobNotifDelayMinutes || 30}
-                                                                    onChange={(e) => handleInputChange('jobNotifDelayMinutes', Number(e.target.value))}
-                                                                    className="text-xs rounded-lg border-gray-300 bg-white shadow-sm focus:border-indigo-500 focus:ring-indigo-500 py-1.5 px-3 font-semibold text-gray-800"
-                                                                >
-                                                                    <option value={15}>15 Minutes</option>
-                                                                    <option value={30}>30 Minutes (Recommended)</option>
-                                                                    <option value={45}>45 Minutes</option>
-                                                                    <option value={60}>1 Hour (60 min)</option>
-                                                                    <option value={120}>2 Hours (120 min)</option>
-                                                                </select>
-                                                                <span className="text-[11px] text-indigo-600 font-medium">
-                                                                    🛡️ Gives dispatchers time to tweak routes before notifying the client
-                                                                </span>
-                                                            </div>
-                                                        )}
-
-                                                        {/* Delivery Channel Selection */}
-                                                        <div className="pt-2">
-                                                            <label className="block text-xs font-semibold text-gray-700 mb-2">
-                                                                Default Delivery Channel
-                                                            </label>
-                                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                                                                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                                                                    settings.jobNotifDefaultChannel === 'customer_preference'
-                                                                        ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900 font-semibold'
-                                                                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
-                                                                }`}>
-                                                                    <input
-                                                                        type="radio"
-                                                                        name="jobNotifDefaultChannel"
-                                                                        value="customer_preference"
-                                                                        checked={settings.jobNotifDefaultChannel === 'customer_preference'}
-                                                                        onChange={() => handleInputChange('jobNotifDefaultChannel', 'customer_preference')}
-                                                                        className="mt-0.5 accent-indigo-600"
-                                                                    />
-                                                                    <div className="text-xs">
-                                                                        <div>🎯 Customer Preference</div>
-                                                                        <span className="text-[10px] text-gray-500 font-normal">Follows customer's request preference</span>
-                                                                    </div>
-                                                                </label>
-
-                                                                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                                                                    settings.jobNotifDefaultChannel === 'sms'
-                                                                        ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900 font-semibold'
-                                                                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
-                                                                }`}>
-                                                                    <input
-                                                                        type="radio"
-                                                                        name="jobNotifDefaultChannel"
-                                                                        value="sms"
-                                                                        checked={settings.jobNotifDefaultChannel === 'sms'}
-                                                                        onChange={() => handleInputChange('jobNotifDefaultChannel', 'sms')}
-                                                                        className="mt-0.5 accent-indigo-600"
-                                                                    />
-                                                                    <div className="text-xs">
-                                                                        <div>💬 SMS Text Message</div>
-                                                                        <span className="text-[10px] text-gray-500 font-normal">Send text appointment notice</span>
-                                                                    </div>
-                                                                </label>
-
-                                                                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                                                                    settings.jobNotifDefaultChannel === 'email'
-                                                                        ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900 font-semibold'
-                                                                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
-                                                                }`}>
-                                                                    <input
-                                                                        type="radio"
-                                                                        name="jobNotifDefaultChannel"
-                                                                        value="email"
-                                                                        checked={settings.jobNotifDefaultChannel === 'email'}
-                                                                        onChange={() => handleInputChange('jobNotifDefaultChannel', 'email')}
-                                                                        className="mt-0.5 accent-indigo-600"
-                                                                    />
-                                                                    <div className="text-xs">
-                                                                        <div>✉️ Email Confirmation</div>
-                                                                        <span className="text-[10px] text-gray-500 font-normal">Send branded email notice</span>
-                                                                    </div>
-                                                                </label>
-
-                                                                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                                                                    settings.jobNotifDefaultChannel === 'phone_call'
-                                                                        ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900 font-semibold'
-                                                                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
-                                                                }`}>
-                                                                    <input
-                                                                        type="radio"
-                                                                        name="jobNotifDefaultChannel"
-                                                                        value="phone_call"
-                                                                        checked={settings.jobNotifDefaultChannel === 'phone_call'}
-                                                                        onChange={() => handleInputChange('jobNotifDefaultChannel', 'phone_call')}
-                                                                        className="mt-0.5 accent-indigo-600"
-                                                                    />
-                                                                    <div className="text-xs">
-                                                                        <div>📞 AI Phone Call</div>
-                                                                        <span className="text-[10px] text-gray-500 font-normal">Automated voice confirmation</span>
-                                                                    </div>
-                                                                </label>
-
-                                                                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                                                                    settings.jobNotifDefaultChannel === 'all'
-                                                                        ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900 font-semibold'
-                                                                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
-                                                                }`}>
-                                                                    <input
-                                                                        type="radio"
-                                                                        name="jobNotifDefaultChannel"
-                                                                        value="all"
-                                                                        checked={settings.jobNotifDefaultChannel === 'all'}
-                                                                        onChange={() => handleInputChange('jobNotifDefaultChannel', 'all')}
-                                                                        className="mt-0.5 accent-indigo-600"
-                                                                    />
-                                                                    <div className="text-xs">
-                                                                        <div>📢 Omni-Channel (SMS + Email)</div>
-                                                                        <span className="text-[10px] text-gray-500 font-normal">Send both SMS and Email notices</span>
-                                                                    </div>
-                                                                </label>
-                                                            </div>
-                                                        </div>
-
-                                                        {/* Reset Timer On Reschedule */}
-                                                        {settings.jobNotifTiming === 'delayed' && (
-                                                            <div className="pt-2 border-t border-gray-200">
-                                                                <label className="flex items-center gap-2 cursor-pointer">
-                                                                    <input
-                                                                        type="checkbox"
-                                                                        checked={settings.jobNotifResetOnReschedule ?? true}
-                                                                        onChange={(e) => handleInputChange('jobNotifResetOnReschedule', e.target.checked)}
-                                                                        className="rounded text-indigo-600 focus:ring-indigo-500 h-4 w-4"
-                                                                    />
-                                                                    <span className="text-xs text-gray-700 font-medium">
-                                                                        Reset grace period timer if schedule or assigned technician is changed during the delay window
-                                                                    </span>
-                                                                </label>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                )}
-                                            </div>
-                                        </div>
-                                    </div>
+                            <SettingsSectionAccordion
+                                id="modules-section-inventory"
+                                title="3. Inventory, Warehousing & Purchase Orders"
+                                subtitle="Materials stock levels, tools fleet audit, job prep staging, receiving, bins, and vendor POs"
+                                summary={settings.moduleInventory ? 'Inventory On' : 'Inventory Off'}
+                                icon={<Box className="w-5 h-5" />}
+                                iconBgClassName="bg-teal-50 text-teal-600"
+                                defaultOpen={false}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsBooleanSelect
+                                        id="module-inventory-master"
+                                        label="Inventory Tracking Suite"
+                                        value={settings.moduleInventory}
+                                        onChange={(val) => handleModuleToggle('moduleInventory', val)}
+                                    />
+                                    <SettingsBooleanSelect
+                                        id="module-po"
+                                        label="Purchase Orders & Procurement"
+                                        value={settings.modulePurchaseOrders}
+                                        onChange={(val) => handleModuleToggle('modulePurchaseOrders', val)}
+                                    />
                                 </div>
-                            </div>
+
+                                {settings.moduleInventory && (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                                        <SettingsBooleanSelect
+                                            id="module-materials"
+                                            label="Materials & Parts Catalog"
+                                            value={settings.moduleMaterials}
+                                            onChange={(val) => handleModuleToggle('moduleMaterials', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-tools"
+                                            label="Tool Fleet Audit"
+                                            value={settings.moduleTools}
+                                            onChange={(val) => handleModuleToggle('moduleTools', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-parts-prep"
+                                            label="Parts & Prep Hub"
+                                            value={settings.modulePartsPrep ?? true}
+                                            onChange={(val) => handleModuleToggle('modulePartsPrep', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-receiving"
+                                            label="Receiving & PO Inspection"
+                                            value={settings.moduleReceiving ?? true}
+                                            onChange={(val) => handleModuleToggle('moduleReceiving', val)}
+                                        />
+                                        <SettingsBooleanSelect
+                                            id="module-warehousing"
+                                            label="Warehousing & Bin Locations"
+                                            value={settings.moduleWarehousing ?? true}
+                                            onChange={(val) => handleModuleToggle('moduleWarehousing', val)}
+                                        />
+                                    </div>
+                                )}
+                            </SettingsSectionAccordion>
+
+                            <SettingsSectionAccordion
+                                id="modules-section-operations"
+                                title="4. Dispatch Views & Asset Trackers"
+                                subtitle="Kanban board, multi-view calendar, dispatcher GPS map, and BLE/GPS tracker telemetry"
+                                summary={`${[settings.moduleKanban && 'Kanban', settings.moduleCalendar && 'Calendar', settings.moduleDispatch && 'Map', (settings.moduleTrackers !== false) && 'Trackers'].filter(Boolean).length} enabled`}
+                                icon={<Kanban className="w-5 h-5" />}
+                                iconBgClassName="bg-emerald-50 text-emerald-600"
+                                defaultOpen={false}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsBooleanSelect
+                                        id="module-kanban"
+                                        label="Kanban Board"
+                                        value={settings.moduleKanban}
+                                        onChange={(val) => handleModuleToggle('moduleKanban', val)}
+                                    />
+                                    <SettingsBooleanSelect
+                                        id="module-calendar"
+                                        label="Interactive Calendar"
+                                        value={settings.moduleCalendar}
+                                        onChange={(val) => handleModuleToggle('moduleCalendar', val)}
+                                    />
+                                    <SettingsBooleanSelect
+                                        id="module-dispatch"
+                                        label="Dispatcher Map & GPS"
+                                        value={settings.moduleDispatch}
+                                        onChange={(val) => handleModuleToggle('moduleDispatch', val)}
+                                    />
+                                    <SettingsBooleanSelect
+                                        id="module-trackers"
+                                        label="Asset Trackers & Telemetry (IoT / BLE)"
+                                        value={settings.moduleTrackers !== false}
+                                        onChange={(val) => handleInputChange('moduleTrackers', val)}
+                                    />
+                                </div>
+                            </SettingsSectionAccordion>
                         </div>
                     )}
 
                     {/* Vendors Tab */}
                     {activeTab === 'vendors' && (
-                        <div className="space-y-6">
-                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                                 <div>
                                     <h4 className="font-semibold text-indigo-900 text-sm">Vendors & Sourcing Strategy Center</h4>
                                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                                        Configure vendor accounts and set intelligent materials sourcing priorities tailored to different job situations (e.g. Emergency Callouts vs Standard Visits vs Bulk Restocking).
+                                        Configure vendor accounts and set intelligent materials sourcing priorities tailored to different job situations (Emergency Callouts, Standard Visits, Bulk Restocking, or Warranty Work).
                                     </p>
                                 </div>
                             </div>
 
-                            {/* Situation-Based Procurement Matrix Card */}
-                            <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-6 space-y-6">
-                                <div className="flex items-center justify-between border-b pb-4">
-                                    <div className="flex items-center gap-3">
-                                        <div className="p-2.5 bg-indigo-100 text-indigo-700 rounded-xl">
-                                            <Package className="w-5 h-5" />
-                                        </div>
-                                        <div>
-                                            <h3 className="text-lg font-bold text-gray-900">Procurement & Situation Sourcing Matrix</h3>
-                                            <p className="text-xs text-gray-500 mt-0.5">Automatically select the optimal vendor & location depending on the job situation.</p>
-                                        </div>
-                                    </div>
-                                    <span className="text-xs font-semibold px-3 py-1 bg-indigo-50 text-indigo-700 rounded-full border border-indigo-200">
-                                        ✨ Situation-Aware Sourcing Active
-                                    </span>
+                            <SettingsSectionAccordion
+                                id="vendors-section-sourcing-matrix"
+                                title="1. Procurement & Situation Sourcing Matrix"
+                                subtitle="Automatically select the optimal vendor & location depending on the job situation."
+                                icon={<Package className="w-4 h-4" />}
+                                badge="Situation-Aware"
+                                summary={`Default: ${settings.defaultSourcingStrategy || 'total_visit_cost'}`}
+                                defaultOpen={true}
+                            >
+                                <div className="space-y-3">
+                                    <SettingsSelectRow
+                                        id="vendor-rule-emergency"
+                                        label="🚨 Emergency & Urgent Callouts"
+                                        help="High priority dispatch where technician downtime costs more than parts."
+                                        value={settings.situationRules?.emergency || 'urgent_local_availability'}
+                                        onChange={(val) => handleInputChange('situationRules', { ...settings.situationRules, emergency: val })}
+                                        options={[
+                                            { value: 'urgent_local_availability', label: 'Urgent Issue / Emergency Local Stock (Instant Pickup)' },
+                                            { value: 'local_availability', label: 'Local Counter Availability' },
+                                            { value: 'fastest_shipping', label: 'Fastest Shipping' },
+                                            { value: 'total_visit_cost', label: 'Total Visit Cost' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="vendor-rule-standard"
+                                        label="🛠️ Standard Service Visits"
+                                        help="Routine repair or maintenance jobs scheduled in advance."
+                                        value={settings.situationRules?.standard || 'total_visit_cost'}
+                                        onChange={(val) => handleInputChange('situationRules', { ...settings.situationRules, standard: val })}
+                                        options={[
+                                            { value: 'total_visit_cost', label: 'Total Visit Cost (Bundled Single Supplier)' },
+                                            { value: 'optimal', label: 'Optimal Balanced Pick' },
+                                            { value: 'lowest_cost', label: 'Lowest Unit Price' },
+                                            { value: 'preferred_vendor', label: 'Preferred Vendor First' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="vendor-rule-bulk"
+                                        label="📦 Bulk Stock Replenishment"
+                                        help="Restocking truck or warehouse inventory in advance."
+                                        value={settings.situationRules?.bulk_restock || 'lowest_cost'}
+                                        onChange={(val) => handleInputChange('situationRules', { ...settings.situationRules, bulk_restock: val })}
+                                        options={[
+                                            { value: 'lowest_cost', label: 'Lowest Unit Price (Commodity Sourcing)' },
+                                            { value: 'best_value', label: 'Best Value (Lowest Cost Per Unit)' },
+                                            { value: 'preferred_vendor', label: 'Preferred Vendor Only' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="vendor-rule-quality"
+                                        label="🏆 High-Quality / Warranty Work"
+                                        help="Critical installations where preventing warranty callbacks is key."
+                                        value={settings.situationRules?.high_quality || 'highest_quality'}
+                                        onChange={(val) => handleInputChange('situationRules', { ...settings.situationRules, high_quality: val })}
+                                        options={[
+                                            { value: 'highest_quality', label: 'Highest Quality / Longest Lasting' },
+                                            { value: 'preferred_vendor', label: 'Preferred Vendor Only' },
+                                            { value: 'optimal', label: 'Optimal Balanced Pick' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="vendor-default-strategy"
+                                        label="Global Default Strategy"
+                                        help="Fallback strategy used when no specific situation rule matches."
+                                        value={settings.defaultSourcingStrategy || 'total_visit_cost'}
+                                        onChange={(val) => handleInputChange('defaultSourcingStrategy', val)}
+                                        options={[
+                                            { value: 'optimal', label: 'Optimal (Balanced Pick)' },
+                                            { value: 'total_visit_cost', label: 'Total Visit Cost Optimization' },
+                                            { value: 'local_availability', label: 'Local Parts Availability' },
+                                            { value: 'urgent_local_availability', label: 'Urgent Issue / Emergency Stock' },
+                                            { value: 'lowest_cost', label: 'Lowest Cost' },
+                                            { value: 'fastest_shipping', label: 'Fastest Shipping' },
+                                            { value: 'highest_quality', label: 'Highest Quality / Durability' },
+                                            { value: 'preferred_vendor', label: 'Preferred Vendor Only' },
+                                        ]}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="vendor-fallback-id"
+                                        label="Default Fallback Vendor"
+                                        help="Primary supplier chosen if multiple vendors tie on score or availability."
+                                        value={settings.defaultVendorId || ''}
+                                        onChange={(val) => handleInputChange('defaultVendorId', val)}
+                                        options={[
+                                            { value: '', label: '— No default fallback vendor —' },
+                                            ...orgVendors.filter(v => v.active !== false).map(v => ({
+                                                value: v.id,
+                                                label: v.name,
+                                            })),
+                                        ]}
+                                    />
                                 </div>
+                            </SettingsSectionAccordion>
 
-                                {/* Situation Rules Matrix Grid */}
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    {/* 1. Emergency Callouts */}
-                                    <div className="bg-red-50/50 border border-red-200/80 rounded-xl p-4 space-y-2">
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-base">🚨</span>
-                                            <h4 className="font-semibold text-red-950 text-sm">Emergency & Urgent Callouts</h4>
-                                        </div>
-                                        <p className="text-xs text-red-700 leading-relaxed">High priority dispatch where technician downtime costs more than parts.</p>
-                                        <select
-                                            value={settings.situationRules?.emergency || 'urgent_local_availability'}
-                                            onChange={(e) => {
-                                                const updated = { ...settings.situationRules, emergency: e.target.value };
-                                                handleInputChange('situationRules', updated);
-                                            }}
-                                            className="w-full border border-red-300 rounded-lg p-2 text-xs bg-white text-gray-800 font-medium focus:ring-2 focus:ring-red-500"
-                                        >
-                                            <option value="urgent_local_availability">🚨 Urgent Issue / Emergency Local Stock (Instant Pickup)</option>
-                                            <option value="local_availability">📍 Local Counter Availability</option>
-                                            <option value="fastest_shipping">⚡ Fastest Shipping</option>
-                                            <option value="total_visit_cost">🏷️ Total Visit Cost</option>
-                                        </select>
-                                    </div>
-
-                                    {/* 2. Standard Service Visits */}
-                                    <div className="bg-indigo-50/50 border border-indigo-200/80 rounded-xl p-4 space-y-2">
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-base">🛠️</span>
-                                            <h4 className="font-semibold text-indigo-950 text-sm">Standard Service Visits</h4>
-                                        </div>
-                                        <p className="text-xs text-indigo-700 leading-relaxed">Routine repair or maintenance jobs scheduled in advance.</p>
-                                        <select
-                                            value={settings.situationRules?.standard || 'total_visit_cost'}
-                                            onChange={(e) => {
-                                                const updated = { ...settings.situationRules, standard: e.target.value };
-                                                handleInputChange('situationRules', updated);
-                                            }}
-                                            className="w-full border border-indigo-300 rounded-lg p-2 text-xs bg-white text-gray-800 font-medium focus:ring-2 focus:ring-indigo-500"
-                                        >
-                                            <option value="total_visit_cost">🏷️ Total Visit Cost (Bundled Single Supplier)</option>
-                                            <option value="optimal">⭐ Optimal Balanced Pick</option>
-                                            <option value="lowest_cost">💲 Lowest Unit Price</option>
-                                            <option value="preferred_vendor">🤝 Preferred Vendor First</option>
-                                        </select>
-                                    </div>
-
-                                    {/* 3. Bulk & Restock Replenishment */}
-                                    <div className="bg-emerald-50/50 border border-emerald-200/80 rounded-xl p-4 space-y-2">
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-base">📦</span>
-                                            <h4 className="font-semibold text-emerald-950 text-sm">Bulk Stock Replenishment</h4>
-                                        </div>
-                                        <p className="text-xs text-emerald-700 leading-relaxed">Restocking truck or warehouse inventory in advance.</p>
-                                        <select
-                                            value={settings.situationRules?.bulk_restock || 'lowest_cost'}
-                                            onChange={(e) => {
-                                                const updated = { ...settings.situationRules, bulk_restock: e.target.value };
-                                                handleInputChange('situationRules', updated);
-                                            }}
-                                            className="w-full border border-emerald-300 rounded-lg p-2 text-xs bg-white text-gray-800 font-medium focus:ring-2 focus:ring-emerald-500"
-                                        >
-                                            <option value="lowest_cost">💲 Lowest Unit Price (Commodity Sourcing)</option>
-                                            <option value="best_value">📊 Best Value (Lowest Cost Per Unit)</option>
-                                            <option value="preferred_vendor">🤝 Preferred Vendor Only</option>
-                                        </select>
-                                    </div>
-
-                                    {/* 4. High-Quality & Warranty Jobs */}
-                                    <div className="bg-amber-50/50 border border-amber-200/80 rounded-xl p-4 space-y-2">
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-base">🏆</span>
-                                            <h4 className="font-semibold text-amber-950 text-sm">High-Quality / Warranty Work</h4>
-                                        </div>
-                                        <p className="text-xs text-amber-700 leading-relaxed">Critical installations where preventing warranty callbacks is key.</p>
-                                        <select
-                                            value={settings.situationRules?.high_quality || 'highest_quality'}
-                                            onChange={(e) => {
-                                                const updated = { ...settings.situationRules, high_quality: e.target.value };
-                                                handleInputChange('situationRules', updated);
-                                            }}
-                                            className="w-full border border-amber-300 rounded-lg p-2 text-xs bg-white text-gray-800 font-medium focus:ring-2 focus:ring-amber-500"
-                                        >
-                                            <option value="highest_quality">🛡️ Highest Quality / Longest Lasting</option>
-                                            <option value="preferred_vendor">🤝 Preferred Vendor Only</option>
-                                            <option value="optimal">⭐ Optimal Balanced Pick</option>
-                                        </select>
-                                    </div>
+                            <SettingsSectionAccordion
+                                id="vendors-section-directory"
+                                title="2. Vendor Directory & Catalog Links"
+                                subtitle="Add, edit, or deactivate approved parts suppliers and preferred accounts."
+                                icon={<Building2 className="w-4 h-4" />}
+                                summary={`${orgVendors.filter(v => v.active !== false).length} active vendor(s)`}
+                                defaultOpen={false}
+                            >
+                                <div className="h-[600px]">
+                                    <ManageVendorsModal isEmbedded />
                                 </div>
-
-                                {/* Default Sourcing Strategy & Fallback Vendor */}
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-gray-100">
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-800 uppercase tracking-wide mb-1">
-                                            Global Default Strategy
-                                        </label>
-                                        <select
-                                            value={settings.defaultSourcingStrategy || 'total_visit_cost'}
-                                            onChange={(e) => handleInputChange('defaultSourcingStrategy', e.target.value)}
-                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-xs focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-gray-50"
-                                        >
-                                            <option value="optimal">Optimal (Balanced Pick)</option>
-                                            <option value="total_visit_cost">Total Visit Cost Optimization</option>
-                                            <option value="local_availability">Local Parts Availability</option>
-                                            <option value="urgent_local_availability">Urgent Issue / Emergency Stock</option>
-                                            <option value="lowest_cost">Lowest Cost</option>
-                                            <option value="fastest_shipping">Fastest Shipping</option>
-                                            <option value="highest_quality">Highest Quality / Durability</option>
-                                            <option value="preferred_vendor">Preferred Vendor Only</option>
-                                        </select>
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-800 uppercase tracking-wide mb-1">
-                                            Default Fallback Vendor
-                                        </label>
-                                        <select
-                                            value={settings.defaultVendorId || ''}
-                                            onChange={(e) => handleInputChange('defaultVendorId', e.target.value)}
-                                            className="w-full border border-gray-300 rounded-lg p-2.5 text-xs focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-gray-50"
-                                        >
-                                            <option value="">— No default fallback vendor —</option>
-                                            {orgVendors.filter(v => v.active !== false).map(v => (
-                                                <option key={v.id} value={v.id}>{v.name}</option>
-                                            ))}
-                                        </select>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="h-[600px]">
-                                <ManageVendorsModal isEmbedded />
-                            </div>
+                            </SettingsSectionAccordion>
                         </div>
                     )}
 
@@ -3998,16 +3336,32 @@ export const OrganizationSettings: React.FC = () => {
 
                     {/* Follow-up Engine Tab */}
                     {activeTab === 'followup' && (
-                        <div className="space-y-6">
-                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+                        <div className="space-y-4">
+                            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                                 <div>
-                                    <h4 className="font-semibold text-indigo-900 text-sm">Customer Follow-up Automation</h4>
+                                    <h4 className="font-semibold text-indigo-900 text-sm">Follow-Up Engine &amp; Automated Outreach</h4>
                                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                                        Keep customers engaged after appointments. Define automated email or SMS follow-up sequences to ask for reviews, offer maintenance plans, or request quote feedback, boosting customer retention without manual outreach.
+                                        Control the overall automation level for Follow-Ups &amp; Reminders first, then configure trigger rules and monitor pending customer follow-ups.
                                     </p>
                                 </div>
                             </div>
+                            {organization?.id && (
+                                <SettingsSectionAccordion
+                                    id="followup-section-automation"
+                                    title="1. Follow-Ups & Reminders Automation Level (Auto-Saves)"
+                                    subtitle="Choose Fully Manual, Partially Automated (reminders only), or Fully Automated"
+                                    icon={<Clock className="w-5 h-5" />}
+                                    iconBgClassName="bg-emerald-50 text-emerald-600"
+                                    defaultOpen={true}
+                                >
+                                    <AutomationModesPanel
+                                        orgId={organization.id}
+                                        orgData={liveOrg || organization}
+                                        sections={['followUps']}
+                                    />
+                                </SettingsSectionAccordion>
+                            )}
                             <FollowUpEngineSettings />
                         </div>
                     )}
@@ -4017,7 +3371,7 @@ export const OrganizationSettings: React.FC = () => {
 
                     {/* Scheduling Rules Tab */}
                     {activeTab === 'scheduling' && (
-                        <SchedulingRules isEmbedded />
+                        <SchedulingRules isEmbedded highlightParam={highlightParam} />
                     )}
 
                     {/* Services Catalog Tab */}
@@ -4098,7 +3452,7 @@ export const OrganizationSettings: React.FC = () => {
                     )}
 
                     {/* Save Button */}
-                    {(activeTab !== 'onboarding' && activeTab !== 'billing' && activeTab !== 'vendors' && activeTab !== 'categories' && activeTab !== 'followup' && activeTab !== 'scheduling' && activeTab !== 'trackers' && activeTab !== 'services' && activeTab !== 'integrations' && activeTab !== 'sms' && activeTab !== 'voice' && activeTab !== 'layout') && (
+                    {(activeTab !== 'onboarding' && activeTab !== 'workflow' && activeTab !== 'billing' && activeTab !== 'vendors' && activeTab !== 'categories' && activeTab !== 'followup' && activeTab !== 'scheduling' && activeTab !== 'trackers' && activeTab !== 'services' && activeTab !== 'integrations' && activeTab !== 'sms' && activeTab !== 'voice' && activeTab !== 'layout') && (
                         <div className="flex items-center justify-end gap-3 pt-6 border-t">
                             {saveSuccess && (
                                 <div className="flex items-center gap-2 text-green-600 text-sm">
@@ -4141,16 +3495,254 @@ interface LegalTermsTabProps {
     settings: OrgSettings;
     setSettings: React.Dispatch<React.SetStateAction<OrgSettings>>;
     setSaveSuccess: (v: boolean) => void;
+    organizationId?: string;
 }
 
-const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, setSaveSuccess }) => {
+const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, setSaveSuccess, organizationId }) => {
     const [selectedJurisdiction, setSelectedJurisdiction] = useState('');
     const [expandedSection, setExpandedSection] = useState<TermCategory | null>(null);
-    const [showPreview, setShowPreview] = useState(false);
+    const [regionViewMode, setRegionViewMode] = useState<'clauses' | 'qa' | 'versions' | 'preview'>('clauses');
     const [customLocationInput, setCustomLocationInput] = useState('');
+    const [customCaveatsInput, setCustomCaveatsInput] = useState('');
+    const [saveHistoryOnNewRegion, setSaveHistoryOnNewRegion] = useState(true);
     const [generatingTerms, setGeneratingTerms] = useState(false);
+    const [updatingRegionTerms, setUpdatingRegionTerms] = useState(false);
+    const [savingRegionDoc, setSavingRegionDoc] = useState(false);
+    const [legalQuestionInput, setLegalQuestionInput] = useState('');
+    const [queryingLegal, setQueryingLegal] = useState(false);
+    const [versionNoteInput, setVersionNoteInput] = useState('');
+    const [exportingFormat, setExportingFormat] = useState<'pdf' | 'docx' | null>(null);
 
     const tc = settings.termsConfig || {};
+    const configuredRegions = getConfiguredRegions(tc);
+
+    const getRegionDisplayName = (code: string): string => {
+        if (!code) return '';
+        const custom = (tc.customJurisdictions || []).find((j: any) => j.code === code);
+        if (custom) return custom.name;
+        const docMeta = tc.jurisdictionDocuments?.[code];
+        if (docMeta?.name) return docMeta.name;
+        return ALL_JURISDICTIONS.find(j => j.code === code)?.name || code;
+    };
+
+    const getRegionMeta = (code: string): JurisdictionDocumentMeta => {
+        const existing = tc.jurisdictionDocuments?.[code];
+        return {
+            code,
+            name: existing?.name || getRegionDisplayName(code),
+            country: existing?.country || getCountryForJurisdiction(code, tc.customJurisdictions),
+            caveats: existing?.caveats || '',
+            reviewStatus: existing?.reviewStatus || 'pending_legal_review',
+            disclaimerAcknowledged: existing?.disclaimerAcknowledged ?? false,
+            saveVersionHistory: existing?.saveVersionHistory ?? false,
+            versions: existing?.versions || [],
+            source: existing?.source || 'manual',
+            updatedAt: existing?.updatedAt,
+            qaHistory: existing?.qaHistory || [],
+        };
+    };
+
+    const buildRegionExportPayload = (
+        code: string,
+        overrideVersion?: LegalDocumentVersion
+    ): LegalExportDocumentPayload => {
+        const meta = getRegionMeta(code);
+        const clauses = overrideVersion
+            ? overrideVersion.clauses
+            : getPreviewTerms(code);
+        return {
+            companyLegalName: tc.companyLegalName || settings.dbaName || settings.name || 'Service Provider',
+            regionCode: code,
+            regionName: overrideVersion?.regionName || meta.name,
+            country: meta.country,
+            reviewStatus: overrideVersion?.reviewStatus || meta.reviewStatus || 'pending_legal_review',
+            versionNumber: overrideVersion?.versionNumber,
+            savedAt: overrideVersion?.savedAt || meta.updatedAt || new Date().toISOString(),
+            caveats: overrideVersion ? overrideVersion.caveats : meta.caveats,
+            clauses: clauses.map((c) => ({ category: c.category, text: c.text })),
+        };
+    };
+
+    const handleExportRegionPDF = async (code: string, version?: LegalDocumentVersion) => {
+        setExportingFormat('pdf');
+        try {
+            const filename = await exportLegalDocumentPDF(buildRegionExportPayload(code, version));
+            toast.success(`Downloaded PDF (${filename}) — non-editable & ready to email`);
+        } catch (err: any) {
+            console.error('Failed to export legal PDF:', err);
+            toast.error(`PDF export failed: ${err?.message || 'Unexpected error'}`);
+        } finally {
+            setExportingFormat(null);
+        }
+    };
+
+    const handleExportRegionWord = (code: string, version?: LegalDocumentVersion) => {
+        setExportingFormat('docx');
+        try {
+            const filename = exportLegalDocumentWord(buildRegionExportPayload(code, version));
+            toast.success(`Downloaded Word (${filename}) — editable & ready to email`);
+        } catch (err: any) {
+            console.error('Failed to export Word doc:', err);
+            toast.error(`Word export failed: ${err?.message || 'Unexpected error'}`);
+        } finally {
+            setExportingFormat(null);
+        }
+    };
+
+    const handleCopyRegionPlainText = async (code: string, version?: LegalDocumentVersion) => {
+        const text = formatLegalDocumentPlainText(buildRegionExportPayload(code, version));
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
+            toast.success(`Copied ${getRegionDisplayName(code)} legal text — ready to paste into email`);
+        } else {
+            toast.error('Could not copy automatically — use Export PDF or Word (.docx).');
+        }
+    };
+
+    const handleEmailRegionDocument = (code: string, version?: LegalDocumentVersion) => {
+        const payload = buildRegionExportPayload(code, version);
+        const mailtoUrl = buildLegalDocumentMailtoUrl(payload);
+        window.location.href = mailtoUrl;
+        toast.success('Opened email draft — attach the exported PDF or Word (.docx) file if needed');
+    };
+
+    const handleSaveRegionWithOptionalSnapshot = async (forceSnapshot = false, customNote?: string) => {
+        if (!selectedJurisdiction) return;
+        const meta = getRegionMeta(selectedJurisdiction);
+        const shouldRecord = forceSnapshot || Boolean(meta.saveVersionHistory);
+        const nowIso = new Date().toISOString();
+        let nextVersions = meta.versions || [];
+        let savedVersionNum: number | undefined;
+
+        if (shouldRecord) {
+            const resolvedClauses = getPreviewTerms(selectedJurisdiction);
+            const snap = appendRegionVersionSnapshot(nextVersions, {
+                regionCode: selectedJurisdiction,
+                regionName: meta.name,
+                caveats: meta.caveats,
+                reviewStatus: meta.reviewStatus,
+                source: meta.source || 'manual',
+                note: (customNote ?? versionNoteInput).trim() || undefined,
+                clauses: resolvedClauses,
+                overridesSnapshot: tc.jurisdictionOverrides?.[selectedJurisdiction] as Record<string, TermSectionOverride> | undefined,
+                savedAt: nowIso,
+            });
+            nextVersions = snap.versions;
+            savedVersionNum = snap.version.versionNumber;
+        }
+
+        const nextConfig: OrgTermsConfig = {
+            ...tc,
+            jurisdictionDocuments: {
+                ...(tc.jurisdictionDocuments || {}),
+                [selectedJurisdiction]: {
+                    ...meta,
+                    updatedAt: nowIso,
+                    versions: nextVersions,
+                },
+            },
+        };
+
+        if (forceSnapshot) setVersionNoteInput('');
+        await persistTermsConfigImmediately(
+            nextConfig,
+            savedVersionNum
+                ? `Saved ${meta.name} doc & recorded Version v${savedVersionNum} (${new Date(nowIso).toLocaleString()}).`
+                : `Saved regional legal document for ${meta.name}.`
+        );
+    };
+
+    const handleRestoreRegionVersion = async (ver: LegalDocumentVersion) => {
+        if (!selectedJurisdiction) return;
+        const meta = getRegionMeta(selectedJurisdiction);
+        const nowIso = new Date().toISOString();
+        const restoredOverrides = ver.overridesSnapshot
+            ? JSON.parse(JSON.stringify(ver.overridesSnapshot))
+            : buildOverrideFromClauses(ver.clauses);
+
+        let nextVersions = meta.versions || [];
+        if (meta.saveVersionHistory) {
+            const snap = appendRegionVersionSnapshot(nextVersions, {
+                regionCode: selectedJurisdiction,
+                regionName: meta.name,
+                caveats: ver.caveats || '',
+                reviewStatus: ver.reviewStatus || 'pending_legal_review',
+                source: 'restore',
+                note: `Restored from v${ver.versionNumber}`,
+                clauses: ver.clauses,
+                overridesSnapshot: restoredOverrides,
+                savedAt: nowIso,
+            });
+            nextVersions = snap.versions;
+        }
+
+        const nextConfig: OrgTermsConfig = {
+            ...tc,
+            jurisdictionOverrides: {
+                ...(tc.jurisdictionOverrides || {}),
+                [selectedJurisdiction]: restoredOverrides,
+            },
+            jurisdictionDocuments: {
+                ...(tc.jurisdictionDocuments || {}),
+                [selectedJurisdiction]: {
+                    ...meta,
+                    caveats: ver.caveats || '',
+                    reviewStatus: ver.reviewStatus || 'pending_legal_review',
+                    updatedAt: nowIso,
+                    versions: nextVersions,
+                },
+            },
+        };
+
+        await persistTermsConfigImmediately(
+            nextConfig,
+            `Restored Version v${ver.versionNumber} (${new Date(ver.savedAt).toLocaleString()}) for ${meta.name}.`
+        );
+        setRegionViewMode('clauses');
+    };
+
+    const handleDeleteRegionVersion = async (versionId: string) => {
+        if (!selectedJurisdiction) return;
+        const meta = getRegionMeta(selectedJurisdiction);
+        const nextVersions = (meta.versions || []).filter((v) => v.id !== versionId);
+        await persistTermsConfigImmediately(
+            {
+                ...tc,
+                jurisdictionDocuments: {
+                    ...(tc.jurisdictionDocuments || {}),
+                    [selectedJurisdiction]: {
+                        ...meta,
+                        versions: nextVersions,
+                    },
+                },
+            },
+            'Removed saved version snapshot.'
+        );
+    };
+
+    const persistTermsConfigImmediately = async (nextConfig: OrgTermsConfig, toastMsg?: string) => {
+        setSettings(prev => ({
+            ...prev,
+            termsConfig: nextConfig,
+        }));
+        setSaveSuccess(false);
+        if (organizationId) {
+            setSavingRegionDoc(true);
+            try {
+                await updateDoc(doc(db, 'organizations', organizationId), {
+                    'settings.termsConfig': nextConfig,
+                });
+                if (toastMsg) toast.success(toastMsg);
+            } catch (e) {
+                console.warn('Could not immediately save termsConfig to Firestore (will apply on Save):', e);
+                if (toastMsg) toast.success(`${toastMsg} (click Save Changes to persist)`);
+            } finally {
+                setSavingRegionDoc(false);
+            }
+        } else if (toastMsg) {
+            toast.success(toastMsg);
+        }
+    };
 
     const updateTermsConfig = (update: Partial<OrgTermsConfig>) => {
         setSettings(prev => ({
@@ -4160,15 +3752,112 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
         setSaveSuccess(false);
     };
 
+    const updateSelectedRegionMeta = (patch: Partial<JurisdictionDocumentMeta>, persistNow = false, toastMsg?: string) => {
+        if (!selectedJurisdiction) return;
+        const current = getRegionMeta(selectedJurisdiction);
+        const updatedMeta: JurisdictionDocumentMeta = {
+            ...current,
+            ...patch,
+            code: selectedJurisdiction,
+            updatedAt: new Date().toISOString(),
+        };
+        const nextConfig: OrgTermsConfig = {
+            ...tc,
+            jurisdictionDocuments: {
+                ...(tc.jurisdictionDocuments || {}),
+                [selectedJurisdiction]: updatedMeta,
+            },
+        };
+        if (persistNow) {
+            void persistTermsConfigImmediately(nextConfig, toastMsg);
+        } else {
+            updateTermsConfig({ jurisdictionDocuments: nextConfig.jurisdictionDocuments });
+        }
+    };
+
+    const buildOverrideFromClauses = (clauses: Array<{ category: string; text: string }>): Record<string, TermSectionOverride> => {
+        const clausesByCategory: Record<string, string[]> = {
+            payment: [],
+            scope: [],
+            warranty: [],
+            liability: [],
+            general: [],
+            jurisdiction: [],
+        };
+        clauses.forEach((c: any) => {
+            const cat = String(c?.category || 'general').toLowerCase();
+            if (clausesByCategory[cat] && c?.text) {
+                clausesByCategory[cat].push(String(c.text).trim());
+            }
+        });
+        const newOverride: Record<string, TermSectionOverride> = {};
+        Object.keys(clausesByCategory).forEach(cat => {
+            newOverride[cat] = {
+                enabled: true,
+                customTerms: [],
+                appendTerms: clausesByCategory[cat],
+                removeTermIds: [],
+            };
+        });
+        return newOverride;
+    };
+
+    const buildLocalLegalFallbackData = (rawLocation: string, caveats: string) => {
+        const rawLoc = rawLocation.trim();
+        const isFrance = /\b(france|fr|paris|lyon|marseille)\b/i.test(rawLoc);
+        const countryCode = isFrance ? 'FR' : (rawLoc.replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 2) || 'INTL');
+        const countryName = isFrance ? 'France' : rawLoc.replace(/\b\w/g, c => c.toUpperCase());
+        const caveatLine = caveats.trim()
+            ? [`Custom Company Stipulation: ${caveats.trim()}`]
+            : [];
+        const clauses = isFrance
+            ? [
+                ...caveatLine.map(t => ({ category: 'general', text: t })),
+                { category: 'payment', text: 'Le règlement est dû à l’achèvement de la prestation, sauf accord écrit différent. / Payment is due upon completion unless otherwise agreed.' },
+                { category: 'scope', text: 'Le client assure un accès sécurisé à la zone d’intervention. Tout travail supplémentaire nécessite un accord écrit préalable. / Client guarantees safe access; out-of-scope work requires written approval.' },
+                { category: 'warranty', text: 'Les travaux bénéficient des garanties légales françaises de conformité et de vices cachés. / Statutory French warranties apply to workmanship and parts.' },
+                { category: 'liability', text: 'La responsabilité du prestataire est limitée au montant facturé pour la prestation concernée, hors dommages indirects. / Liability capped at amount paid to the extent allowed by French law.' },
+                { category: 'general', text: 'Annulation au moins 24 h à l’avance. Données traitées conformément au RGPD. / 24h cancellation notice; EU GDPR compliant data handling.' },
+                { category: 'jurisdiction', text: 'Droit de rétractation de 14 jours (art. L221-18 Code de la consommation, hors travaux urgents L221-28 8°) et médiation de la consommation applicables sous droit français. / Governed by French law with consumer withdrawal and mediation disclosures.' },
+            ]
+            : [
+                ...caveatLine.map(t => ({ category: 'general', text: t })),
+                { category: 'payment', text: `Payment is due upon completion in ${countryName} unless deposit or milestone terms apply on the quote.` },
+                { category: 'scope', text: `Customer provides safe site access; additional work outside quote scope requires written approval.` },
+                { category: 'warranty', text: `Standard workmanship warranty and manufacturer part warranties apply in ${countryName}.` },
+                { category: 'liability', text: `Liability is limited to the price paid for the affected service to the extent permitted by local law.` },
+                { category: 'general', text: `24-hour cancellation notice required; jobsite photo documentation authorized for quality and billing.` },
+                { category: 'jurisdiction', text: `Governed by applicable local laws and mandatory consumer disclosures in ${countryName}.` },
+            ];
+        return {
+            countryCode,
+            countryName,
+            regionName: '',
+            clauses,
+            source: 'fallback' as const,
+        };
+    };
+
     const handleGenerateCustomTerms = async () => {
         if (!customLocationInput.trim()) return;
+        const requestedLocation = customLocationInput.trim();
+        const requestedCaveats = customCaveatsInput.trim();
         setGeneratingTerms(true);
         try {
-            const { httpsCallable } = await import('firebase/functions');
-            const { functions } = await import('../firebase');
-            const generateLegalTermsWithAI = httpsCallable(functions, 'generateLegalTermsWithAI');
-            const res = await generateLegalTermsWithAI({ location: customLocationInput });
-            const data = res.data as any;
+            let data: any;
+            try {
+                const generateLegalTermsWithAI = httpsCallable(functions, 'generateLegalTermsWithAI');
+                const res = await generateLegalTermsWithAI({
+                    location: requestedLocation,
+                    caveats: requestedCaveats,
+                    mode: 'create',
+                    companyName: tc.companyLegalName || settings.name,
+                });
+                data = res.data as any;
+            } catch (callableErr) {
+                console.warn('Callable legal generator failed, using built-in jurisdiction template:', callableErr);
+                data = { success: true, ...buildLocalLegalFallbackData(requestedLocation, requestedCaveats) };
+            }
 
             if (data && data.success) {
                 const sanitize = (str: string) => str.replace(/[^a-zA-Z0-9_]/g, '').toUpperCase();
@@ -4177,7 +3866,7 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
                     code += `_${sanitize(data.regionName)}`;
                 }
 
-                // Ensure uniqueness
+                // Ensure uniqueness for newly created region
                 const originalCode = code;
                 let suffix = 1;
                 const existingCodes = (tc.customJurisdictions || []).map((j: any) => j.code);
@@ -4191,59 +3880,283 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
                     code,
                     name,
                     country: data.countryCode,
-                    countryName: data.countryName
+                    countryName: data.countryName,
                 };
 
-                const clausesByCategory: Record<string, string[]> = {
-                    payment: [],
-                    scope: [],
-                    warranty: [],
-                    liability: [],
-                    general: [],
-                    jurisdiction: []
-                };
-
-                data.clauses.forEach((c: any) => {
-                    const cat = c.category;
-                    if (clausesByCategory[cat]) {
-                        clausesByCategory[cat].push(c.text);
-                    }
-                });
-
-                const newOverride: Record<string, any> = {};
-                Object.keys(clausesByCategory).forEach(cat => {
-                    newOverride[cat] = {
-                        enabled: true,
-                        customTerms: [],
-                        appendTerms: clausesByCategory[cat],
-                        removeTermIds: []
-                    };
-                });
-
+                const newOverride = buildOverrideFromClauses(data.clauses || []);
                 const updatedCustomJurisdictions = [...(tc.customJurisdictions || []), newJurisdiction];
                 const updatedOverrides = {
                     ...(tc.jurisdictionOverrides || {}),
-                    [code]: newOverride
+                    [code]: newOverride,
+                };
+                const existingMeta = tc.jurisdictionDocuments?.[code];
+                const nowIso = new Date().toISOString();
+                const initialClauses: TermItem[] = Object.entries(newOverride).flatMap(([cat, ov]) =>
+                    (ov.appendTerms || []).map((text, idx) => ({
+                        id: `appended-${cat}-${idx}`,
+                        category: cat as TermCategory,
+                        text,
+                    }))
+                );
+                let initialVersions = existingMeta?.versions || [];
+                if (saveHistoryOnNewRegion) {
+                    const snap = appendRegionVersionSnapshot(initialVersions, {
+                        regionCode: code,
+                        regionName: name,
+                        caveats: requestedCaveats,
+                        reviewStatus: 'pending_legal_review',
+                        source: data.source === 'fallback' ? 'fallback' : 'ai',
+                        note: 'Initial generation',
+                        clauses: initialClauses,
+                        overridesSnapshot: newOverride,
+                        savedAt: nowIso,
+                    });
+                    initialVersions = snap.versions;
+                }
+                const nextConfig: OrgTermsConfig = {
+                    ...tc,
+                    customJurisdictions: updatedCustomJurisdictions,
+                    jurisdictionOverrides: updatedOverrides,
+                    jurisdictionDocuments: {
+                        ...(tc.jurisdictionDocuments || {}),
+                        [code]: {
+                            code,
+                            name,
+                            country: data.countryCode,
+                            caveats: requestedCaveats,
+                            reviewStatus: 'pending_legal_review',
+                            disclaimerAcknowledged: existingMeta?.disclaimerAcknowledged ?? false,
+                            saveVersionHistory: saveHistoryOnNewRegion,
+                            versions: initialVersions,
+                            source: data.source === 'fallback' ? 'fallback' : 'ai',
+                            updatedAt: nowIso,
+                            qaHistory: existingMeta?.qaHistory || [],
+                        },
+                    },
                 };
 
-                updateTermsConfig({
-                    customJurisdictions: updatedCustomJurisdictions,
-                    jurisdictionOverrides: updatedOverrides
-                });
+                await persistTermsConfigImmediately(
+                    nextConfig,
+                    data.source === 'fallback'
+                        ? `Saved best-effort T&C template for ${name}. Have your legal team review for accuracy.`
+                        : `Saved AI-drafted T&C document for ${name}. Have your legal team review for accuracy.`
+                );
 
                 setCustomLocationInput('');
+                setCustomCaveatsInput('');
                 setSelectedJurisdiction(code);
                 setExpandedSection(null);
-                setShowPreview(false);
-                toast.success(`Generated T&C for ${name} successfully! Click save to persist.`);
+                setRegionViewMode('clauses');
             } else {
-                toast.error('AI did not return a valid response. Please try again.');
+                toast.error('Could not generate custom terms. Please try again.');
             }
-        } catch (err: any) {
-            console.error('Failed to generate terms with AI:', err);
-            toast.error(`Error: ${err.message || 'Failed to call Gemini.'}`);
         } finally {
             setGeneratingTerms(false);
+        }
+    };
+
+    const handleUpdateSelectedRegionWithCaveats = async () => {
+        if (!selectedJurisdiction) return;
+        const regionName = getRegionDisplayName(selectedJurisdiction);
+        const regionMeta = getRegionMeta(selectedJurisdiction);
+        const caveatsText = (regionMeta.caveats || '').trim();
+        const currentClauses = getPreviewTerms(selectedJurisdiction).map((t) => ({
+            category: t.category,
+            text: t.text,
+        }));
+
+        setUpdatingRegionTerms(true);
+        try {
+            let data: any;
+            try {
+                const generateLegalTermsWithAI = httpsCallable(functions, 'generateLegalTermsWithAI');
+                const res = await generateLegalTermsWithAI({
+                    location: regionName,
+                    caveats: caveatsText,
+                    existingClauses: currentClauses,
+                    mode: 'update',
+                    jurisdictionCode: selectedJurisdiction,
+                    companyName: tc.companyLegalName || settings.name,
+                });
+                data = res.data as any;
+            } catch (err) {
+                console.warn('Update region with AI failed, using built-in template:', err);
+                data = { success: true, ...buildLocalLegalFallbackData(regionName, caveatsText) };
+            }
+
+            if (data && data.success && Array.isArray(data.clauses)) {
+                const updatedSectionOverrides = buildOverrideFromClauses(data.clauses);
+                const isCustomCode = selectedJurisdiction.startsWith('CUSTOM_');
+                const existingOv = tc.jurisdictionOverrides?.[selectedJurisdiction] || {};
+                const mergedRegionOverrides: Record<string, TermSectionOverride> = {};
+
+                TERM_CATEGORIES.forEach((cat) => {
+                    const nextCatClauses = updatedSectionOverrides[cat.key]?.appendTerms || [];
+                    const prevCat = existingOv[cat.key as keyof typeof existingOv];
+                    if (isCustomCode) {
+                        mergedRegionOverrides[cat.key] = {
+                            enabled: prevCat?.enabled ?? true,
+                            customTerms: [],
+                            appendTerms: nextCatClauses,
+                            removeTermIds: [],
+                        };
+                    } else {
+                        // Built-in jurisdictions retain checkable statutory defaults and replace customTerms/appendTerms cleanly
+                        mergedRegionOverrides[cat.key] = {
+                            enabled: prevCat?.enabled ?? true,
+                            customTerms: nextCatClauses,
+                            appendTerms: [],
+                            removeTermIds: prevCat?.removeTermIds || [],
+                        };
+                    }
+                });
+
+                const nextOverridesMap = {
+                    ...(tc.jurisdictionOverrides || {}),
+                    [selectedJurisdiction]: mergedRegionOverrides,
+                };
+                const nowIso = new Date().toISOString();
+                let nextVersions = regionMeta.versions || [];
+                if (regionMeta.saveVersionHistory) {
+                    const tempResolved = resolveQuoteTerms({
+                        jurisdictionState: selectedJurisdiction,
+                        country: regionMeta.country,
+                        requiresDeposit: false,
+                        total: 1000,
+                        validDays: tc.defaultValidDays || 30,
+                        warrantyDays: tc.defaultWarrantyDays || 90,
+                        cancellationHours: tc.defaultCancellationHours || 24,
+                        disputeResolutionDays: tc.defaultDisputeResolutionDays || 30,
+                        companyName: tc.companyLegalName,
+                        orgTermsConfig: { ...tc, jurisdictionOverrides: nextOverridesMap },
+                    });
+                    const snap = appendRegionVersionSnapshot(nextVersions, {
+                        regionCode: selectedJurisdiction,
+                        regionName,
+                        caveats: caveatsText,
+                        reviewStatus: 'pending_legal_review',
+                        source: data.source === 'fallback' ? 'fallback' : 'ai',
+                        note: caveatsText ? 'Updated clauses with caveats' : 'Updated clauses',
+                        clauses: tempResolved,
+                        overridesSnapshot: mergedRegionOverrides,
+                        savedAt: nowIso,
+                    });
+                    nextVersions = snap.versions;
+                }
+
+                const nextConfig: OrgTermsConfig = {
+                    ...tc,
+                    jurisdictionOverrides: nextOverridesMap,
+                    jurisdictionDocuments: {
+                        ...(tc.jurisdictionDocuments || {}),
+                        [selectedJurisdiction]: {
+                            ...regionMeta,
+                            caveats: caveatsText,
+                            reviewStatus: 'pending_legal_review',
+                            versions: nextVersions,
+                            source: data.source === 'fallback' ? 'fallback' : 'ai',
+                            updatedAt: nowIso,
+                        },
+                    },
+                };
+
+                await persistTermsConfigImmediately(
+                    nextConfig,
+                    regionMeta.saveVersionHistory
+                        ? `Updated ${regionName} & saved dated version snapshot.`
+                        : `Updated & saved ${regionName} document with your caveats.`
+                );
+                setRegionViewMode('preview');
+            }
+        } finally {
+            setUpdatingRegionTerms(false);
+        }
+    };
+
+    const handleDeleteSavedRegion = async (codeToDelete: string) => {
+        const displayName = getRegionDisplayName(codeToDelete);
+        const nextCustom = (tc.customJurisdictions || []).filter((j: any) => j.code !== codeToDelete);
+        const nextOverrides = { ...(tc.jurisdictionOverrides || {}) };
+        delete nextOverrides[codeToDelete];
+        const nextDocs = { ...(tc.jurisdictionDocuments || {}) };
+        delete nextDocs[codeToDelete];
+
+        if (selectedJurisdiction === codeToDelete) {
+            setSelectedJurisdiction('');
+            setExpandedSection(null);
+            setRegionViewMode('clauses');
+        }
+
+        await persistTermsConfigImmediately(
+            {
+                ...tc,
+                customJurisdictions: nextCustom,
+                jurisdictionOverrides: nextOverrides,
+                jurisdictionDocuments: nextDocs,
+            },
+            `Removed saved region document for ${displayName}.`
+        );
+    };
+
+    const handleQueryRegionDocument = async (questionOverride?: string) => {
+        if (!selectedJurisdiction) return;
+        const question = (questionOverride ?? legalQuestionInput).trim();
+        if (!question) return;
+
+        const meta = getRegionMeta(selectedJurisdiction);
+        const clauses = getPreviewTerms(selectedJurisdiction).map((t) => ({
+            category: t.category,
+            text: t.text,
+        }));
+
+        setQueryingLegal(true);
+        try {
+            let answerData: any;
+            try {
+                const queryLegalTermsWithAI = httpsCallable(functions, 'queryLegalTermsWithAI');
+                const res = await queryLegalTermsWithAI({
+                    jurisdictionCode: selectedJurisdiction,
+                    jurisdictionName: meta.name,
+                    question,
+                    caveats: meta.caveats || '',
+                    clauses,
+                    history: meta.qaHistory || [],
+                });
+                answerData = res.data as any;
+            } catch (err) {
+                console.warn('queryLegalTermsWithAI failed, returning client guidance summary:', err);
+                answerData = {
+                    success: true,
+                    source: 'fallback',
+                    answer: `Reviewing ${meta.name} (${clauses.length} active clauses):\n\n• Question: "${question}"\n• Document basis: Your saved clauses govern payment/deposits, scope boundaries, workmanship warranties, liability limits, and local ${meta.name} statutory notices.${meta.caveats ? `\n• Saved caveats noted: "${meta.caveats}"` : ''}\n• Counsel check: Have your legal team confirm enforceability of custom exclusions, deposit caps, and statutory cancellation/cooling-off language in ${meta.name}.`,
+                };
+            }
+
+            const qaEntry: JurisdictionLegalQAItem = {
+                id: `qa_${Date.now()}`,
+                question,
+                answer: answerData?.answer || 'No explanation generated.',
+                createdAt: new Date().toISOString(),
+                source: answerData?.source === 'fallback' ? 'fallback' : 'ai',
+            };
+
+            const nextHistory = [...(meta.qaHistory || []), qaEntry].slice(-12);
+            const nextConfig: OrgTermsConfig = {
+                ...tc,
+                jurisdictionDocuments: {
+                    ...(tc.jurisdictionDocuments || {}),
+                    [selectedJurisdiction]: {
+                        ...meta,
+                        qaHistory: nextHistory,
+                        updatedAt: meta.updatedAt || new Date().toISOString(),
+                    },
+                },
+            };
+
+            setLegalQuestionInput('');
+            await persistTermsConfigImmediately(nextConfig);
+        } finally {
+            setQueryingLegal(false);
         }
     };
 
@@ -4272,7 +4185,7 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
         if (!code) return [];
         return generateSystemDefaultTerms({
             jurisdictionState: code,
-            country: getCountryForJurisdiction(code),
+            country: getCountryForJurisdiction(code, tc.customJurisdictions),
             requiresDeposit: false,
             total: 1000,
             validDays: tc.defaultValidDays || 30,
@@ -4287,7 +4200,7 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
         if (!code) return [];
         return resolveQuoteTerms({
             jurisdictionState: code,
-            country: getCountryForJurisdiction(code),
+            country: getCountryForJurisdiction(code, tc.customJurisdictions),
             requiresDeposit: false,
             total: 1000,
             validDays: tc.defaultValidDays || 30,
@@ -4309,208 +4222,521 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
     };
 
     return (
-        <div className="space-y-8">
-            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+        <div className="space-y-4">
+            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                 <div>
-                    <h4 className="font-semibold text-indigo-900 text-sm">Legal & Quote Terms</h4>
+                    <h4 className="font-semibold text-indigo-900 text-sm">Legal &amp; Quote Terms Configuration</h4>
                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                        Establish contractual protections. Configure legal disclosures, terms of service, and payment conditions. These terms are automatically appended to customer quotes and portal booking pages to ensure compliance.
+                        Configure global legal defaults, mandatory quote agreement checkbox behavior, and per-region legal documents with custom caveats and AI implication Q&amp;A. Terms are automatically appended to quotes and portal bookings.
                     </p>
                 </div>
             </div>
-            {/* Header */}
-            <div>
-                <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-                    <Shield className="w-5 h-5 text-indigo-600" />
-                    Legal & Terms Configuration
-                </h2>
-                <p className="text-sm text-gray-500 mt-1">
-                    Configure Terms & Conditions rule sets for each jurisdiction. System defaults provide comprehensive legal coverage — customize section-by-section as needed.
-                </p>
-            </div>
 
-            {/* ── SECTION A: Global Defaults ── */}
-            <div className="bg-gradient-to-br from-slate-50 to-indigo-50/30 border border-slate-200 rounded-xl p-6">
-                <h3 className="text-md font-bold text-slate-800 mb-4 flex items-center gap-2">
-                    <Package className="w-4 h-4 text-indigo-600" />
-                    Global Defaults
-                </h3>
-                <p className="text-xs text-slate-500 mb-5">These values are used in every quote's terms unless overridden at the jurisdiction level.</p>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Company Legal Name</label>
-                        <input
-                            type="text"
-                            value={tc.companyLegalName || ''}
-                            onChange={(e) => updateTermsConfig({ companyLegalName: e.target.value })}
-                            placeholder="e.g., ACME HVAC Services LLC"
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                        <p className="text-xs text-gray-400 mt-1">Used in liability clauses. Defaults to "Service Provider" if blank.</p>
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Arbitration Venue</label>
-                        <input
-                            type="text"
-                            value={tc.arbitrationVenue || ''}
-                            onChange={(e) => updateTermsConfig({ arbitrationVenue: e.target.value })}
-                            placeholder="e.g., Honolulu, Hawaii"
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                        <p className="text-xs text-gray-400 mt-1">Override dispute resolution venue. Defaults to the job's jurisdiction.</p>
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Warranty Period (days)</label>
-                        <input
-                            type="number"
-                            value={tc.defaultWarrantyDays || 90}
-                            onChange={(e) => updateTermsConfig({ defaultWarrantyDays: parseInt(e.target.value) || 90 })}
-                            min={0}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Quote Validity (days)</label>
-                        <input
-                            type="number"
-                            value={tc.defaultValidDays || 30}
-                            onChange={(e) => updateTermsConfig({ defaultValidDays: parseInt(e.target.value) || 30 })}
-                            min={1}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Cancellation Notice (hours)</label>
-                        <input
-                            type="number"
-                            value={tc.defaultCancellationHours || 24}
-                            onChange={(e) => updateTermsConfig({ defaultCancellationHours: parseInt(e.target.value) || 24 })}
-                            min={0}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Dispute Resolution Period (days)</label>
-                        <input
-                            type="number"
-                            value={tc.defaultDisputeResolutionDays || 30}
-                            onChange={(e) => updateTermsConfig({ defaultDisputeResolutionDays: parseInt(e.target.value) || 30 })}
-                            min={0}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                        />
-                    </div>
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex gap-3 shadow-xs">
+                <Shield className="w-5 h-5 text-amber-700 mt-0.5 flex-shrink-0" />
+                <div>
+                    <h4 className="font-bold text-amber-950 text-sm">Best-Effort Draft Disclaimer — Legal Team Review Required</h4>
+                    <p className="text-xs text-amber-900 mt-1 leading-relaxed">
+                        Terms &amp; Conditions generated or customized here (including AI-drafted clauses, company caveats adjustments, and legal implication Q&amp;A answers) are <strong>best-effort informational drafts</strong> prepared for convenience and do <strong>not</strong> constitute formal legal advice. Requirements vary by jurisdiction and license type — <strong>please have your legal team or qualified local attorney review each regional document for accuracy and enforceability</strong> before relying on it with customers.
+                    </p>
                 </div>
             </div>
 
-            {/* ── SECTION B: Jurisdiction Rule Sets ── */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <div className="bg-slate-50 px-6 py-4 border-b border-slate-200">
-                    <div className="flex items-center justify-between">
+            {/* ── SECTION A: Global Defaults & Customer Quote Checkbox ── */}
+            <SettingsSectionAccordion
+                id="legal-section-defaults"
+                title="1. Global Defaults & Quote Agreement Checkbox"
+                subtitle="Standard warranty, quote validity, cancellation notice, and mandatory customer checkbox default."
+                icon={<Package className="w-4 h-4" />}
+                summary={`Warranty ${tc.defaultWarrantyDays || 90}d · Checkbox ${tc.requireTermsAgreement !== false ? 'Required' : 'Optional'}`}
+                defaultOpen={true}
+            >
+                <div className="space-y-5">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                         <div>
-                            <h3 className="text-md font-bold text-slate-800 flex items-center gap-2">
-                                <MapPin className="w-4 h-4 text-indigo-600" />
-                                Jurisdiction Rule Sets
-                            </h3>
-                            <p className="text-xs text-slate-500 mt-1">
-                                Select a jurisdiction to customize its T&C sections. {countOverrides() > 0 && <span className="text-indigo-600 font-semibold">{countOverrides()} customized</span>}
-                            </p>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Company Legal Name</label>
+                            <input
+                                type="text"
+                                value={tc.companyLegalName || ''}
+                                onChange={(e) => updateTermsConfig({ companyLegalName: e.target.value })}
+                                placeholder="e.g., ACME HVAC Services LLC"
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
+                            <p className="text-xs text-gray-400 mt-1">Used in liability clauses. Defaults to "Service Provider" if blank.</p>
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Arbitration Venue</label>
+                            <input
+                                type="text"
+                                value={tc.arbitrationVenue || ''}
+                                onChange={(e) => updateTermsConfig({ arbitrationVenue: e.target.value })}
+                                placeholder="e.g., Honolulu, Hawaii"
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
+                            <p className="text-xs text-gray-400 mt-1">Override dispute resolution venue. Defaults to the job's jurisdiction.</p>
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Warranty Period (days)</label>
+                            <input
+                                type="number"
+                                value={tc.defaultWarrantyDays || 90}
+                                onChange={(e) => updateTermsConfig({ defaultWarrantyDays: parseInt(e.target.value) || 90 })}
+                                min={0}
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Quote Validity (days)</label>
+                            <input
+                                type="number"
+                                value={tc.defaultValidDays || 30}
+                                onChange={(e) => updateTermsConfig({ defaultValidDays: parseInt(e.target.value) || 30 })}
+                                min={1}
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Cancellation Notice (hours)</label>
+                            <input
+                                type="number"
+                                value={tc.defaultCancellationHours || 24}
+                                onChange={(e) => updateTermsConfig({ defaultCancellationHours: parseInt(e.target.value) || 24 })}
+                                min={0}
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Dispute Resolution Period (days)</label>
+                            <input
+                                type="number"
+                                value={tc.defaultDisputeResolutionDays || 30}
+                                onChange={(e) => updateTermsConfig({ defaultDisputeResolutionDays: parseInt(e.target.value) || 30 })}
+                                min={0}
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                            />
                         </div>
                     </div>
 
-                    {/* Jurisdiction Selector & AI generator */}
-                    <div className="mt-4 space-y-4">
-                        <div className="flex flex-col sm:flex-row gap-3">
-                            <select
-                                value={selectedJurisdiction}
-                                onChange={(e) => { setSelectedJurisdiction(e.target.value); setExpandedSection(null); setShowPreview(false); }}
-                                className="flex-1 max-w-md px-3 py-2.5 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white"
-                            >
-                                <option value="">— Select Jurisdiction —</option>
-                                <optgroup label="United States">
-                                    {ALL_JURISDICTIONS.filter(j => j.country === 'US' && !['PR','GU','VI'].includes(j.code)).map(j => (
-                                        <option key={j.code} value={j.code}>
-                                            {j.name} ({j.code}) {hasAnyOverrides(j.code) ? '⚙️' : ''}
-                                        </option>
-                                    ))}
-                                </optgroup>
-                                <optgroup label="US Territories">
-                                    {ALL_JURISDICTIONS.filter(j => ['PR','GU','VI'].includes(j.code)).map(j => (
-                                        <option key={j.code} value={j.code}>
-                                            {j.name} ({j.code}) {hasAnyOverrides(j.code) ? '⚙️' : ''}
-                                        </option>
-                                    ))}
-                                </optgroup>
-                                <optgroup label="International">
-                                    {ALL_JURISDICTIONS.filter(j => j.country !== 'US').map(j => (
-                                        <option key={j.code} value={j.code}>
-                                            {j.name} {hasAnyOverrides(j.code) ? '⚙️' : ''}
-                                        </option>
-                                    ))}
-                                </optgroup>
-                                {tc.customJurisdictions && tc.customJurisdictions.length > 0 && (
-                                    <optgroup label="Custom / AI Generated">
-                                        {tc.customJurisdictions.map((j: any) => (
+                    {/* Customer Terms & Services Checkbox Dropdown */}
+                    <div className="pt-4 border-t border-slate-200/80">
+                        <SettingsBooleanSelect
+                            id="legal-require-terms-checkbox"
+                            label="Require Customer Terms & Services Agreement Checkbox on Quotes"
+                            value={tc.requireTermsAgreement !== false}
+                            onChange={(val) => updateTermsConfig({ requireTermsAgreement: val })}
+                            trueLabel="Required — Customer must check agreement box before approving"
+                            falseLabel="Optional — Allow quote approval without agreement checkbox"
+                            trueDescription='Customers must check "I have read and agree to the terms and conditions" before signing/approving. Can still be overridden per quote.'
+                            falseDescription="Hides the mandatory agreement checkbox on customer quotes by default (per-quote override still available)."
+                        />
+                    </div>
+                </div>
+            </SettingsSectionAccordion>
+
+            {/* ── SECTION B: Jurisdiction Rule Sets ── */}
+            <SettingsSectionAccordion
+                id="legal-section-jurisdictions"
+                title="2. Regional Legal Documents, Caveats & AI Q&A"
+                subtitle="Save separate legal documents per region, tailor clauses with your caveats, and query how each document works."
+                icon={<MapPin className="w-4 h-4" />}
+                summary={configuredRegions.length > 0 ? `${configuredRegions.length} saved region${configuredRegions.length === 1 ? '' : 's'}` : 'Using system defaults'}
+                defaultOpen={true}
+            >
+                <div className="border border-slate-200 rounded-xl -mx-1">
+                    <div className="bg-slate-50 px-5 py-4 border-b border-slate-200 rounded-t-xl">
+                        {/* Saved Regional Documents Switcher */}
+                        {configuredRegions.length > 0 && (
+                            <div className="mb-4 pb-3 border-b border-slate-200/80">
+                                <div className="flex items-center justify-between mb-2">
+                                    <span className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                                        Saved Regional Legal Documents ({configuredRegions.length})
+                                    </span>
+                                    <span className="text-[11px] text-slate-500">Click any region to edit caveats, query implications, or update clauses</span>
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    {configuredRegions.map((code) => {
+                                        const meta = getRegionMeta(code);
+                                        const isActive = selectedJurisdiction === code;
+                                        const isReviewed = meta.reviewStatus === 'counsel_reviewed';
+                                        return (
+                                            <div
+                                                key={code}
+                                                className={`inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-xl border text-xs transition-colors ${
+                                                    isActive
+                                                        ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                                                        : 'bg-white border-slate-300 text-slate-800 hover:border-indigo-400'
+                                                }`}
+                                            >
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSelectedJurisdiction(code);
+                                                        setExpandedSection(null);
+                                                        setRegionViewMode('clauses');
+                                                    }}
+                                                    className="flex items-center gap-1.5 font-semibold"
+                                                >
+                                                    <span>{meta.name}</span>
+                                                    <span className={`font-mono text-[10px] ${isActive ? 'text-indigo-200' : 'text-slate-400'}`}>({code})</span>
+                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                                        isReviewed
+                                                            ? (isActive ? 'bg-emerald-500/30 text-white' : 'bg-emerald-50 text-emerald-700')
+                                                            : (isActive ? 'bg-amber-400/30 text-amber-100' : 'bg-amber-50 text-amber-700')
+                                                    }`}>
+                                                        {isReviewed ? 'Reviewed' : 'Needs Legal Review'}
+                                                    </span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={savingRegionDoc}
+                                                    onClick={() => handleDeleteSavedRegion(code)}
+                                                    className={`p-0.5 rounded-md transition-colors ${
+                                                        isActive
+                                                            ? 'text-indigo-200 hover:text-white hover:bg-indigo-500'
+                                                            : 'text-slate-400 hover:text-red-600 hover:bg-red-50'
+                                                    }`}
+                                                    title={`Remove saved document for ${meta.name}`}
+                                                >
+                                                    <X className="w-3.5 h-3.5" />
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Jurisdiction Selector & View Mode */}
+                        <div className="space-y-4">
+                            <div className="flex flex-col lg:flex-row lg:items-center gap-3">
+                                <select
+                                    value={selectedJurisdiction}
+                                    onChange={(e) => { setSelectedJurisdiction(e.target.value); setExpandedSection(null); setRegionViewMode('clauses'); }}
+                                    className="flex-1 max-w-md px-3 py-2.5 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white"
+                                >
+                                    <option value="">— Select Jurisdiction —</option>
+                                    <optgroup label="United States">
+                                        {ALL_JURISDICTIONS.filter(j => j.country === 'US' && !['PR','GU','VI'].includes(j.code)).map(j => (
                                             <option key={j.code} value={j.code}>
                                                 {j.name} ({j.code}) {hasAnyOverrides(j.code) ? '⚙️' : ''}
                                             </option>
                                         ))}
                                     </optgroup>
-                                )}
-                            </select>
-
-                            {selectedJurisdiction && (
-                                <button
-                                    onClick={() => setShowPreview(!showPreview)}
-                                    className={`px-4 py-2.5 rounded-lg text-sm font-medium transition-colors ${showPreview ? 'bg-indigo-600 text-white' : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'}`}
-                                >
-                                    {showPreview ? '✕ Close Preview' : '👁 Preview Terms'}
-                                </button>
-                            )}
-                        </div>
-
-                        {/* AI Generator Control */}
-                        <div className="p-4 bg-indigo-50/50 border border-indigo-100 rounded-lg max-w-2xl">
-                            <label className="block text-xs font-bold text-indigo-700 uppercase tracking-wide mb-1 flex items-center gap-1">
-                                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                                Generate T&C for custom country or region with AI
-                            </label>
-                            <div className="flex gap-2">
-                                <input
-                                    type="text"
-                                    placeholder="e.g. Ontario, Canada or United Kingdom"
-                                    value={customLocationInput}
-                                    onChange={(e) => setCustomLocationInput(e.target.value)}
-                                    className="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white"
-                                />
-                                <button
-                                    onClick={handleGenerateCustomTerms}
-                                    disabled={generatingTerms || !customLocationInput.trim()}
-                                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap"
-                                >
-                                    {generatingTerms ? (
-                                        <>
-                                            <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                                            Generating...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <Sparkles className="w-4 h-4" />
-                                            Generate
-                                        </>
+                                    <optgroup label="US Territories">
+                                        {ALL_JURISDICTIONS.filter(j => ['PR','GU','VI'].includes(j.code)).map(j => (
+                                            <option key={j.code} value={j.code}>
+                                                {j.name} ({j.code}) {hasAnyOverrides(j.code) ? '⚙️' : ''}
+                                            </option>
+                                        ))}
+                                    </optgroup>
+                                    <optgroup label="International">
+                                        {ALL_JURISDICTIONS.filter(j => j.country !== 'US').map(j => (
+                                            <option key={j.code} value={j.code}>
+                                                {j.name} {hasAnyOverrides(j.code) ? '⚙️' : ''}
+                                            </option>
+                                        ))}
+                                    </optgroup>
+                                    {tc.customJurisdictions && tc.customJurisdictions.length > 0 && (
+                                        <optgroup label="Custom / AI Generated">
+                                            {tc.customJurisdictions.map((j: any) => (
+                                                <option key={j.code} value={j.code}>
+                                                    {j.name} ({j.code}) {hasAnyOverrides(j.code) ? '⚙️' : ''}
+                                                </option>
+                                            ))}
+                                        </optgroup>
                                     )}
-                                </button>
+                                </select>
+
+                                {selectedJurisdiction && (() => {
+                                    const verCount = (getRegionMeta(selectedJurisdiction).versions || []).length;
+                                    return (
+                                        <div className="inline-flex flex-wrap rounded-lg border border-slate-300 bg-white p-0.5 self-start">
+                                            <button
+                                                type="button"
+                                                onClick={() => setRegionViewMode('clauses')}
+                                                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                                                    regionViewMode === 'clauses' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                                                }`}
+                                            >
+                                                Clauses &amp; Caveats
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setRegionViewMode('qa')}
+                                                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors flex items-center gap-1 ${
+                                                    regionViewMode === 'qa' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                                                }`}
+                                            >
+                                                <MessageSquare className="w-3.5 h-3.5" /> Query Implications
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setRegionViewMode('versions')}
+                                                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors flex items-center gap-1 ${
+                                                    regionViewMode === 'versions' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                                                }`}
+                                            >
+                                                <History className="w-3.5 h-3.5" /> Versions ({verCount})
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setRegionViewMode('preview')}
+                                                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                                                    regionViewMode === 'preview' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                                                }`}
+                                            >
+                                                Full Preview
+                                            </button>
+                                        </div>
+                                    );
+                                })()}
                             </div>
-                            <p className="text-[11px] text-slate-500 mt-1">
-                                Gemini AI will write custom local clauses for Payment, Scope, Warranty, Liability, General, and local Jurisdiction-Specific notices.
-                            </p>
+
+                            {/* New Custom Country / Region Generator with Caveats */}
+                            <div className="p-4 bg-indigo-50/50 border border-indigo-100 rounded-xl space-y-2.5 max-w-3xl">
+                                <label className="block text-xs font-bold text-indigo-700 uppercase tracking-wide flex items-center gap-1">
+                                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                                    Generate &amp; Save New Country / Region Legal Document
+                                </label>
+                                <div className="flex flex-col sm:flex-row gap-2">
+                                    <input
+                                        type="text"
+                                        placeholder="Country, state, or region (e.g., France, Ontario Canada, United Kingdom)"
+                                        value={customLocationInput}
+                                        onChange={(e) => setCustomLocationInput(e.target.value)}
+                                        className="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={handleGenerateCustomTerms}
+                                        disabled={generatingTerms || !customLocationInput.trim()}
+                                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                    >
+                                        {generatingTerms ? (
+                                            <>
+                                                <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                                                Generating...
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Sparkles className="w-4 h-4" />
+                                                Generate &amp; Save Region
+                                            </>
+                                        )}
+                                    </button>
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-semibold text-indigo-900 mb-1">
+                                        Company Caveats &amp; Legalese Instructions for This Region (Optional)
+                                    </label>
+                                    <textarea
+                                        rows={2}
+                                        value={customCaveatsInput}
+                                        onChange={(e) => setCustomCaveatsInput(e.target.value)}
+                                        placeholder="Type any rules you want reflected in the legalese (e.g., Require 50% deposit on special parts; 60-day workmanship warranty; exclude pre-existing mold or slab leaks; disputes resolved in Paris)..."
+                                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white resize-y"
+                                    />
+                                </div>
+                                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                                    <input
+                                        type="checkbox"
+                                        checked={saveHistoryOnNewRegion}
+                                        onChange={(e) => setSaveHistoryOnNewRegion(e.target.checked)}
+                                        className="h-4 w-4 text-indigo-600 rounded border-gray-300"
+                                    />
+                                    <span>
+                                        Save dated &amp; time-stamped <strong>Version History</strong> for this region when generating or updating
+                                    </span>
+                                </label>
+                                <p className="text-[11px] text-slate-600">
+                                    Saves as its own per-region document with Payment, Scope, Warranty, Liability, General, and Jurisdiction clauses. <strong>Best-effort draft only — have your legal team review for accuracy.</strong>
+                                </p>
+                            </div>
                         </div>
                     </div>
-                </div>
 
-                {/* Section Accordion — shown when a jurisdiction is selected */}
-                {selectedJurisdiction && !showPreview && (
+                {/* Selected Region Document Controls Bar */}
+                {selectedJurisdiction && (() => {
+                    const meta = getRegionMeta(selectedJurisdiction);
+                    return (
+                        <div className="bg-white px-5 py-4 border-b border-slate-200 space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <h5 className="text-sm font-bold text-slate-900">
+                                            {meta.name} <span className="font-mono text-xs text-slate-400">({selectedJurisdiction})</span>
+                                        </h5>
+                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                            meta.reviewStatus === 'counsel_reviewed'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : 'bg-amber-100 text-amber-800'
+                                        }`}>
+                                            {meta.reviewStatus === 'counsel_reviewed' ? 'Counsel Reviewed' : 'Best-Effort Draft — Legal Review Needed'}
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500 mt-0.5">
+                                        {meta.updatedAt ? `Last saved: ${new Date(meta.updatedAt).toLocaleString()}` : 'Not saved per-region yet — click Save Region Doc to store caveats & status'}
+                                    </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={exportingFormat === 'docx'}
+                                        onClick={() => handleExportRegionWord(selectedJurisdiction)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-blue-50 border border-blue-200 text-blue-800 text-xs font-semibold rounded-lg disabled:opacity-50"
+                                        title="Download editable Microsoft Word (.docx) document"
+                                    >
+                                        <FileText className="w-3.5 h-3.5" />
+                                        {exportingFormat === 'docx' ? 'Exporting...' : 'Export Word (.docx)'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={exportingFormat === 'pdf'}
+                                        onClick={() => handleExportRegionPDF(selectedJurisdiction)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold rounded-lg disabled:opacity-50"
+                                        title="Download non-editable Adobe PDF (.pdf) document"
+                                    >
+                                        <Download className="w-3.5 h-3.5" />
+                                        {exportingFormat === 'pdf' ? 'Exporting...' : 'Export PDF (Adobe)'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleCopyRegionPlainText(selectedJurisdiction)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg"
+                                        title="Copy full text to clipboard for email"
+                                    >
+                                        <Copy className="w-3.5 h-3.5" />
+                                        Copy Text
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleEmailRegionDocument(selectedJurisdiction)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold rounded-lg"
+                                        title="Open email draft to share this region document"
+                                    >
+                                        <Mail className="w-3.5 h-3.5" />
+                                        Email Draft
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={savingRegionDoc}
+                                        onClick={() => handleSaveRegionWithOptionalSnapshot(false)}
+                                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                                    >
+                                        <Save className="w-3.5 h-3.5" />
+                                        {savingRegionDoc ? 'Saving...' : 'Save Region Doc'}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {regionViewMode === 'clauses' && (
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <label className="text-xs font-bold text-slate-700">
+                                                Custom Caveats &amp; Legalese Preferences ({meta.name})
+                                            </label>
+                                            <button
+                                                type="button"
+                                                disabled={updatingRegionTerms}
+                                                onClick={handleUpdateSelectedRegionWithCaveats}
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                                            >
+                                                {updatingRegionTerms ? (
+                                                    <>
+                                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                        Updating...
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <Sparkles className="w-3.5 h-3.5" />
+                                                        Update Clauses with Caveats
+                                                    </>
+                                                )}
+                                            </button>
+                                        </div>
+                                        <textarea
+                                            rows={3}
+                                            value={meta.caveats || ''}
+                                            onChange={(e) => updateSelectedRegionMeta({ caveats: e.target.value })}
+                                            placeholder={`Add specific rules for ${meta.name} (e.g., deposits, warranty limits, excluded conditions, dispute venue)...`}
+                                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-indigo-500 resize-y"
+                                        />
+                                        <p className="text-[11px] text-slate-500">
+                                            Saved independently for {meta.name}. Click <strong>Update Clauses with Caveats</strong> to rewrite or add clauses for this region.
+                                        </p>
+                                    </div>
+
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                                        <SettingsSelectRow
+                                            id="legal-region-review-status"
+                                            label="Legal Counsel Review Status (This Region)"
+                                            value={meta.reviewStatus || 'pending_legal_review'}
+                                            onChange={(val) => updateSelectedRegionMeta({ reviewStatus: val as 'pending_legal_review' | 'counsel_reviewed' }, true)}
+                                            options={[
+                                                {
+                                                    value: 'pending_legal_review',
+                                                    label: 'Best-Effort Draft — Pending Legal Team Review',
+                                                    description: 'Reminder that these clauses still need formal legal counsel sign-off for this region.',
+                                                },
+                                                {
+                                                    value: 'counsel_reviewed',
+                                                    label: 'Reviewed & Approved by Our Legal Counsel',
+                                                    description: 'Mark this region once your legal team has verified accuracy and compliance.',
+                                                },
+                                            ]}
+                                        />
+                                        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                                            <input
+                                                type="checkbox"
+                                                checked={Boolean(meta.disclaimerAcknowledged)}
+                                                onChange={(e) => updateSelectedRegionMeta({ disclaimerAcknowledged: e.target.checked }, true)}
+                                                className="mt-0.5 h-4 w-4 text-indigo-600 rounded border-gray-300"
+                                            />
+                                            <span>
+                                                We acknowledge this document is a <strong>best-effort draft</strong> and should be reviewed by our legal team for accuracy in {meta.name}.
+                                            </span>
+                                        </label>
+
+                                        <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                                            <SettingsBooleanSelect
+                                                id="legal-region-save-version-history"
+                                                label={`Save Version History (${meta.name})`}
+                                                value={Boolean(meta.saveVersionHistory)}
+                                                onChange={(val) => updateSelectedRegionMeta({ saveVersionHistory: val }, true, val ? `Version history enabled for ${meta.name} (saved by date & time).` : `Version history paused for ${meta.name}.`)}
+                                                trueLabel="Enabled — Auto-save dated & time-stamped versions per region"
+                                                falseLabel="Disabled — Save latest regional draft only"
+                                                trueDescription="Records a date-and-time version snapshot whenever you update or save this region."
+                                                falseDescription="Updates the active document directly without adding automatic snapshots."
+                                            />
+                                            <div className="flex items-center gap-2 pt-1">
+                                                <input
+                                                    type="text"
+                                                    value={versionNoteInput}
+                                                    onChange={(e) => setVersionNoteInput(e.target.value)}
+                                                    placeholder="Optional version note (e.g., Pre-counsel draft)..."
+                                                    className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    disabled={savingRegionDoc}
+                                                    onClick={() => handleSaveRegionWithOptionalSnapshot(true)}
+                                                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap disabled:opacity-50"
+                                                >
+                                                    <History className="w-3.5 h-3.5" /> Save Dated Version
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    );
+                })()}
+
+                {/* Section Accordion — shown when a jurisdiction is selected in clauses mode */}
+                {selectedJurisdiction && regionViewMode === 'clauses' && (
                     <div className="divide-y divide-slate-200">
                         {TERM_CATEGORIES.map(cat => {
                             const isExpanded = expandedSection === cat.key;
@@ -4538,47 +4764,28 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
                                     {/* Expanded Panel */}
                                     {isExpanded && (
                                         <div className="px-6 pb-6 space-y-4">
-                                            {/* Enable/Disable Toggle */}
-                                            <div className="flex items-center justify-between p-3 bg-slate-100 rounded-lg">
-                                                <span className="text-sm font-medium text-slate-700">Include this section in quotes</span>
-                                                <button
-                                                    onClick={() => {
-                                                        if (isDisabled) {
-                                                            // Re-enable: remove the override or set enabled=true
-                                                            setOverride(selectedJurisdiction, cat.key, undefined);
-                                                        } else {
-                                                            setOverride(selectedJurisdiction, cat.key, { enabled: false });
-                                                        }
-                                                    }}
-                                                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${!isDisabled ? 'bg-emerald-500' : 'bg-gray-300'}`}
-                                                >
-                                                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${!isDisabled ? 'translate-x-6' : 'translate-x-1'}`} />
-                                                </button>
-                                            </div>
+                                            <SettingsSelectRow
+                                                id={`legal-section-mode-${cat.key}`}
+                                                label="Section Rule Behavior"
+                                                value={isDisabled ? 'disabled' : isCustomized ? 'custom' : 'default'}
+                                                onChange={(val) => {
+                                                    if (val === 'disabled') {
+                                                        setOverride(selectedJurisdiction, cat.key, { enabled: false });
+                                                    } else if (val === 'default') {
+                                                        setOverride(selectedJurisdiction, cat.key, undefined);
+                                                    } else if (!isCustomized || isDisabled) {
+                                                        setOverride(selectedJurisdiction, cat.key, { enabled: true, appendTerms: override?.appendTerms || [] });
+                                                    }
+                                                }}
+                                                options={[
+                                                    { value: 'default', label: 'Use System Defaults — Standard legal baseline clauses', description: 'Automatically applies legally researched default terms for this jurisdiction.' },
+                                                    { value: 'custom', label: 'Customize Clauses — Uncheck defaults or append custom clauses', description: 'Choose which default clauses apply and append custom clauses below.' },
+                                                    { value: 'disabled', label: 'Disabled — Omit this section from quotes', description: 'Hides this entire terms section when generating quotes in this jurisdiction.' },
+                                                ]}
+                                            />
 
                                             {!isDisabled && (
                                                 <>
-                                                    {/* Mode Selection */}
-                                                    <div className="flex gap-3">
-                                                        <button
-                                                            onClick={() => setOverride(selectedJurisdiction, cat.key, undefined)}
-                                                            className={`flex-1 p-3 rounded-lg border-2 text-sm font-medium transition-all ${!isCustomized ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'}`}
-                                                        >
-                                                            <div className="font-bold">📋 Use System Defaults</div>
-                                                            <div className="text-xs mt-1 opacity-70">Legally-researched baseline terms</div>
-                                                        </button>
-                                                        <button
-                                                            onClick={() => {
-                                                                if (!isCustomized) {
-                                                                    setOverride(selectedJurisdiction, cat.key, { enabled: true, appendTerms: [] });
-                                                                }
-                                                            }}
-                                                            className={`flex-1 p-3 rounded-lg border-2 text-sm font-medium transition-all ${isCustomized && !isDisabled ? 'border-amber-500 bg-amber-50 text-amber-700' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'}`}
-                                                        >
-                                                            <div className="font-bold">✏️ Customize</div>
-                                                            <div className="text-xs mt-1 opacity-70">Modify, append, or replace terms</div>
-                                                        </button>
-                                                    </div>
 
                                                     {/* Default Terms Display */}
                                                     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -4688,17 +4895,247 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
                     </div>
                 )}
 
-                {/* Live Preview */}
-                {selectedJurisdiction && showPreview && (
-                    <div className="p-6">
-                        <div className="flex items-center gap-2 mb-4">
-                            <Info className="w-4 h-4 text-indigo-600" />
-                            <span className="text-sm font-bold text-slate-800">
-                                Preview: Terms for {ALL_JURISDICTIONS.find(j => j.code === selectedJurisdiction)?.name || selectedJurisdiction}
-                            </span>
-                            {hasAnyOverrides(selectedJurisdiction) && (
-                                <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-bold rounded-full">CUSTOMIZED</span>
+                {/* Interactive Query & Legal Implications Mode */}
+                {selectedJurisdiction && regionViewMode === 'qa' && (() => {
+                    const meta = getRegionMeta(selectedJurisdiction);
+                    const suggestedQuestions = [
+                        `How are payment, deposits, and cancellation rules written for ${meta.name}?`,
+                        `What are the practical implications of our liability & warranty clauses in ${meta.name}?`,
+                        `Are there gaps or statutory rules in ${meta.name} our legal team should verify?`,
+                        `How do our custom caveats affect customer obligations in ${meta.name}?`,
+                    ];
+                    return (
+                        <div className="p-6 space-y-4 bg-white rounded-b-xl">
+                            <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+                                <strong>Best-Effort Guidance Only:</strong> Answers below explain how your saved <strong>{meta.name}</strong> clauses are currently written and common implications, but are <strong>not legal advice</strong>. Have your legal team verify any questions before enforcing them.
+                            </div>
+
+                            <div className="space-y-2">
+                                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide">
+                                    Ask About How {meta.name} Terms Are Written &amp; Implications
+                                </label>
+                                <div className="flex flex-col sm:flex-row gap-2">
+                                    <input
+                                        type="text"
+                                        value={legalQuestionInput}
+                                        onChange={(e) => setLegalQuestionInput(e.target.value)}
+                                        placeholder={`Ask any question about ${meta.name} terms, caveats, risks, or legal implications...`}
+                                        className="flex-1 px-3.5 py-2.5 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter' && !queryingLegal && legalQuestionInput.trim()) {
+                                                e.preventDefault();
+                                                void handleQueryRegionDocument();
+                                            }
+                                        }}
+                                    />
+                                    <button
+                                        type="button"
+                                        disabled={queryingLegal || !legalQuestionInput.trim()}
+                                        onClick={() => handleQueryRegionDocument()}
+                                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                    >
+                                        {queryingLegal ? (
+                                            <><Loader2 className="w-4 h-4 animate-spin" /> Analyzing...</>
+                                        ) : (
+                                            <><MessageSquare className="w-4 h-4" /> Ask AI</>
+                                        )}
+                                    </button>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                    {suggestedQuestions.map((sq, idx) => (
+                                        <button
+                                            key={idx}
+                                            type="button"
+                                            disabled={queryingLegal}
+                                            onClick={() => void handleQueryRegionDocument(sq)}
+                                            className="px-2.5 py-1 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-medium text-indigo-800 transition-colors text-left"
+                                        >
+                                            {sq}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="space-y-3 pt-2">
+                                {(meta.qaHistory || []).length === 0 ? (
+                                    <div className="p-6 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl text-xs text-slate-500">
+                                        Ask a question above or click a quick prompt to review how your <strong>{meta.name}</strong> legal document works and what to flag for legal review.
+                                    </div>
+                                ) : (
+                                    [...(meta.qaHistory || [])].reverse().map((qa) => (
+                                        <div key={qa.id} className="border border-slate-200 rounded-xl overflow-hidden">
+                                            <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                                                <p className="text-xs font-bold text-slate-800">Q: {qa.question}</p>
+                                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 shrink-0">
+                                                    {qa.source === 'fallback' ? 'Built-in Analysis' : 'AI Analysis'}
+                                                </span>
+                                            </div>
+                                            <div className="p-4 text-xs text-slate-700 whitespace-pre-line leading-relaxed bg-white">
+                                                {qa.answer}
+                                            </div>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+                    );
+                })()}
+
+                {/* Per-Region Version History Mode */}
+                {selectedJurisdiction && regionViewMode === 'versions' && (() => {
+                    const meta = getRegionMeta(selectedJurisdiction);
+                    const versions = meta.versions || [];
+                    return (
+                        <div className="p-6 space-y-4 bg-white rounded-b-xl">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <h6 className="text-sm font-bold text-slate-900">
+                                        Saved Version History — {meta.name}
+                                    </h6>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Versions are stored per region with exact date and time. Export any version as editable Word (.docx) or non-editable Adobe PDF (.pdf), or restore it anytime.
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="text"
+                                        value={versionNoteInput}
+                                        onChange={(e) => setVersionNoteInput(e.target.value)}
+                                        placeholder="Optional note for snapshot..."
+                                        className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500"
+                                    />
+                                    <button
+                                        type="button"
+                                        disabled={savingRegionDoc}
+                                        onClick={() => handleSaveRegionWithOptionalSnapshot(true)}
+                                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                                    >
+                                        <History className="w-3.5 h-3.5" /> Save Version Now
+                                    </button>
+                                </div>
+                            </div>
+
+                            {versions.length === 0 ? (
+                                <div className="p-8 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl space-y-2">
+                                    <History className="w-8 h-8 text-slate-300 mx-auto" />
+                                    <p className="text-sm font-medium text-slate-700">No version snapshots saved for {meta.name} yet</p>
+                                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                                        Enable <strong>Save Version History</strong> in Clauses &amp; Caveats or click <strong>Save Version Now</strong> above to store dated and time-stamped revisions.
+                                    </p>
+                                </div>
+                            ) : (
+                                <div className="space-y-2.5">
+                                    {versions.map((ver) => (
+                                        <div key={ver.id} className="p-4 border border-slate-200 rounded-xl bg-slate-50/50 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                            <div className="space-y-1 min-w-0">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 font-mono text-xs font-bold">
+                                                        v{ver.versionNumber}
+                                                    </span>
+                                                    <span className="text-xs font-semibold text-slate-800">
+                                                        {new Date(ver.savedAt).toLocaleString()}
+                                                    </span>
+                                                    <span className="text-[11px] text-slate-500">
+                                                        • {ver.clauses.length} clauses ({ver.source || 'manual'})
+                                                    </span>
+                                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                                        ver.reviewStatus === 'counsel_reviewed'
+                                                            ? 'bg-emerald-100 text-emerald-700'
+                                                            : 'bg-amber-100 text-amber-700'
+                                                    }`}>
+                                                        {ver.reviewStatus === 'counsel_reviewed' ? 'Counsel Reviewed' : 'Pending Review'}
+                                                    </span>
+                                                </div>
+                                                {ver.note && (
+                                                    <p className="text-xs text-slate-700 font-medium">Note: {ver.note}</p>
+                                                )}
+                                                {ver.caveats && (
+                                                    <p className="text-[11px] text-slate-500 truncate">Caveats: {ver.caveats}</p>
+                                                )}
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleExportRegionWord(selectedJurisdiction, ver)}
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold rounded-lg"
+                                                    title="Export this version as editable Word (.docx)"
+                                                >
+                                                    <FileText className="w-3 h-3" /> Word
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleExportRegionPDF(selectedJurisdiction, ver)}
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold rounded-lg"
+                                                    title="Export this version as non-editable Adobe PDF"
+                                                >
+                                                    <Download className="w-3 h-3" /> PDF
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={savingRegionDoc}
+                                                    onClick={() => handleRestoreRegionVersion(ver)}
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold rounded-lg disabled:opacity-50"
+                                                    title="Restore this version as active document"
+                                                >
+                                                    <RotateCcw className="w-3 h-3" /> Restore
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={savingRegionDoc}
+                                                    onClick={() => handleDeleteRegionVersion(ver.id)}
+                                                    className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
+                                                    title="Delete this version snapshot"
+                                                >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
                             )}
+                        </div>
+                    );
+                })()}
+
+                {/* Live Preview */}
+                {selectedJurisdiction && regionViewMode === 'preview' && (
+                    <div className="p-6 rounded-b-xl">
+                        <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+                            <div className="flex items-center gap-2">
+                                <Info className="w-4 h-4 text-indigo-600" />
+                                <span className="text-sm font-bold text-slate-800">
+                                    Preview: Terms for {getRegionDisplayName(selectedJurisdiction)}
+                                </span>
+                                {hasAnyOverrides(selectedJurisdiction) && (
+                                    <span className="px-2 py-0.5 bg-amber-100 text-amber-700 text-[10px] font-bold rounded-full">CUSTOMIZED</span>
+                                )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => handleExportRegionWord(selectedJurisdiction)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold rounded-lg"
+                                >
+                                    <FileText className="w-3 h-3" /> Export Word (.docx)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleExportRegionPDF(selectedJurisdiction)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold rounded-lg"
+                                >
+                                    <Download className="w-3 h-3" /> Export PDF
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleEmailRegionDocument(selectedJurisdiction)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-semibold rounded-lg"
+                                >
+                                    <Mail className="w-3 h-3" /> Email Draft
+                                </button>
+                                <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                                    Best-effort draft — verify with your legal team
+                                </span>
+                            </div>
                         </div>
                         <div className="bg-white border border-slate-200 rounded-lg max-h-[500px] overflow-y-auto">
                             {(() => {
@@ -4737,21 +5174,24 @@ const LegalTermsTab: React.FC<LegalTermsTabProps> = ({ settings, setSettings, se
                     </div>
                 )}
             </div>
+            </SettingsSectionAccordion>
 
             {/* Info Banner */}
-            <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 flex items-start gap-3">
-                <Info className="w-5 h-5 text-blue-600 mt-0.5 flex-shrink-0" />
-                <div className="text-sm text-blue-800">
-                    <p className="font-semibold mb-1">How Rule Sets Work</p>
-                    <ul className="list-disc list-inside text-xs space-y-0.5 text-blue-700">
-                        <li><strong>No overrides</strong> — system defaults apply (zero configuration needed)</li>
-                        <li><strong>Uncheck a term</strong> — removes that specific clause from quotes in this jurisdiction</li>
-                        <li><strong>Add custom clauses</strong> — your clauses appear after the system defaults</li>
-                        <li><strong>Disable a section</strong> — hides the entire section (e.g., hide warranty)</li>
-                        <li><strong>Reset</strong> — clears all overrides and reverts to system defaults</li>
-                    </ul>
-                </div>
-            </div>
+            <SettingsSectionAccordion
+                id="legal-section-howto"
+                title="3. How Jurisdiction Rule Sets Work"
+                subtitle="Quick reference for overrides, custom clauses, and resetting defaults."
+                icon={<Info className="w-4 h-4" />}
+                defaultOpen={false}
+            >
+                <ul className="list-disc list-inside text-xs space-y-1 text-slate-700">
+                    <li><strong>No overrides</strong> — system defaults apply (zero configuration needed)</li>
+                    <li><strong>Uncheck a term</strong> — removes that specific clause from quotes in this jurisdiction</li>
+                    <li><strong>Add custom clauses</strong> — your clauses appear after the system defaults</li>
+                    <li><strong>Disable a section</strong> — hides the entire section (e.g., hide warranty)</li>
+                    <li><strong>Reset</strong> — clears all overrides and reverts to system defaults</li>
+                </ul>
+            </SettingsSectionAccordion>
         </div>
     );
 };

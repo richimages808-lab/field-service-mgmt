@@ -9,7 +9,7 @@ if (!admin.apps.length) admin.initializeApp({ projectId: "workflow-unit-test" })
 
 const { computePartsStatus } = require("../lib/workflow/partsReadiness");
 const { computeReadiness, jobNeedsParts } = require("../lib/workflow/jobReadiness");
-const { resolveWorkflow } = require("../lib/workflow/orgWorkflow");
+const { resolveWorkflow, resolveAutomationSettings } = require("../lib/workflow/orgWorkflow");
 const { zonedTimeToUtc, findBestAssignment, localDateKey } = require("../lib/workflow/autoSchedule");
 
 const TZ = "Pacific/Honolulu"; // UTC-10, no DST
@@ -117,4 +117,35 @@ test("auto-schedule: same-day slots start at least 2h out", () => {
     const job = { id: "J", estimated_duration: 60 };
     const pick = findBestAssignment(job, [tech("A")], [], TZ, NOW);
     assert.ok(pick.startMs >= NOW + 2 * 3600000);
+});
+
+// ───────────── separated per-pillar automation modes ─────────────
+test("automation: separates quotes, jobs, scheduling, and followUps independently", () => {
+    const separated = resolveAutomationSettings({
+        automation: {
+            quotes: "auto",
+            jobs: "manual",
+            scheduling: "partial",
+            followUps: "manual",
+            partialSchedulingStyle: "customer_picks",
+        },
+        autoApproveScheduling: false,
+    });
+    assert.equal(separated.quotes, "auto");
+    assert.equal(separated.jobs, "manual");
+    assert.equal(separated.scheduling, "partial");
+    assert.equal(separated.followUps, "manual");
+
+    const wf = resolveWorkflow({
+        automation: { scheduling: "partial", partialSchedulingStyle: "ai_proposes" },
+    });
+    assert.equal(wf.schedulingMode, "auto"); // triggers proposal slot; confirmed pending under partial
+
+    const legacyPartialQuotes = resolveAutomationSettings({
+        autoQuoteEnabled: true,
+        autoApproveScheduling: false,
+    });
+    assert.equal(legacyPartialQuotes.quotes, "partial");
+    assert.equal(legacyPartialQuotes.jobs, "partial");
+    assert.equal(legacyPartialQuotes.scheduling, "manual");
 });

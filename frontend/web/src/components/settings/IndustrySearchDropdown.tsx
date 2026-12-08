@@ -20,20 +20,24 @@ import {
     Palette,
     Sun,
     Key,
-    ShieldAlert
+    ShieldAlert,
+    X,
+    Trash2
 } from 'lucide-react';
 import {
     IndustrySector,
     IndustrySpecialty,
     BUILTIN_INDUSTRY_CATALOG,
     getMergedIndustryCatalog,
-    saveCustomSpecialtyToGlobalCatalog
+    saveCustomSpecialtyToGlobalCatalog,
+    deleteCustomSpecialtyFromGlobalCatalog
 } from '../../lib/industryCatalog';
 
 interface IndustrySearchDropdownProps {
     selectedSectorName?: string;
     selectedSpecialtyName?: string;
     onSelect: (sector: IndustrySector, specialty: IndustrySpecialty, isCustom?: boolean) => void;
+    onClear?: () => void;
     orgId?: string;
 }
 
@@ -41,6 +45,7 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
     selectedSectorName,
     selectedSpecialtyName,
     onSelect,
+    onClear,
     orgId
 }) => {
     const [catalog, setCatalog] = useState<IndustrySector[]>(BUILTIN_INDUSTRY_CATALOG);
@@ -122,17 +127,37 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
         setSearchQuery('');
     };
 
-    const handleCreateCustom = () => {
+    const findBestSectorForCustomType = (queryText: string): IndustrySector => {
+        const lower = queryText.toLowerCase();
+        const tokens = lower.split(/\s+/).filter(t => t.length >= 3);
+
+        for (const sector of catalog) {
+            if (sector.name.toLowerCase().includes(lower)) return sector;
+            for (const sp of sector.specialties) {
+                if (
+                    sp.name.toLowerCase().includes(lower) ||
+                    sp.keywords.some(k => lower.includes(k.toLowerCase()) || tokens.some(t => k.toLowerCase().includes(t)))
+                ) {
+                    return sector;
+                }
+            }
+        }
+
+        const existingCustom = catalog.find(s => s.id === 'custom');
+        return existingCustom || {
+            id: 'custom',
+            name: 'Custom & Specialized Services',
+            icon: 'Briefcase',
+            description: 'Custom trade specialty',
+            specialties: []
+        };
+    };
+
+    const handleCreateCustom = async () => {
         if (!searchQuery.trim()) return;
 
         const customSpecialtyName = searchQuery.trim();
-        const fallbackSector = catalog[0] || {
-            id: 'general',
-            name: 'General Field Services',
-            icon: 'Briefcase',
-            description: 'Custom industry',
-            specialties: []
-        };
+        const matchedSector = findBestSectorForCustomType(customSpecialtyName);
 
         const newSpecialty: IndustrySpecialty = {
             id: `custom_${customSpecialtyName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
@@ -144,10 +169,42 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
             createdByOrgId: orgId
         };
 
-        // Save to global community catalog in background
-        saveCustomSpecialtyToGlobalCatalog(fallbackSector.name, customSpecialtyName, [], orgId);
+        handleSelectSpecialty(matchedSector, newSpecialty, true);
 
-        handleSelectSpecialty(fallbackSector, newSpecialty, true);
+        // Save to global community catalog in background & update local catalog state
+        const docId = await saveCustomSpecialtyToGlobalCatalog(matchedSector.name, customSpecialtyName, [], orgId);
+        if (docId) {
+            newSpecialty.docId = docId;
+        }
+        setCatalog(prev => {
+            const next = [...prev];
+            let targetSector = next.find(s => s.id === matchedSector.id || s.name === matchedSector.name);
+            if (!targetSector) {
+                targetSector = { ...matchedSector, specialties: [] };
+                next.push(targetSector);
+            }
+            if (!targetSector.specialties.some(sp => sp.name.toLowerCase() === customSpecialtyName.toLowerCase())) {
+                targetSector.specialties = [...targetSector.specialties, newSpecialty];
+            }
+            return next;
+        });
+    };
+
+    const handleDeleteCustomSpecialty = async (e: React.MouseEvent, sectorId: string, specialty: IndustrySpecialty) => {
+        e.stopPropagation();
+        if (specialty.docId) {
+            await deleteCustomSpecialtyFromGlobalCatalog(specialty.docId);
+        }
+        setCatalog(prev =>
+            prev.map(sec =>
+                sec.id === sectorId
+                    ? { ...sec, specialties: sec.specialties.filter(sp => sp.id !== specialty.id) }
+                    : sec
+            )
+        );
+        if (selectedSpecialtyName?.toLowerCase() === specialty.name.toLowerCase() && onClear) {
+            onClear();
+        }
     };
 
     return (
@@ -165,25 +222,40 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
                 <div className="flex items-center gap-2.5 flex-1 min-w-0">
                     <Briefcase className="w-5 h-5 text-indigo-600 flex-shrink-0" />
                     <div className="flex-1 truncate">
-                        {selectedSpecialtyName ? (
+                        {selectedSpecialtyName || selectedSectorName ? (
                             <div className="flex items-center gap-1.5 flex-wrap">
                                 {selectedSectorName && (
                                     <span className="text-xs font-semibold px-2 py-0.5 bg-slate-100 text-slate-700 rounded-md">
                                         {selectedSectorName}
                                     </span>
                                 )}
-                                <span className="text-sm font-medium text-slate-900 truncate">
-                                    {selectedSpecialtyName}
-                                </span>
+                                {selectedSpecialtyName && (
+                                    <span className="text-sm font-medium text-slate-900 truncate">
+                                        {selectedSpecialtyName}
+                                    </span>
+                                )}
                             </div>
                         ) : (
                             <span className="text-sm text-slate-400">
-                                Select or type your trade & business type (e.g. Plumbing, HVAC, Roofer)...
+                                Select or type your trade & business type (e.g. Plumbing, HVAC, Cabling)...
                             </span>
                         )}
                     </div>
                 </div>
                 <div className="flex items-center gap-1.5 pl-2 text-slate-400">
+                    {(selectedSpecialtyName || selectedSectorName) && onClear && (
+                        <button
+                            type="button"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onClear();
+                            }}
+                            title="Delete / clear current business type"
+                            className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                        >
+                            <X className="w-4 h-4" />
+                        </button>
+                    )}
                     <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} />
                 </div>
             </div>
@@ -308,13 +380,35 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
                                                                     </div>
                                                                 )}
                                                             </div>
-                                                            {isSelected ? (
-                                                                <Check className="w-4 h-4 text-white flex-shrink-0" />
-                                                            ) : (
-                                                                <span className="text-xs text-indigo-600 opacity-0 group-hover:opacity-100 flex-shrink-0 font-medium">
-                                                                    Auto-fill Services →
-                                                                </span>
-                                                            )}
+                                                            <div className="flex items-center gap-1.5 flex-shrink-0">
+                                                                {isSelected ? (
+                                                                    <Check className="w-4 h-4 text-white flex-shrink-0" />
+                                                                ) : (
+                                                                    <span className="text-xs text-indigo-600 opacity-0 group-hover:opacity-100 flex-shrink-0 font-medium">
+                                                                        Select &amp; Lookup Services →
+                                                                    </span>
+                                                                )}
+                                                                {specialty.isCustom && specialty.docId && (!specialty.createdByOrgId || specialty.createdByOrgId === orgId) && (
+                                                                    <span
+                                                                        role="button"
+                                                                        tabIndex={0}
+                                                                        onClick={(e) => handleDeleteCustomSpecialty(e, sector.id, specialty)}
+                                                                        onKeyDown={(e) => {
+                                                                            if (e.key === 'Enter' || e.key === ' ') {
+                                                                                handleDeleteCustomSpecialty(e as any, sector.id, specialty);
+                                                                            }
+                                                                        }}
+                                                                        title="Delete custom business type"
+                                                                        className={`p-1 rounded transition-colors ${
+                                                                            isSelected
+                                                                                ? 'text-indigo-200 hover:text-white hover:bg-indigo-700'
+                                                                                : 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                                                                        }`}
+                                                                    >
+                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                    </span>
+                                                                )}
+                                                            </div>
                                                         </button>
                                                     );
                                                 })}

@@ -5,7 +5,12 @@ import { useAuth } from '../auth/AuthProvider';
 import { SchedulingPreferences as PrefsType } from '../types';
 import { Settings, Clock, Coffee, Package, MapPin, Zap, Users, Save, RotateCcw, Sliders, Sparkles } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { MetricPriorityRanker, DEFAULT_METRIC_PRIORITIES } from './scheduling/MetricPriorityRanker';
+import { MetricPriorityRanker, DEFAULT_METRIC_PRIORITIES, METRIC_DEFINITIONS } from './scheduling/MetricPriorityRanker';
+import {
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+    SettingsBooleanSelect,
+} from './settings/SettingsDropdownUI';
 
 const DEFAULT_PREFERENCES: PrefsType = {
     workStartTime: '08:00',
@@ -71,7 +76,6 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
     const [prefs, setPrefs] = useState<PrefsType>(DEFAULT_PREFERENCES);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
-    const [activeTab, setActiveTab] = useState<'schedule' | 'priorities' | 'breaks' | 'parts' | 'route' | 'jobs' | 'customer' | 'advanced'>('schedule');
 
     useEffect(() => {
         loadPreferences();
@@ -165,66 +169,67 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                         </button>
                     </div>
 
-                    {/* Tab Navigation */}
-                    <div className="flex gap-2 mt-4 overflow-x-auto pb-2">
-                        <TabButton icon={Clock} label="Schedule" active={activeTab === 'schedule'} onClick={() => setActiveTab('schedule')} />
-                        <TabButton icon={Sliders} label="AI Metric Priorities" active={activeTab === 'priorities'} onClick={() => setActiveTab('priorities')} />
-                        <TabButton icon={Coffee} label="Breaks" active={activeTab === 'breaks'} onClick={() => setActiveTab('breaks')} />
-                        <TabButton icon={Package} label="Parts" active={activeTab === 'parts'} onClick={() => setActiveTab('parts')} />
-                        <TabButton icon={MapPin} label="Route" active={activeTab === 'route'} onClick={() => setActiveTab('route')} />
-                        <TabButton icon={Zap} label="Jobs" active={activeTab === 'jobs'} onClick={() => setActiveTab('jobs')} />
-                        <TabButton icon={Users} label="Customer" active={activeTab === 'customer'} onClick={() => setActiveTab('customer')} />
-                        <TabButton icon={Settings} label="Advanced" active={activeTab === 'advanced'} onClick={() => setActiveTab('advanced')} />
-                    </div>
+                    {/* Header Note */}
+                    <p className="text-xs text-gray-500 mt-3">
+                        Expand any section dropdown below to configure work hours, breaks, parts logistics, route behavior, and AI priorities.
+                    </p>
                 </div>
 
-                {/* Content */}
-                <div className="flex-1 overflow-y-auto p-6">
-                    {activeTab === 'schedule' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Clock} title="Work Schedule" />
+                {/* Content — Collapsible Dropdown Sections */}
+                <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-gray-50/40">
+                    {/* 1. Work Schedule */}
+                    <SettingsSectionAccordion
+                        id="pref-section-schedule"
+                        title="1. Work Schedule & Hours"
+                        subtitle="Daily start/end times, max work/drive hours, and active work days."
+                        icon={<Clock className="w-4 h-4" />}
+                        summary={`${prefs.workStartTime}–${prefs.workEndTime} · ${prefs.workDays.length} days`}
+                        defaultOpen={true}
+                    >
+                        <div className="space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                <InputGroup
+                                    label="Work Start Time"
+                                    type="time"
+                                    value={prefs.workStartTime}
+                                    onChange={(e) => updatePrefs(['workStartTime'], e.target.value)}
+                                    help="When does your workday typically start?"
+                                />
 
-                            <InputGroup
-                                label="Work Start Time"
-                                type="time"
-                                value={prefs.workStartTime}
-                                onChange={(e) => updatePrefs(['workStartTime'], e.target.value)}
-                                help="When does your workday typically start?"
-                            />
+                                <InputGroup
+                                    label="Work End Time"
+                                    type="time"
+                                    value={prefs.workEndTime}
+                                    onChange={(e) => updatePrefs(['workEndTime'], e.target.value)}
+                                    help="When does your workday typically end?"
+                                />
 
-                            <InputGroup
-                                label="Work End Time"
-                                type="time"
-                                value={prefs.workEndTime}
-                                onChange={(e) => updatePrefs(['workEndTime'], e.target.value)}
-                                help="When does your workday typically end?"
-                            />
+                                <InputGroup
+                                    label="Max Daily Work Hours"
+                                    type="number"
+                                    min={4}
+                                    max={12}
+                                    value={prefs.maxDailyHours}
+                                    onChange={(e) => updatePrefs(['maxDailyHours'], parseInt(e.target.value))}
+                                    help="Maximum hours you want to work per day (including breaks)"
+                                />
 
-                            <InputGroup
-                                label="Max Daily Work Hours"
-                                type="number"
-                                min={4}
-                                max={12}
-                                value={prefs.maxDailyHours}
-                                onChange={(e) => updatePrefs(['maxDailyHours'], parseInt(e.target.value))}
-                                help="Maximum hours you want to work per day (including breaks)"
-                            />
-
-                            <InputGroup
-                                label="Max Daily Drive Time (minutes)"
-                                type="number"
-                                min={60}
-                                max={360}
-                                step={30}
-                                value={prefs.maxDailyDriveTime}
-                                onChange={(e) => updatePrefs(['maxDailyDriveTime'], parseInt(e.target.value))}
-                                help="Maximum time spent driving per day"
-                            />
+                                <InputGroup
+                                    label="Max Daily Drive Time (minutes)"
+                                    type="number"
+                                    min={60}
+                                    max={360}
+                                    step={30}
+                                    value={prefs.maxDailyDriveTime}
+                                    onChange={(e) => updatePrefs(['maxDailyDriveTime'], parseInt(e.target.value))}
+                                    help="Maximum time spent driving per day"
+                                />
+                            </div>
 
                             {/* Work Days Selector */}
                             <div className="space-y-2">
                                 <label className="block text-sm font-medium text-gray-700">Work Days</label>
-                                <div className="flex gap-2">
+                                <div className="flex flex-wrap gap-2">
                                     {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day, index) => (
                                         <button
                                             key={index}
@@ -235,25 +240,30 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                                     : [...prefs.workDays, index].sort();
                                                 updatePrefs(['workDays'], newWorkDays);
                                             }}
-                                            className={`flex-1 py-2 px-3 rounded-lg font-medium text-sm transition-colors ${
-                                                prefs.workDays.includes(index)
+                                            className={`flex-1 min-w-[44px] py-2 px-3 rounded-lg font-medium text-sm transition-colors ${prefs.workDays.includes(index)
                                                     ? 'bg-blue-600 text-white hover:bg-blue-700'
                                                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                                            }`}
+                                                }`}
                                         >
                                             {day}
                                         </button>
                                     ))}
                                 </div>
-                                <p className="text-xs text-gray-500">Select which days you want to work (calendar will show only these days)</p>
+                                <p className="text-xs text-gray-500">Select which days you want to work (calendar will show only these days).</p>
                             </div>
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'priorities' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Sliders} title="AI Scheduling Metric Priorities" />
-                            
+                    {/* 2. AI Metric Priorities */}
+                    <SettingsSectionAccordion
+                        id="pref-section-priorities"
+                        title="2. AI Scheduling Metric Priorities"
+                        subtitle="Rank which optimization factors the auto-scheduler prioritizes first."
+                        icon={<Sliders className="w-4 h-4" />}
+                        summary={`${METRIC_DEFINITIONS[(prefs.metricPriorities || DEFAULT_METRIC_PRIORITIES)[0]]?.shortTitle || 'Shortest Route'} #1`}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
                             <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
                                 <div className="flex gap-3">
                                     <Sparkles className="text-blue-600 flex-shrink-0 mt-0.5" size={20} />
@@ -270,23 +280,35 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                 showPresets={true}
                             />
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'breaks' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Coffee} title="Break Preferences" />
-
+                    {/* 3. Break Preferences */}
+                    <SettingsSectionAccordion
+                        id="pref-section-breaks"
+                        title="3. Break Preferences"
+                        subtitle="Configure daily lunch, morning, and afternoon breaks."
+                        icon={<Coffee className="w-4 h-4" />}
+                        summary={[
+                            prefs.lunchBreak.enabled ? `Lunch ${prefs.lunchBreak.duration}m` : 'No Lunch',
+                            prefs.morningBreak.enabled ? 'AM' : '',
+                            prefs.afternoonBreak.enabled ? 'PM' : '',
+                        ].filter(Boolean).join(' · ')}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
                             {/* Lunch Break */}
-                            <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
-                                <CheckboxGroup
+                            <div className="bg-gray-50 rounded-xl p-4 border border-gray-200 space-y-3">
+                                <SettingsBooleanSelect
+                                    id="pref-lunch-enabled"
                                     label="Lunch Break"
-                                    checked={prefs.lunchBreak.enabled}
-                                    onChange={(e) => updatePrefs(['lunchBreak', 'enabled'], e.target.checked)}
-                                    description="Schedule a lunch break each day"
+                                    value={prefs.lunchBreak.enabled}
+                                    onChange={(val) => updatePrefs(['lunchBreak', 'enabled'], val)}
+                                    trueLabel="Enabled — Auto-schedule daily lunch break"
+                                    falseLabel="Disabled — Do not reserve lunch block"
                                 />
 
                                 {prefs.lunchBreak.enabled && (
-                                    <div className="mt-4 space-y-4 pl-6">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
                                         <InputGroup
                                             label="Preferred Start Time"
                                             type="time"
@@ -304,27 +326,33 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                             onChange={(e) => updatePrefs(['lunchBreak', 'duration'], parseInt(e.target.value))}
                                         />
 
-                                        <CheckboxGroup
-                                            label="Flexible Timing"
-                                            checked={prefs.lunchBreak.flexible}
-                                            onChange={(e) => updatePrefs(['lunchBreak', 'flexible'], e.target.checked)}
-                                            description="Allow AI to adjust lunch time to optimize route"
-                                        />
+                                        <div className="sm:col-span-2">
+                                            <SettingsBooleanSelect
+                                                id="pref-lunch-flexible"
+                                                label="Lunch Timing Flexibility"
+                                                value={prefs.lunchBreak.flexible}
+                                                onChange={(val) => updatePrefs(['lunchBreak', 'flexible'], val)}
+                                                trueLabel="Flexible — AI can shift lunch slightly for cleaner routing"
+                                                falseLabel="Fixed — Keep lunch at exact preferred start time"
+                                            />
+                                        </div>
                                     </div>
                                 )}
                             </div>
 
                             {/* Morning Break */}
-                            <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
-                                <CheckboxGroup
+                            <div className="bg-gray-50 rounded-xl p-4 border border-gray-200 space-y-3">
+                                <SettingsBooleanSelect
+                                    id="pref-morning-break-enabled"
                                     label="Morning Break"
-                                    checked={prefs.morningBreak.enabled}
-                                    onChange={(e) => updatePrefs(['morningBreak', 'enabled'], e.target.checked)}
-                                    description="Schedule a morning coffee break"
+                                    value={prefs.morningBreak.enabled}
+                                    onChange={(val) => updatePrefs(['morningBreak', 'enabled'], val)}
+                                    trueLabel="Enabled — Schedule a morning coffee break"
+                                    falseLabel="Disabled — No morning break"
                                 />
 
                                 {prefs.morningBreak.enabled && (
-                                    <div className="mt-4 space-y-4 pl-6">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
                                         <InputGroup
                                             label="Preferred Time"
                                             type="time"
@@ -346,16 +374,18 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                             </div>
 
                             {/* Afternoon Break */}
-                            <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
-                                <CheckboxGroup
+                            <div className="bg-gray-50 rounded-xl p-4 border border-gray-200 space-y-3">
+                                <SettingsBooleanSelect
+                                    id="pref-afternoon-break-enabled"
                                     label="Afternoon Break"
-                                    checked={prefs.afternoonBreak.enabled}
-                                    onChange={(e) => updatePrefs(['afternoonBreak', 'enabled'], e.target.checked)}
-                                    description="Schedule an afternoon break"
+                                    value={prefs.afternoonBreak.enabled}
+                                    onChange={(val) => updatePrefs(['afternoonBreak', 'enabled'], val)}
+                                    trueLabel="Enabled — Schedule an afternoon break"
+                                    falseLabel="Disabled — No afternoon break"
                                 />
 
                                 {prefs.afternoonBreak.enabled && (
-                                    <div className="mt-4 space-y-4 pl-6">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
                                         <InputGroup
                                             label="Preferred Time"
                                             type="time"
@@ -376,30 +406,39 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                 )}
                             </div>
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'parts' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Package} title="Parts Pickup Strategy" />
-
-                            <CheckboxGroup
+                    {/* 4. Parts Pickup Strategy */}
+                    <SettingsSectionAccordion
+                        id="pref-section-parts"
+                        title="4. Parts Pickup Strategy"
+                        subtitle="Control automatic supply house stops and detour limits."
+                        icon={<Package className="w-4 h-4" />}
+                        summary={prefs.partsPickup.enabled ? `Strategy: ${prefs.partsPickup.strategy}` : 'Disabled'}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
+                            <SettingsBooleanSelect
+                                id="pref-parts-pickup-enabled"
                                 label="Auto-Schedule Parts Pickup"
-                                checked={prefs.partsPickup.enabled}
-                                onChange={(e) => updatePrefs(['partsPickup', 'enabled'], e.target.checked)}
-                                description="Automatically schedule parts store visits for jobs that need parts"
+                                value={prefs.partsPickup.enabled}
+                                onChange={(val) => updatePrefs(['partsPickup', 'enabled'], val)}
+                                trueLabel="Enabled — Automatically add parts store stops when jobs need parts"
+                                falseLabel="Disabled — Manage parts pickups manually"
                             />
 
                             {prefs.partsPickup.enabled && (
                                 <>
-                                    <SelectGroup
+                                    <SettingsSelectRow
+                                        id="pref-parts-strategy"
                                         label="Pickup Strategy"
                                         value={prefs.partsPickup.strategy}
-                                        onChange={(e) => updatePrefs(['partsPickup', 'strategy'], e.target.value)}
+                                        onChange={(val) => updatePrefs(['partsPickup', 'strategy'], val)}
                                         options={[
-                                            { value: 'morning', label: 'First Thing in Morning', description: 'Pick up all parts before starting jobs' },
-                                            { value: 'enroute', label: 'En Route', description: 'Pick up parts on the way to jobs that need them' },
-                                            { value: 'asneeded', label: 'As Needed', description: 'Pick up parts right before jobs that require them' },
-                                            { value: 'endofday', label: 'End of Day', description: 'Pick up parts for tomorrow at end of today' },
+                                            { value: 'morning', label: 'First Thing in Morning', description: 'Pick up all parts before starting jobs (one trip)' },
+                                            { value: 'enroute', label: 'En Route (Minimal Detour)', description: 'Pick up parts on the way to jobs that need them' },
+                                            { value: 'asneeded', label: 'As Needed (Just-in-Time)', description: 'Pick up parts right before jobs that require them' },
+                                            { value: 'endofday', label: 'End of Day (Prep Tomorrow)', description: 'Pick up parts for tomorrow at end of today' },
                                         ]}
                                     />
 
@@ -415,59 +454,57 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                             help="Maximum extra drive time allowed for en-route pickup"
                                         />
                                     )}
-
-                                    <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
-                                        <div className="flex gap-3">
-                                            <Package className="text-blue-600 flex-shrink-0" size={20} />
-                                            <div className="text-sm text-blue-900">
-                                                <div className="font-semibold mb-1">Strategy Comparison:</div>
-                                                <ul className="space-y-1 text-xs">
-                                                    <li><strong>Morning:</strong> Efficient for multiple parts-needed jobs, one trip</li>
-                                                    <li><strong>En Route:</strong> Minimal detour, optimized for each job's location</li>
-                                                    <li><strong>As Needed:</strong> Just-in-time pickup, good for unpredictable needs</li>
-                                                    <li><strong>End of Day:</strong> Prepare for tomorrow, no morning rush</li>
-                                                </ul>
-                                            </div>
-                                        </div>
-                                    </div>
                                 </>
                             )}
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'route' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={MapPin} title="Route Optimization" />
-
-                            <CheckboxGroup
+                    {/* 5. Route Optimization */}
+                    <SettingsSectionAccordion
+                        id="pref-section-route"
+                        title="5. Route Optimization & Starting Location"
+                        subtitle="Minimize windshield time, cluster nearby stops, and set your starting base."
+                        icon={<MapPin className="w-4 h-4" />}
+                        summary={`Start: ${prefs.routePreferences.preferredStartLocation}`}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
+                            <SettingsBooleanSelect
+                                id="pref-route-minimize"
                                 label="Minimize Driving Time"
-                                checked={prefs.routePreferences.minimizeDriving}
-                                onChange={(e) => updatePrefs(['routePreferences', 'minimizeDriving'], e.target.checked)}
-                                description="Prioritize routes with less driving over other factors"
+                                value={prefs.routePreferences.minimizeDriving}
+                                onChange={(val) => updatePrefs(['routePreferences', 'minimizeDriving'], val)}
+                                trueLabel="Enabled — Prioritize routes with less driving"
+                                falseLabel="Disabled — Standard ordering"
                             />
 
-                            <CheckboxGroup
+                            <SettingsBooleanSelect
+                                id="pref-route-cluster"
                                 label="Cluster Nearby Jobs"
-                                checked={prefs.routePreferences.clusterJobs}
-                                onChange={(e) => updatePrefs(['routePreferences', 'clusterJobs'], e.target.checked)}
-                                description="Group jobs in the same area together"
+                                value={prefs.routePreferences.clusterJobs}
+                                onChange={(val) => updatePrefs(['routePreferences', 'clusterJobs'], val)}
+                                trueLabel="Enabled — Group jobs in the same neighborhood"
+                                falseLabel="Disabled — Do not cluster strictly by geography"
                             />
 
-                            <CheckboxGroup
+                            <SettingsBooleanSelect
+                                id="pref-route-rush"
                                 label="Avoid Rush Hour"
-                                checked={prefs.routePreferences.avoidRushHour}
-                                onChange={(e) => updatePrefs(['routePreferences', 'avoidRushHour'], e.target.checked)}
-                                description="Try to schedule around heavy traffic times (7-9am, 4-6pm)"
+                                value={prefs.routePreferences.avoidRushHour}
+                                onChange={(val) => updatePrefs(['routePreferences', 'avoidRushHour'], val)}
+                                trueLabel="Enabled — Schedule around peak traffic (7–9am, 4–6pm)"
+                                falseLabel="Disabled — Ignore rush hour timing"
                             />
 
-                            <SelectGroup
+                            <SettingsSelectRow
+                                id="pref-route-start-location"
                                 label="Preferred Start Location"
                                 value={prefs.routePreferences.preferredStartLocation}
-                                onChange={(e) => updatePrefs(['routePreferences', 'preferredStartLocation'], e.target.value)}
+                                onChange={(val) => updatePrefs(['routePreferences', 'preferredStartLocation'], val)}
                                 options={[
                                     { value: 'home', label: 'Home Address', description: 'Start from your home location' },
-                                    { value: 'office', label: 'Office/Shop', description: 'Start from company office' },
-                                    { value: 'custom', label: 'Custom Location', description: 'Set a custom starting point' },
+                                    { value: 'office', label: 'Office / Shop', description: 'Start from company office' },
+                                    { value: 'custom', label: 'Custom Location', description: 'Set a custom starting point below' },
                                 ]}
                             />
 
@@ -476,68 +513,90 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                 type="text"
                                 value={prefs.routePreferences.startAddress || ''}
                                 onChange={(e) => updatePrefs(['routePreferences', 'startAddress'], e.target.value)}
-                                help="Specify the starting address for your technician's routes (first set up during onboarding)."
+                                help="Specify the starting address for your technician's routes."
                             />
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'jobs' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Zap} title="Job Scheduling" />
+                    {/* 6. Job Scheduling */}
+                    <SettingsSectionAccordion
+                        id="pref-section-jobs"
+                        title="6. Job Scheduling & Daily Limits"
+                        subtitle="Buffers between jobs, daily job cap, and complexity timing."
+                        icon={<Zap className="w-4 h-4" />}
+                        summary={`Max ${prefs.jobPreferences.maxJobsPerDay}/day · ${prefs.jobPreferences.bufferBetweenJobs}m buffer`}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                <InputGroup
+                                    label="Buffer Between Jobs (minutes)"
+                                    type="number"
+                                    min={0}
+                                    max={60}
+                                    step={5}
+                                    value={prefs.jobPreferences.bufferBetweenJobs}
+                                    onChange={(e) => updatePrefs(['jobPreferences', 'bufferBetweenJobs'], parseInt(e.target.value))}
+                                    help="Extra time added between jobs for delays"
+                                />
 
-                            <InputGroup
-                                label="Buffer Between Jobs (minutes)"
-                                type="number"
-                                min={0}
-                                max={60}
-                                step={5}
-                                value={prefs.jobPreferences.bufferBetweenJobs}
-                                onChange={(e) => updatePrefs(['jobPreferences', 'bufferBetweenJobs'], parseInt(e.target.value))}
-                                help="Extra time to add between jobs for unexpected delays"
-                            />
+                                <InputGroup
+                                    label="Max Jobs Per Day"
+                                    type="number"
+                                    min={1}
+                                    max={15}
+                                    value={prefs.jobPreferences.maxJobsPerDay}
+                                    onChange={(e) => updatePrefs(['jobPreferences', 'maxJobsPerDay'], parseInt(e.target.value))}
+                                    help="Maximum number of jobs scheduled in one day"
+                                />
+                            </div>
 
-                            <InputGroup
-                                label="Max Jobs Per Day"
-                                type="number"
-                                min={1}
-                                max={15}
-                                value={prefs.jobPreferences.maxJobsPerDay}
-                                onChange={(e) => updatePrefs(['jobPreferences', 'maxJobsPerDay'], parseInt(e.target.value))}
-                                help="Maximum number of jobs to schedule in one day"
-                            />
-
-                            <CheckboxGroup
+                            <SettingsBooleanSelect
+                                id="pref-jobs-complex-early"
                                 label="Prefer Complex Jobs Early"
-                                checked={prefs.jobPreferences.preferComplexJobsEarly}
-                                onChange={(e) => updatePrefs(['jobPreferences', 'preferComplexJobsEarly'], e.target.checked)}
-                                description="Schedule complex/difficult jobs in the morning when you're fresh"
+                                value={prefs.jobPreferences.preferComplexJobsEarly}
+                                onChange={(val) => updatePrefs(['jobPreferences', 'preferComplexJobsEarly'], val)}
+                                trueLabel="Enabled — Schedule complex jobs in the morning"
+                                falseLabel="Disabled — Schedule complex jobs anytime"
                             />
 
-                            <CheckboxGroup
+                            <SettingsBooleanSelect
+                                id="pref-jobs-backtoback"
                                 label="Allow Back-to-Back Jobs"
-                                checked={prefs.jobPreferences.allowBackToBack}
-                                onChange={(e) => updatePrefs(['jobPreferences', 'allowBackToBack'], e.target.checked)}
-                                description="Allow jobs with no buffer time between them (not recommended)"
+                                value={prefs.jobPreferences.allowBackToBack}
+                                onChange={(val) => updatePrefs(['jobPreferences', 'allowBackToBack'], val)}
+                                trueLabel="Allowed — Book jobs with zero gap if nearby"
+                                falseLabel="Prevented — Always enforce buffer time (Recommended)"
                             />
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'customer' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Users} title="Customer Preferences" />
-
-                            <CheckboxGroup
-                                label="Strictly Respect Time Windows"
-                                checked={prefs.customerPreferences.respectTimeWindows}
-                                onChange={(e) => updatePrefs(['customerPreferences', 'respectTimeWindows'], e.target.checked)}
-                                description="Only schedule jobs within customer's specified availability"
+                    {/* 7. Customer Preferences */}
+                    <SettingsSectionAccordion
+                        id="pref-section-customer"
+                        title="7. Customer Arrival & Time Window Preferences"
+                        subtitle="Arrival windows, early arrivals, and call-ahead reminders."
+                        icon={<Users className="w-4 h-4" />}
+                        summary={`Call ahead: ${prefs.customerPreferences.callAheadBuffer}m`}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
+                            <SettingsBooleanSelect
+                                id="pref-cust-windows"
+                                label="Strictly Respect Customer Time Windows"
+                                value={prefs.customerPreferences.respectTimeWindows}
+                                onChange={(val) => updatePrefs(['customerPreferences', 'respectTimeWindows'], val)}
+                                trueLabel="Strict — Only schedule inside customer's requested window"
+                                falseLabel="Flexible — Allow best-fit slots outside window when needed"
                             />
 
-                            <CheckboxGroup
+                            <SettingsBooleanSelect
+                                id="pref-cust-early"
                                 label="Allow Early Arrivals"
-                                checked={prefs.customerPreferences.allowEarlyArrivals}
-                                onChange={(e) => updatePrefs(['customerPreferences', 'allowEarlyArrivals'], e.target.checked)}
-                                description="Allow arriving before scheduled time if route is efficient"
+                                value={prefs.customerPreferences.allowEarlyArrivals}
+                                onChange={(val) => updatePrefs(['customerPreferences', 'allowEarlyArrivals'], val)}
+                                trueLabel="Allowed — Can arrive slightly early if route is faster"
+                                falseLabel="Wait Until Window — Do not schedule early arrivals"
                             />
 
                             <InputGroup
@@ -551,24 +610,34 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                 help="Time before arrival to call customer (set to 0 to disable)"
                             />
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
 
-                    {activeTab === 'advanced' && (
-                        <div className="space-y-6">
-                            <SectionTitle icon={Settings} title="Advanced Settings" />
-
-                            <CheckboxGroup
+                    {/* 8. Advanced Settings */}
+                    <SettingsSectionAccordion
+                        id="pref-section-advanced"
+                        title="8. Advanced Optimizer Settings"
+                        subtitle="Traffic modeling, weather awareness, and urgency weighting balance."
+                        icon={<Settings className="w-4 h-4" />}
+                        summary={`Weighting: ${prefs.advanced.priorityWeighting}% Priority`}
+                        defaultOpen={false}
+                    >
+                        <div className="space-y-4">
+                            <SettingsBooleanSelect
+                                id="pref-adv-traffic"
                                 label="Consider Traffic Patterns"
-                                checked={prefs.advanced.considerTraffic}
-                                onChange={(e) => updatePrefs(['advanced', 'considerTraffic'], e.target.checked)}
-                                description="Apply 1.5x drive time multiplier during rush hours"
+                                value={prefs.advanced.considerTraffic}
+                                onChange={(val) => updatePrefs(['advanced', 'considerTraffic'], val)}
+                                trueLabel="Enabled — Apply 1.5x drive time multiplier during rush hour"
+                                falseLabel="Disabled — Use baseline travel time"
                             />
 
-                            <CheckboxGroup
-                                label="Weather Aware Scheduling"
-                                checked={prefs.advanced.weatherAware}
-                                onChange={(e) => updatePrefs(['advanced', 'weatherAware'], e.target.checked)}
-                                description="(Future) Consider weather forecasts when scheduling outdoor work"
+                            <SettingsBooleanSelect
+                                id="pref-adv-weather"
+                                label="Weather Aware Scheduling (Preview)"
+                                value={prefs.advanced.weatherAware}
+                                onChange={(val) => updatePrefs(['advanced', 'weatherAware'], val)}
+                                trueLabel="Enabled — Factor weather conditions for outdoor jobs"
+                                falseLabel="Disabled — Standard weather assumptions"
                             />
 
                             <div>
@@ -591,11 +660,11 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
                                     Current: {prefs.advanced.priorityWeighting}% priority weighting
                                 </div>
                                 <p className="text-xs text-gray-500 mt-2">
-                                    Higher values prioritize urgent jobs over route efficiency
+                                    Higher values prioritize urgent jobs over route efficiency.
                                 </p>
                             </div>
                         </div>
-                    )}
+                    </SettingsSectionAccordion>
                 </div>
 
                 {/* Footer */}
@@ -631,27 +700,6 @@ export const SchedulingPreferencesModal: React.FC<{ onClose: () => void }> = ({ 
 };
 
 // Helper Components
-const TabButton: React.FC<{ icon: any; label: string; active: boolean; onClick: () => void }> = ({ icon: Icon, label, active, onClick }) => (
-    <button
-        onClick={onClick}
-        className={`px-4 py-2 rounded-lg flex items-center gap-2 text-sm font-medium transition-all whitespace-nowrap ${
-            active
-                ? 'bg-violet-600 text-white shadow-md'
-                : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-        }`}
-    >
-        <Icon size={16} />
-        {label}
-    </button>
-);
-
-const SectionTitle: React.FC<{ icon: any; title: string }> = ({ icon: Icon, title }) => (
-    <div className="flex items-center gap-2 pb-2 border-b border-gray-200">
-        <Icon className="text-violet-600" size={20} />
-        <h3 className="text-lg font-semibold text-gray-900">{title}</h3>
-    </div>
-);
-
 const InputGroup: React.FC<{
     label: string;
     type?: string;
@@ -671,57 +719,8 @@ const InputGroup: React.FC<{
             min={min}
             max={max}
             step={step}
-            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-violet-600 focus:border-transparent"
+            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-violet-600 focus:border-transparent bg-white text-sm"
         />
         {help && <p className="text-xs text-gray-500 mt-1">{help}</p>}
-    </div>
-);
-
-const CheckboxGroup: React.FC<{
-    label: string;
-    checked: boolean;
-    onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
-    description?: string;
-}> = ({ label, checked, onChange, description }) => (
-    <label className="flex items-start gap-3 cursor-pointer group">
-        <input
-            type="checkbox"
-            checked={checked}
-            onChange={onChange}
-            className="mt-1 w-4 h-4 text-violet-600 border-gray-300 rounded focus:ring-violet-600"
-        />
-        <div>
-            <div className="font-medium text-gray-900 group-hover:text-violet-600 transition-colors">
-                {label}
-            </div>
-            {description && <p className="text-sm text-gray-600 mt-0.5">{description}</p>}
-        </div>
-    </label>
-);
-
-const SelectGroup: React.FC<{
-    label: string;
-    value: string;
-    onChange: (e: React.ChangeEvent<HTMLSelectElement>) => void;
-    options: Array<{ value: string; label: string; description?: string }>;
-}> = ({ label, value, onChange, options }) => (
-    <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">{label}</label>
-        <select
-            value={value}
-            onChange={onChange}
-            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-violet-600 focus:border-transparent"
-        >
-            {options.map(opt => (
-                <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                </option>
-            ))}
-        </select>
-        {options.find(o => o.value === value)?.description && (
-            <p className="text-xs text-gray-500 mt-1">
-                {options.find(o => o.value === value)?.description}
-            </p>
-        )}
     </div>
 );

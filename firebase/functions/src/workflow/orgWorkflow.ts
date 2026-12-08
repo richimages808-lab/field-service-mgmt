@@ -9,6 +9,8 @@
  */
 
 import * as admin from "firebase-admin";
+import { resolveAutomationSettings } from "./automationModes";
+export * from "./automationModes";
 
 export type TeamType = "solo" | "small_team" | "company";
 export type BillingMode = "fixed" | "time_and_materials" | "per_job";
@@ -72,7 +74,16 @@ export function resolveWorkflow(org: any): WorkflowSettings {
     const d = defaultsForTeamType(teamType);
 
     let schedulingMode: SchedulingMode = saved.schedulingMode || d.schedulingMode;
-    if (!saved.schedulingMode && org?.autoCallbackEnabled === true) schedulingMode = "customer_picks";
+    if (org?.automation?.scheduling === "manual") {
+        schedulingMode = "manual";
+    } else if (org?.automation?.scheduling === "auto") {
+        schedulingMode = "auto";
+    } else if (org?.automation?.scheduling === "partial") {
+        const resolvedAuto = resolveAutomationSettings(org);
+        schedulingMode = resolvedAuto.partialSchedulingStyle === "ai_proposes" ? "auto" : "customer_picks";
+    } else if (!saved.schedulingMode && org?.autoCallbackEnabled === true) {
+        schedulingMode = "customer_picks";
+    }
 
     return {
         teamType,

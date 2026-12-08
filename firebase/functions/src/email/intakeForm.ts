@@ -1,6 +1,7 @@
 import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
+import { isAutoQuoteDraftEnabled, isFullQuoteAutomationEnabled, shouldAutoSendQuote } from "../twilio/voiceConfig";
 
 if (!admin.apps.length) {
     admin.initializeApp();
@@ -162,11 +163,15 @@ export const submitEmailIntake = functions.https.onCall(async (data) => {
         console.log(`Intake ${token} consumed → customer ${customerRef.id}, ticket ${ticketRef.id}`);
 
         // 4. Auto-quote if org has it enabled
-        let autoQuoteResult: { jobId?: string; quoteId?: string } = {};
+        let autoQuoteResult: { jobId?: string; quoteId?: string; scopeReview?: { outOfScope?: boolean } } = {};
         try {
             const orgDoc = await db.collection("organizations").doc(orgId).get();
             const orgData = orgDoc.exists ? orgDoc.data() : null;
-            const autoQuoteEnabled = orgData?.autoQuoteEnabled === true || orgData?.inboundEmail?.autoQuoteOnEmail === true;
+            const hasExplicitQuoteAuto = typeof orgData?.automation?.quotes === "string";
+            const autoQuoteEnabled = hasExplicitQuoteAuto
+                ? isAutoQuoteDraftEnabled(orgData)
+                : (isAutoQuoteDraftEnabled(orgData) || orgData?.inboundEmail?.autoQuoteOnEmail === true);
+            const fullAutoQuote = isFullQuoteAutomationEnabled(orgData);
 
             if (autoQuoteEnabled) {
                 const { autoCreateJobAndQuote } = require("../portal");
@@ -180,6 +185,25 @@ export const submitEmailIntake = functions.https.onCall(async (data) => {
                     customerId: customerRef.id,
                     photoUrls: [],
                 });
+
+                if (
+                    autoQuoteResult.quoteId &&
+                    shouldAutoSendQuote({ fullAutoQuote, outOfScope: autoQuoteResult.scopeReview?.outOfScope })
+                ) {
+                    const { dispatchAutoApprovedQuote } = require("./quoteNotifications");
+                    const dispatchRes = await dispatchAutoApprovedQuote({
+                        orgId,
+                        quoteId: autoQuoteResult.quoteId,
+                        jobId: autoQuoteResult.jobId,
+                        customerName,
+                        customerEmail: senderEmail,
+                        customerPhone,
+                        preferredChannel: "email",
+                    });
+                    console.log(`[EmailIntake] Full auto-quote dispatched (${dispatchRes?.sentVia || "none"}) for quote ${autoQuoteResult.quoteId}`);
+                } else {
+                    console.log(`[EmailIntake] Quote ${autoQuoteResult.quoteId || "none"} held in draft for dispatcher/tech review (fullAuto=${fullAutoQuote}, outOfScope=${Boolean(autoQuoteResult.scopeReview?.outOfScope)})`);
+                }
             }
         } catch (err) {
             console.error("Auto-quote on intake failed (non-fatal):", err);

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { X, Save } from 'lucide-react';
+import { X, Save, Clock, Coffee, Package } from 'lucide-react';
 
 import { SchedulingSettings } from '../types';
+import { SettingsSectionAccordion } from './settings/SettingsDropdownUI';
 
 interface Props {
     isOpen: boolean;
@@ -30,11 +31,17 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                     </button>
                 </div>
 
-                <div className="space-y-6">
-                    {/* Aging Thresholds */}
-                    <div>
-                        <h3 className="text-sm font-semibold text-gray-700 mb-3 uppercase tracking-wide">Aging Priority (Days)</h3>
-                        <div className="grid grid-cols-3 gap-4">
+                <div className="space-y-3 max-h-[70vh] overflow-y-auto pr-1">
+                    {/* 1. Aging Thresholds */}
+                    <SettingsSectionAccordion
+                        id="sched-modal-aging"
+                        title="1. Aging Priority Thresholds (Days)"
+                        subtitle="Automatically escalate priority when jobs sit unscheduled."
+                        icon={<Clock className="w-4 h-4" />}
+                        summary={`${localSettings.agingThresholds.medium} / ${localSettings.agingThresholds.high} / ${localSettings.agingThresholds.critical}d`}
+                        defaultOpen={true}
+                    >
+                        <div className="grid grid-cols-3 gap-3">
                             <div>
                                 <label className="block text-xs text-gray-500 mb-1">Medium</label>
                                 <input
@@ -44,7 +51,7 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                         ...localSettings,
                                         agingThresholds: { ...localSettings.agingThresholds, medium: parseInt(e.target.value) }
                                     })}
-                                    className="w-full border rounded p-2 text-sm"
+                                    className="w-full border rounded-lg p-2 text-sm"
                                 />
                             </div>
                             <div>
@@ -56,7 +63,7 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                         ...localSettings,
                                         agingThresholds: { ...localSettings.agingThresholds, high: parseInt(e.target.value) }
                                     })}
-                                    className="w-full border rounded p-2 text-sm"
+                                    className="w-full border rounded-lg p-2 text-sm"
                                 />
                             </div>
                             <div>
@@ -68,15 +75,21 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                         ...localSettings,
                                         agingThresholds: { ...localSettings.agingThresholds, critical: parseInt(e.target.value) }
                                     })}
-                                    className="w-full border rounded p-2 text-sm"
+                                    className="w-full border rounded-lg p-2 text-sm"
                                 />
                             </div>
                         </div>
-                    </div>
+                    </SettingsSectionAccordion>
 
-                    {/* Lunch Break */}
-                    <div>
-                        <h3 className="text-sm font-semibold text-gray-700 mb-3 uppercase tracking-wide">Auto-Schedule Lunch</h3>
+                    {/* 2. Lunch Break */}
+                    <SettingsSectionAccordion
+                        id="sched-modal-lunch"
+                        title="2. Auto-Schedule Lunch Window"
+                        subtitle="Default daily lunch window reserved when building routes."
+                        icon={<Coffee className="w-4 h-4" />}
+                        summary={`${localSettings.lunch.startHour}:00 · ${localSettings.lunch.durationMinutes}m`}
+                        defaultOpen={false}
+                    >
                         <div className="grid grid-cols-2 gap-4">
                             <div>
                                 <label className="block text-xs text-gray-500 mb-1">Start Hour (24h)</label>
@@ -88,7 +101,7 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                         ...localSettings,
                                         lunch: { ...localSettings.lunch, startHour: parseInt(e.target.value) }
                                     })}
-                                    className="w-full border rounded p-2 text-sm"
+                                    className="w-full border rounded-lg p-2 text-sm"
                                 />
                             </div>
                             <div>
@@ -101,15 +114,21 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                         ...localSettings,
                                         lunch: { ...localSettings.lunch, durationMinutes: parseInt(e.target.value) }
                                     })}
-                                    className="w-full border rounded p-2 text-sm"
+                                    className="w-full border rounded-lg p-2 text-sm"
                                 />
                             </div>
                         </div>
-                    </div>
+                    </SettingsSectionAccordion>
 
-                    {/* Parts Pickup */}
-                    <div>
-                        <h3 className="text-sm font-semibold text-gray-700 mb-3 uppercase tracking-wide">Logistics</h3>
+                    {/* 3. Parts Pickup */}
+                    <SettingsSectionAccordion
+                        id="sched-modal-parts"
+                        title="3. Logistics & Parts Pickup Buffer"
+                        subtitle="Extra time reserved when a job requires supply-house pickup."
+                        icon={<Package className="w-4 h-4" />}
+                        summary={`${localSettings.partsPickupMinutes} min`}
+                        defaultOpen={false}
+                    >
                         <div>
                             <label className="block text-xs text-gray-500 mb-1">Parts Pickup Buffer (min)</label>
                             <input
@@ -120,11 +139,11 @@ export const SchedulingSettingsModal: React.FC<Props> = ({ isOpen, onClose, sett
                                     ...localSettings,
                                     partsPickupMinutes: parseInt(e.target.value)
                                 })}
-                                className="w-full border rounded p-2 text-sm"
+                                className="w-full border rounded-lg p-2 text-sm"
                             />
                             <p className="text-xs text-gray-400 mt-1">Added to job duration when "Parts Needed" is checked.</p>
                         </div>
-                    </div>
+                    </SettingsSectionAccordion>
                 </div>
 
                 <div className="mt-8 flex justify-end">

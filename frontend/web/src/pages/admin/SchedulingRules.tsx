@@ -4,49 +4,103 @@ import { db } from '../../firebase';
 import { doc, getDoc, updateDoc } from 'firebase/firestore';
 import toast from 'react-hot-toast';
 import {
-    CalendarCheck, Package, PackageCheck, Truck, CheckCircle2, ArrowLeft,
-    Settings, Info, Loader2, Sliders, Sparkles, Navigation
+    ArrowLeft, Bell, Clock, Info, Loader2, Navigation, Package,
+    Settings, Sliders, Sparkles,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { SchedulingMetricId } from '../../types';
 import { MetricPriorityRanker, DEFAULT_METRIC_PRIORITIES } from '../../components/scheduling/MetricPriorityRanker';
+import { AutomationModesPanel } from '../../components/settings/AutomationModesPanel';
+import {
+    SettingsBooleanSelect,
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+} from '../../components/settings/SettingsDropdownUI';
+import { useOrgWorkflow } from '../../lib/workflowSettings';
 
 type MaterialSchedulingMode = 'allow_all' | 'estimated_availability' | 'in_stock_only';
 type DefaultSchedulingChannel = 'phone' | 'text' | 'email';
+type DispatchMode = 'assign_and_schedule' | 'assign_only';
+type JobNotifTiming = 'delayed' | 'instant' | 'manual';
+type JobNotifChannel = 'customer_preference' | 'sms' | 'email' | 'phone_call' | 'all';
 
 interface SchedulingRulesProps {
     isEmbedded?: boolean;
+    highlightParam?: string | null;
 }
 
-export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded }) => {
+const US_TIMEZONES = [
+    { value: 'America/New_York', label: 'Eastern Time (ET) — New York' },
+    { value: 'America/Chicago', label: 'Central Time (CT) — Chicago' },
+    { value: 'America/Denver', label: 'Mountain Time (MT) — Denver' },
+    { value: 'America/Phoenix', label: 'Mountain Time (no DST) — Phoenix' },
+    { value: 'America/Los_Angeles', label: 'Pacific Time (PT) — Los Angeles' },
+    { value: 'America/Anchorage', label: 'Alaska Time (AKT) — Anchorage' },
+    { value: 'Pacific/Honolulu', label: 'Hawaii Time (HST) — Honolulu' },
+];
+
+const OTHER_TIMEZONES = [
+    { value: 'America/Toronto', label: 'Eastern — Toronto' },
+    { value: 'America/Vancouver', label: 'Pacific — Vancouver' },
+    { value: 'Europe/London', label: 'GMT — London' },
+    { value: 'Europe/Berlin', label: 'CET — Berlin' },
+    { value: 'Asia/Tokyo', label: 'JST — Tokyo' },
+    { value: 'Australia/Sydney', label: 'AEST — Sydney' },
+];
+
+const formatHour = (h: number) =>
+    h === 0 ? '12:00 AM' : h < 12 ? `${h}:00 AM` : h === 12 ? '12:00 PM' : `${h - 12}:00 PM`;
+
+const MATERIAL_LABELS: Record<MaterialSchedulingMode, string> = {
+    allow_all: 'Schedule Anytime',
+    estimated_availability: 'Wait for Materials',
+    in_stock_only: 'In-Stock Only',
+};
+
+const PARTS_RULE_MAP: Record<MaterialSchedulingMode, 'schedule_anyway' | 'warn' | 'block'> = {
+    allow_all: 'schedule_anyway',
+    estimated_availability: 'warn',
+    in_stock_only: 'block',
+};
+
+const CHANNEL_LABELS: Record<DefaultSchedulingChannel, string> = {
+    email: 'Email',
+    text: 'SMS / Text',
+    phone: 'AI Phone Call',
+};
+
+export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded, highlightParam }) => {
     const { user } = useAuth();
+    const { org: liveOrg } = useOrgWorkflow();
     const orgId = user?.org_id;
     const [loading, setLoading] = useState(true);
+    const [savingField, setSavingField] = useState<string | null>(null);
 
-    // Metric Priorities
+    // Core scheduling settings
     const [metricPriorities, setMetricPriorities] = useState<SchedulingMetricId[]>(DEFAULT_METRIC_PRIORITIES);
-    const [savingPriorities, setSavingPriorities] = useState(false);
-
-    // Material scheduling mode
     const [materialSchedulingMode, setMaterialSchedulingMode] = useState<MaterialSchedulingMode>('allow_all');
-    const [savingMaterialMode, setSavingMaterialMode] = useState(false);
-
-    // Material buffer days
     const [materialBufferDays, setMaterialBufferDays] = useState<number>(0);
-    const [savingBufferDays, setSavingBufferDays] = useState(false);
-
-    // Default scheduling channel
     const [defaultChannel, setDefaultChannel] = useState<DefaultSchedulingChannel>('email');
-    const [savingChannel, setSavingChannel] = useState(false);
 
-    // Full auto-scheduling
-    const [autoApproveScheduling, setAutoApproveScheduling] = useState<boolean>(false);
-    const [savingAutoApprove, setSavingAutoApprove] = useState(false);
+    // Moved here from Rates & Taxes and Active Modules
+    const [dispatchMode, setDispatchMode] = useState<DispatchMode>('assign_and_schedule');
+    const [timezone, setTimezone] = useState<string>(Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York');
+    const [operatingHoursStart, setOperatingHoursStart] = useState<number>(8);
+    const [operatingHoursEnd, setOperatingHoursEnd] = useState<number>(17);
 
-    // Load org settings
+    // Customer Appointment Confirmations
+    const [jobNotifEnabled, setJobNotifEnabled] = useState<boolean>(true);
+    const [jobNotifTiming, setJobNotifTiming] = useState<JobNotifTiming>('delayed');
+    const [jobNotifDelayMinutes, setJobNotifDelayMinutes] = useState<number>(30);
+    const [jobNotifDefaultChannel, setJobNotifDefaultChannel] = useState<JobNotifChannel>('customer_preference');
+    const [jobNotifResetOnReschedule, setJobNotifResetOnReschedule] = useState<boolean>(true);
+
     useEffect(() => {
         const load = async () => {
-            if (!orgId) return;
+            if (!orgId) {
+                setLoading(false);
+                return;
+            }
             try {
                 const orgDoc = await getDoc(doc(db, 'organizations', orgId));
                 if (orgDoc.exists()) {
@@ -54,10 +108,20 @@ export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded }) 
                     setMaterialSchedulingMode(data.materialSchedulingMode || 'allow_all');
                     setDefaultChannel(data.defaultSchedulingChannel || 'email');
                     setMaterialBufferDays(data.materialBufferDays != null ? Number(data.materialBufferDays) : 0);
-                    setAutoApproveScheduling(!!data.autoApproveScheduling);
                     if (data.metricPriorities && Array.isArray(data.metricPriorities)) {
                         setMetricPriorities(data.metricPriorities);
                     }
+                    setDispatchMode(data.settings?.dispatchMode || 'assign_and_schedule');
+                    setTimezone(data.settings?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York');
+                    setOperatingHoursStart(data.settings?.operatingHoursStart ?? 8);
+                    setOperatingHoursEnd(data.settings?.operatingHoursEnd ?? 17);
+
+                    const jsn = data.settings?.jobScheduledNotification;
+                    setJobNotifEnabled(jsn?.enabled ?? true);
+                    setJobNotifTiming(jsn?.timing || 'delayed');
+                    setJobNotifDelayMinutes(jsn?.delayMinutes ?? 30);
+                    setJobNotifDefaultChannel(jsn?.defaultChannel || 'customer_preference');
+                    setJobNotifResetOnReschedule(jsn?.resetTimerOnReschedule ?? true);
                 }
             } catch (err) {
                 console.error('[SchedulingRules] Failed to load settings:', err);
@@ -69,91 +133,53 @@ export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded }) 
         load();
     }, [orgId]);
 
-    const saveMetricPriorities = async (newPriorities: SchedulingMetricId[]) => {
+    const patchOrg = async (fieldKey: string, payload: Record<string, any>, toastMsg: string) => {
         if (!orgId) return;
-        setMetricPriorities(newPriorities);
-        setSavingPriorities(true);
+        setSavingField(fieldKey);
         try {
-            await updateDoc(doc(db, 'organizations', orgId), {
-                metricPriorities: newPriorities
-            });
-            toast.success('Scheduling metric priorities updated!');
+            await updateDoc(doc(db, 'organizations', orgId), payload);
+            toast.success(toastMsg);
         } catch (err) {
-            console.error('Failed to save metric priorities:', err);
-            toast.error('Failed to save metric priorities');
+            console.error(`[SchedulingRules] Failed saving ${fieldKey}:`, err);
+            toast.error('Failed to save scheduling rule');
         } finally {
-            setSavingPriorities(false);
+            setSavingField(null);
         }
+    };
+
+    const saveMetricPriorities = async (newPriorities: SchedulingMetricId[]) => {
+        setMetricPriorities(newPriorities);
+        await patchOrg('metricPriorities', { metricPriorities: newPriorities }, 'Scheduling metric priorities updated');
     };
 
     const saveMaterialMode = async (mode: MaterialSchedulingMode) => {
-        if (!orgId) return;
-        setSavingMaterialMode(true);
-        try {
-            await updateDoc(doc(db, 'organizations', orgId), {
-                materialSchedulingMode: mode
-            });
-            setMaterialSchedulingMode(mode);
-            const labels: Record<MaterialSchedulingMode, string> = {
-                'allow_all': 'Schedule Anytime',
-                'estimated_availability': 'Wait for Materials',
-                'in_stock_only': 'In-Stock Only'
-            };
-            toast.success(`Material scheduling: ${labels[mode]}`);
-        } catch {
-            toast.error('Failed to update');
-        } finally {
-            setSavingMaterialMode(false);
-        }
+        setMaterialSchedulingMode(mode);
+        await patchOrg(
+            'materialMode',
+            {
+                materialSchedulingMode: mode,
+                'settings.workflow.partsRule': PARTS_RULE_MAP[mode],
+            },
+            `Material scheduling: ${MATERIAL_LABELS[mode]}`
+        );
     };
 
     const saveMaterialBufferDays = async (days: number) => {
-        if (!orgId) return;
-        setSavingBufferDays(true);
-        try {
-            await updateDoc(doc(db, 'organizations', orgId), {
-                materialBufferDays: days
-            });
-            setMaterialBufferDays(days);
-            toast.success(`Material buffer set to ${days} day(s)`);
-        } catch {
-            toast.error('Failed to update material buffer');
-        } finally {
-            setSavingBufferDays(false);
-        }
+        setMaterialBufferDays(days);
+        await patchOrg('bufferDays', { materialBufferDays: days }, `Material buffer set to ${days} business day(s)`);
     };
 
     const saveChannel = async (channel: DefaultSchedulingChannel) => {
-        if (!orgId) return;
-        setSavingChannel(true);
-        try {
-            await updateDoc(doc(db, 'organizations', orgId), {
-                defaultSchedulingChannel: channel
-            });
-            setDefaultChannel(channel);
-            toast.success(`Default scheduling channel: ${channel}`);
-        } catch {
-            toast.error('Failed to update');
-        } finally {
-            setSavingChannel(false);
-        }
+        setDefaultChannel(channel);
+        await patchOrg('defaultChannel', { defaultSchedulingChannel: channel }, `Default scheduling channel: ${CHANNEL_LABELS[channel]}`);
     };
 
-    const saveAutoApproveScheduling = async (enabled: boolean) => {
-        if (!orgId) return;
-        setSavingAutoApprove(true);
-        try {
-            await updateDoc(doc(db, 'organizations', orgId), {
-                autoApproveScheduling: enabled
-            });
-            setAutoApproveScheduling(enabled);
-            toast.success(`Full auto-scheduling: ${enabled ? 'Enabled' : 'Disabled'}`);
-        } catch {
-            toast.error('Failed to update scheduling automation');
-        } finally {
-            setSavingAutoApprove(false);
-        }
-    };
+    const bufferPresets = [0, 1, 2, 3, 4, 5, 7, 10, 14];
+    const bufferOptions = bufferPresets.includes(materialBufferDays)
+        ? bufferPresets
+        : [...bufferPresets, materialBufferDays].sort((a, b) => a - b);
+
+    const isKnownTz = [...US_TIMEZONES, ...OTHER_TIMEZONES].some(t => t.value === timezone);
 
     if (loading) {
         return (
@@ -164,8 +190,7 @@ export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded }) 
     }
 
     return (
-        <div className={isEmbedded ? "space-y-6" : "max-w-4xl mx-auto p-6 space-y-8"}>
-            {/* Header */}
+        <div className={isEmbedded ? 'space-y-4' : 'max-w-4xl mx-auto p-6 space-y-5'}>
             {!isEmbedded && (
                 <div className="flex items-center gap-4">
                     <Link
@@ -179,357 +204,376 @@ export const SchedulingRules: React.FC<SchedulingRulesProps> = ({ isEmbedded }) 
                             <div className="p-2.5 bg-gradient-to-br from-violet-100 to-indigo-100 rounded-xl">
                                 <Settings className="w-6 h-6 text-violet-600" />
                             </div>
-                            Scheduling Rules
+                            Scheduling Rules &amp; Hours
                         </h1>
                         <p className="text-sm text-gray-500 mt-1 ml-14">
-                            Organization-level defaults for how appointments are offered and scheduled.
-                            Individual jobs can override these settings.
+                            Configure scheduling automation, dispatch mode, operating hours, appointment confirmations, and material rules.
                         </p>
                     </div>
                 </div>
             )}
-            
-            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-sm">
+
+            <div className="bg-indigo-50 border border-indigo-100 rounded-xl p-4 flex gap-3 shadow-xs">
                 <Info className="w-5 h-5 text-indigo-600 mt-0.5 flex-shrink-0" />
                 <div>
-                    <h4 className="font-semibold text-indigo-900 text-sm">Scheduling Rules & Automation</h4>
+                    <h4 className="font-semibold text-indigo-900 text-sm">Scheduling Rules Hub</h4>
                     <p className="text-xs text-indigo-700 mt-1 leading-relaxed">
-                        Control how appointments are offered and confirmed. Use Material-Aware Scheduling to align bookings with parts delivery lead times, set safety buffers for receiving, select your default outreach channel (email, text, or AI callback), prioritize scheduling metrics, and configure auto-scheduling rules.
+                        Every scheduling setting is organized into dropdown sections below and auto-saves immediately. Looking for Quotes, Jobs, or Follow-Ups automation? Visit{' '}
+                        <strong>Getting Started → Workflow &amp; Automation</strong> or <strong>Operations → Job &amp; Quote Policies</strong>.
                     </p>
                 </div>
             </div>
 
-            {/* ─── AI Scheduling Metric Priorities (Drag & Drop) ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm">
-                <div className="px-6 py-5">
-                    <div className="flex items-center justify-between mb-2">
-                        <div className="flex items-center gap-4">
-                            <div className="p-3 rounded-xl bg-gradient-to-br from-blue-100 to-indigo-100 text-indigo-700">
-                                <Sliders className="w-6 h-6" />
-                            </div>
-                            <div>
-                                <div className="flex items-center gap-2">
-                                    <h2 className="text-lg font-bold text-gray-900">AI Scheduling Metric Priorities</h2>
-                                    <span className="text-[11px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full">
-                                        Drag & Drop
-                                    </span>
-                                </div>
-                                <p className="text-sm text-gray-500 mt-0.5">
-                                    Define the operational hierarchy used by the AI engine to score and sequence appointments
-                                </p>
-                            </div>
-                        </div>
+            {/* 1. Scheduling Automation */}
+            <SettingsSectionAccordion
+                id="sched-section-automation"
+                title="1. Scheduling Automation Level"
+                subtitle="Choose Fully Manual, Partially Automated, or Fully Automated for calendar booking"
+                icon={<Sparkles className="w-5 h-5" />}
+                iconBgClassName="bg-violet-100 text-violet-600"
+                defaultOpen={true}
+            >
+                {orgId && (
+                    <AutomationModesPanel
+                        orgId={orgId}
+                        orgData={liveOrg}
+                        sections={['scheduling']}
+                    />
+                )}
+            </SettingsSectionAccordion>
 
-                        {savingPriorities && (
-                            <div className="flex items-center gap-2 text-xs text-indigo-600 font-semibold">
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                                Saving...
-                            </div>
-                        )}
-                    </div>
+            {/* 2. Dispatch Mode, Working Hours & Time Zone */}
+            <SettingsSectionAccordion
+                id="setting-field-operatingHours"
+                title="2. Dispatch Mode, Working Hours & Time Zone"
+                subtitle="Set whether dispatchers or techs set visit times, plus company working shift and timezone"
+                summary={`${dispatchMode === 'assign_only' ? 'Assign Only' : 'Assign & Schedule'} • ${formatHour(operatingHoursStart)}–${formatHour(operatingHoursEnd)}`}
+                icon={<Clock className="w-5 h-5" />}
+                iconBgClassName="bg-blue-50 text-blue-600"
+                forceOpen={highlightParam === 'operatingHours' || highlightParam === 'dispatchMode'}
+                highlighted={highlightParam === 'operatingHours' || highlightParam === 'dispatchMode'}
+                defaultOpen={false}
+            >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <SettingsSelectRow
+                        id="sched-dispatch-mode"
+                        label="Dispatch & Scheduling Mode"
+                        value={dispatchMode}
+                        disabled={savingField === 'dispatchMode'}
+                        onChange={(val) => {
+                            const next = val as DispatchMode;
+                            setDispatchMode(next);
+                            patchOrg('dispatchMode', { 'settings.dispatchMode': next }, `Dispatch mode: ${next === 'assign_only' ? 'Assign Only' : 'Assign & Schedule'}`);
+                        }}
+                        options={[
+                            {
+                                value: 'assign_and_schedule',
+                                label: 'Assign & Schedule (Dispatcher sets appointment time)',
+                                description: 'Dispatcher assigns techs AND sets the scheduled time. Techs see their schedule as read-only and request reschedules.',
+                            },
+                            {
+                                value: 'assign_only',
+                                label: 'Assign Only (Technician schedules own time)',
+                                description: 'Dispatcher assigns a technician without locking a time. The technician schedules the visit from their dashboard.',
+                            },
+                        ]}
+                    />
 
-                    <div className="mt-4">
-                        <MetricPriorityRanker
-                            priorities={metricPriorities}
-                            onChange={saveMetricPriorities}
-                            compact={false}
-                            showPresets={true}
-                        />
-                    </div>
+                    <SettingsSelectRow
+                        id="sched-timezone"
+                        label="Company Time Zone"
+                        value={timezone}
+                        disabled={savingField === 'timezone'}
+                        onChange={(val) => {
+                            setTimezone(val);
+                            patchOrg('timezone', { 'settings.timezone': val }, `Time zone updated to ${val}`);
+                        }}
+                        help={`Browser detected: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}
+                        groups={[
+                            { label: 'US Time Zones', options: US_TIMEZONES },
+                            { label: 'International', options: OTHER_TIMEZONES },
+                            ...(!isKnownTz ? [{ label: 'Current', options: [{ value: timezone, label: timezone }] }] : []),
+                        ]}
+                    />
 
-                    <div className="mt-4 flex items-start gap-2 p-3 bg-blue-50 rounded-lg border border-blue-100">
-                        <Navigation className="w-4 h-4 text-blue-600 mt-0.5 flex-shrink-0" />
-                        <div className="text-xs text-blue-800 leading-relaxed">
-                            <strong>Shortest Driving Route:</strong> By default, the system routes technicians to the next closest site to eliminate crisscrossing and minimize drive time. Dispatchers and technicians can customize or reorder these priorities at any time.
-                        </div>
-                    </div>
+                    <SettingsSelectRow
+                        id="sched-hours-start"
+                        label="Workday Start Time"
+                        value={String(operatingHoursStart)}
+                        disabled={savingField === 'operatingHoursStart'}
+                        onChange={(val) => {
+                            const hr = parseInt(val, 10);
+                            setOperatingHoursStart(hr);
+                            const payload: Record<string, any> = { 'settings.operatingHoursStart': hr };
+                            if (operatingHoursEnd <= hr) {
+                                const nextEnd = Math.min(22, hr + 1);
+                                setOperatingHoursEnd(nextEnd);
+                                payload['settings.operatingHoursEnd'] = nextEnd;
+                            }
+                            patchOrg('operatingHoursStart', payload, `Opening hour set to ${formatHour(hr)}`);
+                        }}
+                        options={Array.from({ length: 18 }, (_, i) => i + 5).map(h => ({
+                            value: String(h),
+                            label: formatHour(h),
+                        }))}
+                    />
+
+                    <SettingsSelectRow
+                        id="sched-hours-end"
+                        label="Workday End Time"
+                        value={String(operatingHoursEnd)}
+                        disabled={savingField === 'operatingHoursEnd'}
+                        onChange={(val) => {
+                            const hr = parseInt(val, 10);
+                            setOperatingHoursEnd(hr);
+                            patchOrg('operatingHoursEnd', { 'settings.operatingHoursEnd': hr }, `Closing hour set to ${formatHour(hr)}`);
+                        }}
+                        options={Array.from({ length: 18 }, (_, i) => i + 5).map(h => ({
+                            value: String(h),
+                            label: formatHour(h),
+                            disabled: h <= operatingHoursStart,
+                        }))}
+                    />
                 </div>
-            </div>
+            </SettingsSectionAccordion>
 
-            {/* ─── Material-Aware Scheduling ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm">
-                <div className="px-6 py-5">
-                    <div className="flex items-center gap-4 mb-2">
-                        <div className={`p-3 rounded-xl transition-colors ${
-                            materialSchedulingMode === 'allow_all' ? 'bg-gray-100' :
-                            materialSchedulingMode === 'estimated_availability' ? 'bg-gradient-to-br from-orange-100 to-amber-100' :
-                            'bg-gradient-to-br from-emerald-100 to-green-100'
-                        }`}>
-                            <Package className={`w-6 h-6 ${
-                                materialSchedulingMode === 'allow_all' ? 'text-gray-500' :
-                                materialSchedulingMode === 'estimated_availability' ? 'text-orange-600' :
-                                'text-emerald-600'
-                            }`} />
-                        </div>
-                        <div>
-                            <h2 className="text-lg font-bold text-gray-900">Material-Aware Scheduling</h2>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                Controls whether scheduling considers inventory stock and vendor lead times
-                            </p>
-                        </div>
-                    </div>
+            {/* 3. Outreach Channel & Customer Appointment Confirmations */}
+            <SettingsSectionAccordion
+                id="setting-field-notifications"
+                title="3. Scheduling Channel & Appointment Confirmations"
+                subtitle="Configure how customers are invited to pick a slot and confirmed once booked"
+                summary={`Invite: ${CHANNEL_LABELS[defaultChannel]} • Confirmations: ${jobNotifEnabled ? `${jobNotifTiming}${jobNotifTiming === 'delayed' ? ` (${jobNotifDelayMinutes}m)` : ''}` : 'Off'}`}
+                icon={<Bell className="w-5 h-5" />}
+                iconBgClassName="bg-emerald-50 text-emerald-600"
+                forceOpen={highlightParam === 'jobNotifEnabled' || highlightParam === 'sms'}
+                highlighted={highlightParam === 'jobNotifEnabled'}
+                defaultOpen={false}
+            >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <SettingsSelectRow
+                        id="sched-default-channel"
+                        label="Post-Quote Scheduling Invitation Channel"
+                        value={defaultChannel}
+                        disabled={savingField === 'defaultChannel'}
+                        onChange={(val) => saveChannel(val as DefaultSchedulingChannel)}
+                        options={[
+                            {
+                                value: 'email',
+                                label: 'Email — Send scheduling link via email',
+                                description: 'Used when a customer needs to choose or confirm a slot after approving a quote.',
+                            },
+                            {
+                                value: 'text',
+                                label: 'SMS / Text — Send scheduling options via text',
+                                description: 'Sends two-way SMS scheduling prompts straight to the customer’s mobile phone.',
+                            },
+                            {
+                                value: 'phone',
+                                label: 'AI Phone Call — AI calls customer to schedule',
+                                description: 'Outbound AI receptionist calls the customer to agree on an appointment window.',
+                            },
+                        ]}
+                    />
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-5">
-                        {/* Allow All */}
-                        <button
-                            onClick={() => saveMaterialMode('allow_all')}
-                            disabled={savingMaterialMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                materialSchedulingMode === 'allow_all'
-                                    ? 'border-gray-500 bg-gray-50 shadow-md shadow-gray-100'
-                                    : 'border-gray-200 hover:border-gray-400 bg-white'
-                            }`}
-                        >
-                            {materialSchedulingMode === 'allow_all' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-gray-500" />
-                                </div>
-                            )}
-                            <CalendarCheck className={`w-5 h-5 mb-2 ${materialSchedulingMode === 'allow_all' ? 'text-gray-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">Schedule Anytime</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                Offer all available time slots regardless of material stock levels
-                            </p>
-                        </button>
-
-                        {/* Estimated Availability */}
-                        <button
-                            onClick={() => saveMaterialMode('estimated_availability')}
-                            disabled={savingMaterialMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                materialSchedulingMode === 'estimated_availability'
-                                    ? 'border-orange-500 bg-orange-50/50 shadow-md shadow-orange-100'
-                                    : 'border-gray-200 hover:border-orange-300 bg-white'
-                            }`}
-                        >
-                            {materialSchedulingMode === 'estimated_availability' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-orange-500" />
-                                </div>
-                            )}
-                            <Truck className={`w-5 h-5 mb-2 ${materialSchedulingMode === 'estimated_availability' ? 'text-orange-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">Wait for Materials</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                Only offer slots after materials are estimated to arrive based on vendor lead times
-                            </p>
-                        </button>
-
-                        {/* In-Stock Only */}
-                        <button
-                            onClick={() => saveMaterialMode('in_stock_only')}
-                            disabled={savingMaterialMode}
-                            className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                materialSchedulingMode === 'in_stock_only'
-                                    ? 'border-emerald-500 bg-emerald-50/50 shadow-md shadow-emerald-100'
-                                    : 'border-gray-200 hover:border-emerald-300 bg-white'
-                            }`}
-                        >
-                            {materialSchedulingMode === 'in_stock_only' && (
-                                <div className="absolute top-2 right-2">
-                                    <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                                </div>
-                            )}
-                            <PackageCheck className={`w-5 h-5 mb-2 ${materialSchedulingMode === 'in_stock_only' ? 'text-emerald-600' : 'text-gray-400'}`} />
-                            <h4 className="font-bold text-sm text-gray-900 mb-1">In-Stock Only</h4>
-                            <p className="text-xs text-gray-500 leading-relaxed">
-                                Block scheduling until all required materials are physically in stock
-                            </p>
-                        </button>
-                    </div>
-
-                    <div className="mt-4 flex items-start gap-2 p-3 bg-blue-50 rounded-lg border border-blue-100">
-                        <Info className="w-4 h-4 text-blue-500 mt-0.5 flex-shrink-0" />
-                        <div className="text-xs text-blue-700 leading-relaxed">
-                            <strong>Per-job override:</strong> Technicians can override this setting on individual jobs
-                            from the job details panel. When overridden, the job-level setting takes priority over this
-                            organization default.
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            {/* ─── Material Lead Time Buffer ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm">
-                <div className="px-6 py-5">
-                    <div className="flex items-center gap-4 mb-2">
-                        <div className="p-3 rounded-xl bg-gradient-to-br from-amber-100 to-orange-100">
-                            <Truck className="w-6 h-6 text-orange-600" />
-                        </div>
-                        <div>
-                            <h2 className="text-lg font-bold text-gray-900">Material Lead Time Buffer</h2>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                Additional buffer days added to parts delivery times to account for receiving, inspection, and preparation.
-                            </p>
-                        </div>
-                    </div>
-
-                    <div className="mt-4 max-w-xs">
-                        <label className="block text-xs font-semibold text-gray-700 uppercase tracking-wider mb-2">
-                            Additional Buffer (Business Days)
-                        </label>
-                        <div className="flex items-center gap-3">
-                            <input
-                                type="number"
-                                min="0"
-                                max="30"
-                                value={materialBufferDays}
-                                onChange={(e) => saveMaterialBufferDays(parseInt(e.target.value) || 0)}
-                                disabled={savingBufferDays}
-                                className="w-24 px-3 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-orange-500 text-sm font-medium text-gray-900"
-                            />
-                            <span className="text-sm text-gray-600 font-medium">day(s) buffer</span>
-                            {savingBufferDays && <Loader2 className="w-4 h-4 animate-spin text-gray-400" />}
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            {/* ─── Default Scheduling Channel ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm">
-                <div className="px-6 py-5">
-                    <div className="flex items-center gap-4 mb-2">
-                        <div className="p-3 rounded-xl bg-gradient-to-br from-blue-100 to-cyan-100">
-                            <CalendarCheck className="w-6 h-6 text-blue-600" />
-                        </div>
-                        <div>
-                            <h2 className="text-lg font-bold text-gray-900">Default Scheduling Channel</h2>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                How the system contacts customers to schedule after quote approval
-                            </p>
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-5">
-                        {(['email', 'text', 'phone'] as DefaultSchedulingChannel[]).map((channel) => {
-                            const config = {
-                                email: {
-                                    label: 'Email',
-                                    description: 'Send scheduling link via email',
-                                    activeColor: 'border-blue-500 bg-blue-50/50 shadow-md shadow-blue-100',
-                                    hoverColor: 'hover:border-blue-300',
-                                    checkColor: 'text-blue-500',
-                                    iconColor: 'text-blue-600',
+                    <SettingsBooleanSelect
+                        id="sched-job-notif-enabled"
+                        label="Customer Appointment Confirmations"
+                        value={jobNotifEnabled}
+                        disabled={savingField === 'jobNotifEnabled'}
+                        onChange={(next) => {
+                            setJobNotifEnabled(next);
+                            patchOrg(
+                                'jobNotifEnabled',
+                                {
+                                    'settings.jobScheduledNotification.enabled': next,
+                                    'settings.workflow.notifyCustomerOnSchedule': next,
                                 },
-                                text: {
-                                    label: 'SMS / Text',
-                                    description: 'Send scheduling options via text message',
-                                    activeColor: 'border-green-500 bg-green-50/50 shadow-md shadow-green-100',
-                                    hoverColor: 'hover:border-green-300',
-                                    checkColor: 'text-green-500',
-                                    iconColor: 'text-green-600',
-                                },
-                                phone: {
-                                    label: 'AI Phone Call',
-                                    description: 'AI calls the customer to schedule over the phone',
-                                    activeColor: 'border-violet-500 bg-violet-50/50 shadow-md shadow-violet-100',
-                                    hoverColor: 'hover:border-violet-300',
-                                    checkColor: 'text-violet-500',
-                                    iconColor: 'text-violet-600',
-                                },
-                            }[channel];
-
-                            return (
-                                <button
-                                    key={channel}
-                                    onClick={() => saveChannel(channel)}
-                                    disabled={savingChannel}
-                                    className={`relative text-left p-4 rounded-xl border-2 transition-all ${
-                                        defaultChannel === channel
-                                            ? config.activeColor
-                                            : `border-gray-200 ${config.hoverColor} bg-white`
-                                    }`}
-                                >
-                                    {defaultChannel === channel && (
-                                        <div className="absolute top-2 right-2">
-                                            <CheckCircle2 className={`w-5 h-5 ${config.checkColor}`} />
-                                        </div>
-                                    )}
-                                    <h4 className="font-bold text-sm text-gray-900 mb-1">{config.label}</h4>
-                                    <p className="text-xs text-gray-500 leading-relaxed">
-                                        {config.description}
-                                    </p>
-                                </button>
+                                `Appointment confirmations ${next ? 'enabled' : 'disabled'}`
                             );
-                        })}
-                    </div>
+                        }}
+                        trueLabel="Enabled — Notify customer when job is scheduled"
+                        falseLabel="Disabled — Do not auto-notify on booking"
+                        trueDescription="Automatically notifies the customer once the job is scheduled and assigned to a tech."
+                        falseDescription="No automated appointment confirmation message is sent when dropping jobs onto the calendar."
+                    />
                 </div>
-            </div>
 
-            {/* ─── Scheduling Automation ─── */}
-            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm">
-                <div className="px-6 py-5">
-                    <div className="flex items-center gap-4 mb-2">
-                        <div className="p-3 rounded-xl bg-gradient-to-br from-violet-100 to-indigo-100">
-                            <Settings className="w-6 h-6 text-violet-600" />
-                        </div>
-                        <div>
-                            <h2 className="text-lg font-bold text-gray-900">Scheduling Automation</h2>
-                            <p className="text-sm text-gray-500 mt-0.5">
-                                Automate the transition from job intake/analysis to customer scheduling.
-                            </p>
-                        </div>
-                    </div>
+                {jobNotifEnabled && (
+                    <div className="pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <SettingsSelectRow
+                            id="sched-notif-timing"
+                            label="Confirmation Timing"
+                            value={jobNotifTiming}
+                            disabled={savingField === 'jobNotifTiming'}
+                            onChange={(val) => {
+                                const next = val as JobNotifTiming;
+                                setJobNotifTiming(next);
+                                patchOrg('jobNotifTiming', { 'settings.jobScheduledNotification.timing': next }, `Notification timing: ${next}`);
+                            }}
+                            options={[
+                                {
+                                    value: 'delayed',
+                                    label: 'Delayed Buffer (Allows dispatch adjustments)',
+                                    description: `Waits ${jobNotifDelayMinutes} minutes before sending so dispatchers can adjust tech/time.`,
+                                },
+                                {
+                                    value: 'instant',
+                                    label: 'Instant (Send immediately on schedule)',
+                                    description: 'Dispatches confirmation as soon as the job is scheduled.',
+                                },
+                                {
+                                    value: 'manual',
+                                    label: 'Manual (Dispatcher sends on demand)',
+                                    description: 'Holds auto-send until staff triggers confirmation manually.',
+                                },
+                            ]}
+                        />
 
-                    <div className="mt-5 space-y-4">
-                        <label className="flex items-start gap-3 cursor-pointer p-4 rounded-xl border-2 transition-all border-gray-200 hover:border-violet-300 bg-white">
-                            <input
-                                type="checkbox"
-                                checked={autoApproveScheduling}
-                                onChange={(e) => saveAutoApproveScheduling(e.target.checked)}
-                                disabled={savingAutoApprove}
-                                className="w-4 h-4 text-violet-600 border-gray-300 rounded focus:ring-violet-500 mt-1"
+                        {jobNotifTiming === 'delayed' && (
+                            <SettingsSelectRow
+                                id="sched-notif-delay"
+                                label="Schedule Grace Period"
+                                value={String(jobNotifDelayMinutes)}
+                                disabled={savingField === 'jobNotifDelayMinutes'}
+                                onChange={(val) => {
+                                    const mins = Number(val);
+                                    setJobNotifDelayMinutes(mins);
+                                    patchOrg('jobNotifDelayMinutes', { 'settings.jobScheduledNotification.delayMinutes': mins }, `Grace period set to ${mins} minutes`);
+                                }}
+                                options={[
+                                    { value: '15', label: '15 Minutes', description: 'Short buffer before notifying the customer.' },
+                                    { value: '30', label: '30 Minutes (Recommended)', description: 'Gives dispatchers time to adjust routes before notifying the client.' },
+                                    { value: '45', label: '45 Minutes' },
+                                    { value: '60', label: '1 Hour (60 Minutes)' },
+                                    { value: '120', label: '2 Hours (120 Minutes)' },
+                                ]}
                             />
-                            <div className="flex-1">
-                                <h4 className="font-bold text-sm text-gray-900 mb-1">Full Auto-Scheduling (No Dispatcher Review)</h4>
-                                <p className="text-xs text-gray-500 leading-relaxed">
-                                    When a new job is created, automatically generate the AI quote/recommendation and immediately contact the customer to schedule.
-                                </p>
-                            </div>
-                            {savingAutoApprove && <Loader2 className="w-4 h-4 animate-spin text-gray-400 mt-1" />}
-                        </label>
+                        )}
 
-                        {autoApproveScheduling && (
-                            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 space-y-2 animate-fadeIn">
-                                <div className="flex gap-2.5 items-start">
-                                    <span className="text-lg leading-none">⚠️</span>
-                                    <div>
-                                        <h5 className="font-bold text-sm text-amber-900">Warning: Risk of Inaccurate Estimates</h5>
-                                        <p className="text-xs text-amber-800 leading-relaxed mt-0.5">
-                                            Enabling this option bypasses human dispatcher review. AI-generated quotes, material requirements, and estimated labor pricing will be approved automatically and sent directly to the customer. Any AI hallucinations or cost calculation errors will not be caught before contacting the customer.
-                                        </p>
-                                    </div>
-                                </div>
-                            </div>
+                        <SettingsSelectRow
+                            id="sched-notif-channel"
+                            label="Confirmation Delivery Channel"
+                            value={jobNotifDefaultChannel}
+                            disabled={savingField === 'jobNotifDefaultChannel'}
+                            onChange={(val) => {
+                                const next = val as JobNotifChannel;
+                                setJobNotifDefaultChannel(next);
+                                patchOrg('jobNotifDefaultChannel', { 'settings.jobScheduledNotification.defaultChannel': next }, `Confirmation channel updated`);
+                            }}
+                            options={[
+                                { value: 'customer_preference', label: 'Customer Preference (Recommended)', description: "Follows the customer's stated contact preference." },
+                                { value: 'sms', label: 'SMS Text Message', description: 'Send confirmation via text message.' },
+                                { value: 'email', label: 'Email Confirmation', description: 'Send branded email confirmation.' },
+                                { value: 'phone_call', label: 'AI Phone Call', description: 'Automated voice call confirmation.' },
+                                { value: 'all', label: 'Omni-Channel (SMS + Email)', description: 'Send both SMS and email notices.' },
+                            ]}
+                        />
+
+                        {jobNotifTiming === 'delayed' && (
+                            <SettingsBooleanSelect
+                                id="sched-notif-reset"
+                                label="Reset Grace Timer on Reschedule"
+                                value={jobNotifResetOnReschedule}
+                                disabled={savingField === 'jobNotifResetOnReschedule'}
+                                onChange={(next) => {
+                                    setJobNotifResetOnReschedule(next);
+                                    patchOrg('jobNotifResetOnReschedule', { 'settings.jobScheduledNotification.resetTimerOnReschedule': next }, `Reset grace timer ${next ? 'enabled' : 'disabled'}`);
+                                }}
+                                trueLabel="Yes — Restart grace countdown on changes"
+                                falseLabel="No — Keep original send countdown"
+                                trueDescription="Resets the buffer if time or assigned technician changes during the delay window."
+                                falseDescription="Original confirmation countdown runs even if updated."
+                            />
                         )}
                     </div>
-                </div>
-            </div>
+                )}
+            </SettingsSectionAccordion>
 
-            {/* How It Works */}
-            <div className="bg-gradient-to-br from-gray-50 to-slate-50 rounded-xl border border-gray-200 p-6">
-                <h3 className="text-sm font-bold text-gray-700 mb-3 flex items-center gap-2">
-                    <Info className="w-4 h-4" />
-                    How Material-Aware Scheduling Works
-                </h3>
-                <div className="space-y-3 text-xs text-gray-600 leading-relaxed">
-                    <div className="flex gap-3">
-                        <span className="font-bold text-gray-800 w-5 text-center flex-shrink-0">1.</span>
-                        <span>When a quote is approved, the system checks each material line item against your inventory stock levels.</span>
+            {/* 4. Material-Aware Scheduling & Lead Buffer */}
+            <SettingsSectionAccordion
+                id="sched-section-materials"
+                title="4. Material-Aware Scheduling & Lead Time Buffer"
+                subtitle="Control whether scheduling waits for inventory stock and vendor delivery lead times"
+                summary={`${MATERIAL_LABELS[materialSchedulingMode]} • ${materialBufferDays}d buffer`}
+                icon={<Package className="w-5 h-5" />}
+                iconBgClassName="bg-amber-50 text-amber-600"
+                defaultOpen={false}
+            >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <SettingsSelectRow
+                        id="sched-material-mode"
+                        label="Material Availability Rule"
+                        value={materialSchedulingMode}
+                        disabled={savingField === 'materialMode'}
+                        onChange={(val) => saveMaterialMode(val as MaterialSchedulingMode)}
+                        options={[
+                            {
+                                value: 'allow_all',
+                                label: 'Schedule Anytime (Ignore parts stock)',
+                                description: 'Offer all available time slots regardless of material inventory levels.',
+                            },
+                            {
+                                value: 'estimated_availability',
+                                label: 'Wait for Materials (Use vendor delivery ETA)',
+                                description: 'Only offer slots after parts are estimated to arrive based on vendor lead times.',
+                            },
+                            {
+                                value: 'in_stock_only',
+                                label: 'In-Stock Only (Hold until physically received)',
+                                description: 'Block scheduling until all required materials are physically in stock.',
+                            },
+                        ]}
+                    />
+
+                    <SettingsSelectRow
+                        id="sched-material-buffer"
+                        label="Additional Receiving / Prep Buffer"
+                        value={String(materialBufferDays)}
+                        disabled={savingField === 'bufferDays'}
+                        onChange={(val) => saveMaterialBufferDays(parseInt(val, 10) || 0)}
+                        options={bufferOptions.map(days => ({
+                            value: String(days),
+                            label: days === 0 ? '0 Business Days (No extra buffer)' : `${days} Business Day${days === 1 ? '' : 's'} Buffer`,
+                            description: 'Added onto vendor estimated delivery dates for receiving, inspection, and staging.',
+                        }))}
+                    />
+                </div>
+
+                <div className="bg-blue-50 rounded-xl border border-blue-100 p-3.5 text-xs text-blue-800 space-y-1.5">
+                    <div className="font-bold flex items-center gap-1.5">
+                        <Info className="w-3.5 h-3.5 text-blue-600" />
+                        How Material-Aware Scheduling Works
                     </div>
-                    <div className="flex gap-3">
-                        <span className="font-bold text-gray-800 w-5 text-center flex-shrink-0">2.</span>
-                        <span>For out-of-stock items, it uses the vendor's <strong>Estimated Delivery Days</strong> to calculate when materials will arrive.</span>
-                    </div>
-                    <div className="flex gap-3">
-                        <span className="font-bold text-gray-800 w-5 text-center flex-shrink-0">3.</span>
-                        <span>In <strong>Wait for Materials</strong> mode, slots start from the latest estimated arrival date. In <strong>In-Stock Only</strong> mode, scheduling is blocked and the customer is notified.</span>
-                    </div>
-                    <div className="flex gap-3">
-                        <span className="font-bold text-gray-800 w-5 text-center flex-shrink-0">4.</span>
-                        <span>When blocked jobs' materials arrive (stock is updated), the system automatically unblocks the job and re-initiates scheduling.</span>
+                    <p>
+                        When a quote is approved, inventory stock and vendor lead times are checked automatically. In <strong>Wait for Materials</strong> mode, earliest open slots start after estimated delivery plus your safety buffer. Technicians can override per job from Job Details.
+                    </p>
+                </div>
+            </SettingsSectionAccordion>
+
+            {/* 5. AI Scheduling Metric Priorities */}
+            <SettingsSectionAccordion
+                id="sched-section-priorities"
+                title="5. AI Scheduling Metric Priorities"
+                subtitle="Define the ranking order used by the AI scheduler to score routes and technician slots"
+                summary={`#1 Priority: ${metricPriorities[0]?.replace(/_/g, ' ') || 'Shortest Drive'}`}
+                icon={<Sliders className="w-5 h-5" />}
+                iconBgClassName="bg-indigo-50 text-indigo-600"
+                defaultOpen={false}
+            >
+                <MetricPriorityRanker
+                    priorities={metricPriorities}
+                    onChange={saveMetricPriorities}
+                    compact={false}
+                    showPresets={true}
+                />
+
+                <div className="flex items-start gap-2 p-3 bg-blue-50 rounded-lg border border-blue-100">
+                    <Navigation className="w-4 h-4 text-blue-600 mt-0.5 flex-shrink-0" />
+                    <div className="text-xs text-blue-800 leading-relaxed">
+                        <strong>Shortest Driving Route:</strong> By default, the system routes technicians to the next closest site to minimize windshield time and crisscrossing.
                     </div>
                 </div>
-            </div>
+            </SettingsSectionAccordion>
         </div>
     );
 };

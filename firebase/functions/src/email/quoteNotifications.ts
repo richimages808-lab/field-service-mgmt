@@ -6,6 +6,14 @@ import { autoCreateJobAndQuote } from "../portal";
 import { getFlashModel } from "../ai/aiConfig";
 import { handleQuoteApproved } from "../workflow/quoteApproval";
 import {
+    buildQuoteSmsBody,
+    formatCustomerScopeOfWork,
+    isAutoQuoteDraftEnabled,
+    isFullQuoteAutomationEnabled,
+    normalizeCustomerBaseUrl,
+    shouldAutoSendQuote,
+} from "../twilio/voiceConfig";
+import {
     renderEmailLayout,
     renderEmailButton,
     renderTrackingCodeBlock,
@@ -30,15 +38,17 @@ const APP_BASE_URL = "https://dispatch-box.com";
 
 /**
  * Dynamically resolves the base URL for customer links.
- * Prioritizes client-provided origin, then sandbox project detection, then defaults to production.
+ * Prioritizes client-provided origin (normalizing prod .web.app to dispatch-box.com),
+ * then sandbox project detection, then defaults to production.
  */
 export function getAppBaseUrl(overrideUrl?: string): string {
-    if (overrideUrl && typeof overrideUrl === "string" && overrideUrl.startsWith("http")) {
-        return overrideUrl.replace(/\/+$/, "");
-    }
-    const projectId = process.env.GCLOUD_PROJECT || 
+    const projectId = process.env.GCLOUD_PROJECT ||
                       (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : "");
-    if (projectId === "dispatch-box-sb" || (projectId && projectId.includes("-sb"))) {
+    const isSandbox = projectId === "dispatch-box-sb" || Boolean(projectId && projectId.includes("-sb"));
+    if (overrideUrl && typeof overrideUrl === "string" && overrideUrl.startsWith("http")) {
+        return normalizeCustomerBaseUrl(overrideUrl, isSandbox);
+    }
+    if (isSandbox) {
         return "https://dispatch-box-sb.web.app";
     }
     return process.env.APP_BASE_URL || APP_BASE_URL;
@@ -114,7 +124,7 @@ export async function sendEmailWithLog(
     }
 
     try {
-        await sgMail.send({
+        const [sgRes] = await sgMail.send({
             to,
             from: { email: fromEmail, name: fromName },
             ...(context?.replyTo ? { replyTo: { email: context.replyTo, name: fromName } } : {}),
@@ -122,6 +132,7 @@ export async function sendEmailWithLog(
             html,
             text
         });
+        const sendgridMessageId = sgRes?.headers?.["x-message-id"] || sgRes?.headers?.["X-Message-Id"] || null;
 
         // Log successful send (enriched for customer history)
         await db.collection("email_logs").add({
@@ -134,6 +145,7 @@ export async function sendEmailWithLog(
             type: context?.emailType || "quote_notification",
             orgId: context?.orgId || null,
             direction: "outbound",
+            ...(sendgridMessageId ? { sendgridMessageId } : {}),
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
 
@@ -506,7 +518,8 @@ ${JSON.stringify(after.lineItems, null, 2)}
 2. Ensure there are NO technical tools (like tape measure, wrench, drill, multimeter, level) in materials/line items.
 3. Follow this JSON format strictly and respond ONLY with valid JSON (do not include markdown code block formatting like \`\`\`json):
 {
-  "scopeOfWork": "Updated scope of work description",
+  "scopeOfWork": "Updated internal scope of work description",
+  "customerScopeSummary": "High-level 1-2 sentence customer-facing overview of what will be performed (NO internal step-by-step technician instructions)",
   "lineItems": [
     {
       "id": "existing-uuid-or-new-uuid",
@@ -572,6 +585,10 @@ ${JSON.stringify(after.lineItems, null, 2)}
                 aiRevisionProposal: {
                     lineItems: parsed.lineItems,
                     scopeOfWork: parsed.scopeOfWork || after.scopeOfWork,
+                    customerScopeSummary: formatCustomerScopeOfWork({
+                        customerScopeSummary: parsed.customerScopeSummary,
+                        scopeOfWork: parsed.scopeOfWork || after.scopeOfWork,
+                    }),
                     subtotal,
                     taxAmount,
                     total,
@@ -819,7 +836,7 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
         customerName: quote.customer?.name || "Customer",
         quoteNumber: quote.quoteNumber || `Q-${quoteId.substring(0, 6).toUpperCase()}`,
         total: quote.total || 0,
-        scopeOfWork: quote.scopeOfWork || "See full quote for details.",
+        scopeOfWork: formatCustomerScopeOfWork(quote, "See full quote for details."),
         quoteLink,
         validUntil: validUntilStr,
         companyName,
@@ -862,6 +879,183 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
         trackingCode: trackingCode || undefined,
     };
 });
+
+/**
+ * Mark an AI-generated quote as sent (`status: 'sent'`, `sentAt`, `sentVia`) and dispatch it to
+ * the customer over SMS and/or email. Only called when Full Quote Automation is explicitly enabled
+ * by the organization (and the quote is not flagged out-of-scope).
+ */
+export async function dispatchAutoApprovedQuote(params: {
+    orgId: string;
+    quoteId: string;
+    jobId?: string | null;
+    customerName?: string;
+    customerPhone?: string;
+    customerEmail?: string;
+    preferredChannel?: string;
+    smsFromNumber?: string | null;
+}): Promise<{ sentVia?: string; quoteUrl?: string }> {
+    const { orgId, quoteId, jobId, customerName, customerPhone, customerEmail, preferredChannel, smsFromNumber } = params;
+    const quoteRef = db.collection("quotes").doc(quoteId);
+    const quoteDoc = await quoteRef.get();
+    if (!quoteDoc.exists) {
+        console.warn(`[AutoQuoteDispatch] Quote ${quoteId} not found — skipping dispatch.`);
+        return {};
+    }
+
+    const quote = quoteDoc.data()!;
+    const resolvedEmail = customerEmail || quote.customer?.email || "";
+    const resolvedPhone = customerPhone || quote.customer?.phone || "";
+    const resolvedName = customerName || quote.customer?.name || "Customer";
+    const quoteNumber = quote.quoteNumber || `Q-${quoteId.substring(0, 6).toUpperCase()}`;
+    const total = typeof quote.total === "number" ? quote.total : 0;
+
+    const branding = await getOrgBranding(orgId);
+    const companyName = branding?.companyName || "DispatchBox";
+    const primaryColor = branding?.primaryColor || "#4F46E5";
+    const logoUrl = branding?.logoUrl || "";
+    const fromEmail = branding?.fromEmail || FROM_EMAIL;
+    const fromName = branding?.fromName || companyName;
+    const appBaseUrl = getAppBaseUrl();
+
+    let quoteUrl = `${appBaseUrl}/quote/${quoteId}`;
+    let trackingCode = "";
+    try {
+        trackingCode = await createAccessToken({
+            resourceType: "quote",
+            resourceId: quoteId,
+            orgId,
+            customerEmail: resolvedEmail || undefined,
+            customerPhone: resolvedPhone || undefined,
+            customerName: resolvedName,
+            permissions: ["view", "approve", "decline"],
+            createdBy: "system",
+            expiresInDays: 90,
+        });
+        quoteUrl = `${appBaseUrl}/t/${trackingCode}`;
+    } catch (tokenErr) {
+        console.warn("[AutoQuoteDispatch] Quote token generation failed:", (tokenErr as Error).message);
+    }
+
+    const pref = String(preferredChannel || "").toLowerCase();
+    const wantsSms = Boolean(resolvedPhone) && (/\b(text|sms|both)\b/.test(pref) || (!/\bemail\b/.test(pref) && !resolvedEmail) || !pref);
+    const wantsEmail = Boolean(resolvedEmail) && (/\b(email|both)\b/.test(pref) || !wantsSms);
+
+    let sentSms = false;
+    let sentEmail = false;
+
+    if (wantsSms && resolvedPhone) {
+        try {
+            const { sendSMS } = require("../twilio/sms");
+            const smsBody = buildQuoteSmsBody({
+                orgName: companyName,
+                quoteNumber,
+                total,
+                quoteUrl,
+                isRevision: false,
+            });
+            const smsRes = await sendSMS(resolvedPhone, smsBody, {
+                orgId,
+                fromNumber: smsFromNumber || undefined,
+                customerName: resolvedName,
+                jobId: jobId || quote.job_id || quote.jobId || null,
+                quoteId,
+                quoteNumber,
+            });
+            sentSms = Boolean(smsRes?.success);
+        } catch (smsErr) {
+            console.warn("[AutoQuoteDispatch] Quote SMS failed:", (smsErr as Error).message);
+        }
+    }
+
+    if (wantsEmail && resolvedEmail) {
+        try {
+            let validUntilStr = "30 days";
+            if (quote.validUntil) {
+                const validDate = quote.validUntil.toDate ? quote.validUntil.toDate() : new Date(quote.validUntil);
+                validUntilStr = validDate.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+            }
+            const { html, text } = buildQuoteEmailToCustomer({
+                customerName: resolvedName,
+                quoteNumber,
+                total,
+                scopeOfWork: formatCustomerScopeOfWork(quote, "See full quote for details."),
+                quoteLink: quoteUrl,
+                validUntil: validUntilStr,
+                companyName,
+                primaryColor,
+                logoUrl,
+                phone: branding?.phone,
+                email: branding?.fromEmail,
+                address: branding?.address,
+                website: branding?.website,
+            });
+            sentEmail = await sendEmailWithLog(
+                resolvedEmail,
+                `Your Service Quote from ${companyName} — ${quoteNumber}`,
+                html,
+                text,
+                fromEmail,
+                fromName,
+                {
+                    orgId,
+                    emailType: "quote_sent",
+                    replyTo: branding?.emailPrefix ? `${branding.emailPrefix}+Q-${quoteId}@service.dispatch-box.com` : undefined,
+                }
+            );
+        } catch (emailErr) {
+            console.warn("[AutoQuoteDispatch] Quote email failed:", (emailErr as Error).message);
+        }
+
+        if (!sentEmail && !sentSms && resolvedPhone) {
+            try {
+                const { sendSMS } = require("../twilio/sms");
+                const smsBody = buildQuoteSmsBody({
+                    orgName: companyName,
+                    quoteNumber,
+                    total,
+                    quoteUrl,
+                    isRevision: false,
+                });
+                const fallbackRes = await sendSMS(resolvedPhone, smsBody, {
+                    orgId,
+                    fromNumber: smsFromNumber || undefined,
+                    customerName: resolvedName,
+                    jobId: jobId || quote.job_id || quote.jobId || null,
+                    quoteId,
+                    quoteNumber,
+                });
+                sentSms = Boolean(fallbackRes?.success);
+            } catch (fallbackErr) {
+                console.warn("[AutoQuoteDispatch] Fallback SMS failed:", (fallbackErr as Error).message);
+            }
+        }
+    }
+
+    const sentVia = sentSms && sentEmail ? "both" : sentEmail ? "email" : sentSms ? "sms" : undefined;
+    if (sentVia) {
+        const updateData: any = {
+            status: "sent",
+            sentAt: admin.firestore.FieldValue.serverTimestamp(),
+            sentVia,
+            autoSent: true,
+        };
+        if (trackingCode) updateData.accessToken = trackingCode;
+        if (sentEmail && resolvedEmail) {
+            updateData.emailSentAt = admin.firestore.FieldValue.serverTimestamp();
+            updateData.emailSentTo = resolvedEmail;
+        }
+        if (sentSms && resolvedPhone) {
+            updateData.smsSentAt = admin.firestore.FieldValue.serverTimestamp();
+            updateData.smsSentTo = resolvedPhone;
+        }
+        await quoteRef.update(updateData).catch((e) =>
+            console.warn("[AutoQuoteDispatch] Failed to update quote status after send:", (e as Error).message)
+        );
+    }
+
+    return { sentVia, quoteUrl };
+}
 
 // ============================================
 // CALLABLE: GENERATE AI QUOTE REVISION
@@ -1223,9 +1417,13 @@ export const onNewTicketCreated = functions.runWith({ timeoutSeconds: 300, memor
         if (isPortalSource) {
             const isQuoteRequest = source === 'WEBSITE_PORTAL_QUOTE' || ticket.intent === 'quote_request';
 
-            // Check if org has auto-quote enabled, or if it's a quote request
+            // Respect separated Quotes Automation ('manual' | 'partial' | 'auto') when configured
             const orgDoc = await db.collection('organizations').doc(orgId).get();
-            const autoQuoteEnabled = isQuoteRequest || (orgDoc.exists ? orgDoc.data()?.autoQuoteEnabled === true : false);
+            const orgData = orgDoc.exists ? orgDoc.data() : undefined;
+            const hasExplicitQuoteAuto = typeof orgData?.automation?.quotes === 'string';
+            const autoQuoteEnabled = hasExplicitQuoteAuto
+                ? isAutoQuoteDraftEnabled(orgData)
+                : (isQuoteRequest || isAutoQuoteDraftEnabled(orgData));
 
             if (autoQuoteEnabled) {
                 console.log(`[TicketNotify] Starting background AI quote generation for ticket ${snap.id} (source: ${source})`);
@@ -1288,11 +1486,25 @@ export const onNewTicketCreated = functions.runWith({ timeoutSeconds: 300, memor
                         }
                     }
 
-                    // NOTE: The AI quote is now ready for tech review in the dashboard.
-                    // The tech will review, adjust, and send it to the customer manually.
-                    // No automatic "quote ready" email is sent to the customer.
-
-
+                    const fullAutoQuote = isFullQuoteAutomationEnabled(orgData);
+                    if (
+                        autoQuoteResult.quoteId &&
+                        shouldAutoSendQuote({ fullAutoQuote, outOfScope: autoQuoteResult.scopeReview?.outOfScope })
+                    ) {
+                        await dispatchAutoApprovedQuote({
+                            orgId,
+                            quoteId: autoQuoteResult.quoteId,
+                            jobId: autoQuoteResult.jobId,
+                            customerName: ticket.requestorName || ticket.customerName || 'Customer',
+                            customerEmail: ticket.requestorEmail || undefined,
+                            customerPhone: ticket.requestorPhone || undefined,
+                            preferredChannel: ticket.requestorEmail ? 'email' : 'sms',
+                        });
+                        console.log(`[TicketNotify] Full quote automation enabled — auto-dispatched quote ${autoQuoteResult.quoteId}`);
+                    } else {
+                        // Safe default: hold generated draft quote for dispatcher/tech review before contacting customer.
+                        console.log(`[TicketNotify] Quote ${autoQuoteResult.quoteId || 'none'} held in draft for dispatcher/tech review (fullAuto=${fullAutoQuote}, outOfScope=${Boolean(autoQuoteResult.scopeReview?.outOfScope)})`);
+                    }
 
                     console.log(`[TicketNotify] Background AI quote completed: job=${autoQuoteResult.jobId}, quote=${autoQuoteResult.quoteId}`);
                 } catch (aiErr) {

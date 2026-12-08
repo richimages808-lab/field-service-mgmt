@@ -25,6 +25,7 @@ import { InstructionsTab } from './ai-phone-agent/tabs/InstructionsTab';
 import { CallLogsTab } from './ai-phone-agent/tabs/CallLogsTab';
 import { PreviewTab } from './ai-phone-agent/tabs/PreviewTab';
 import { WorkflowsTab } from './ai-phone-agent/tabs/WorkflowsTab';
+import { SettingsSelectRow } from '../../components/settings/SettingsDropdownUI';
 
 // ============================================================
 // TYPES
@@ -513,37 +514,55 @@ export const AIPhoneAgent: React.FC<AIPhoneAgentProps> = ({ isEmbedded }) => {
                         </div>
                     </div>
                 ) : (
-                    /* Active Agent — Tabbed Interface */
-                    <div className="flex gap-8">
-                        {/* Sidebar Tabs */}
-                        <div className="w-56 flex-shrink-0">
-                            <div className="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-2 sticky top-28">
-                                {TABS.map(tab => {
-                                    const Icon = tab.icon;
-                                    return (
-                                        <button
-                                            key={tab.id}
-                                            onClick={() => setActiveTab(tab.id)}
-                                            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${activeTab === tab.id
-                                                    ? 'bg-violet-50 text-violet-700 shadow-sm'
-                                                    : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-                                                }`}
-                                        >
-                                            <Icon className="w-4 h-4 flex-shrink-0" />
-                                            {tab.label}
-                                        </button>
-                                    );
-                                })}
+                    /* Active Agent — Dropdown Section Switcher (embedded & mobile) + Sidebar (desktop standalone) */
+                    <div className={isEmbedded ? 'space-y-4' : 'flex flex-col md:flex-row gap-6 md:gap-8'}>
+                        {/* Dropdown navigation when embedded inside Org Settings or on smaller viewports */}
+                        <div className={isEmbedded ? '' : 'md:hidden'}>
+                            <SettingsSelectRow
+                                id="ai-phone-agent-tab-select"
+                                label="AI Phone Agent Section"
+                                value={activeTab}
+                                onChange={(val) => setActiveTab(val as TabId)}
+                                badge="Agent Active"
+                                help={getTabExplanation()}
+                                options={TABS.map(tab => ({
+                                    value: tab.id,
+                                    label: tab.label,
+                                }))}
+                            />
+                        </div>
 
-                                {/* Status indicator */}
-                                <div className="mt-4 px-3 py-2 border-t border-gray-100">
-                                    <div className="flex items-center gap-2 text-xs">
-                                        <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                                        <span className="text-gray-500">Agent Active</span>
+                        {/* Sidebar Tabs (standalone desktop only) */}
+                        {!isEmbedded && (
+                            <div className="hidden md:block w-56 flex-shrink-0">
+                                <div className="bg-white rounded-2xl border border-gray-200/80 shadow-sm p-2 sticky top-28">
+                                    {TABS.map(tab => {
+                                        const Icon = tab.icon;
+                                        return (
+                                            <button
+                                                key={tab.id}
+                                                onClick={() => setActiveTab(tab.id)}
+                                                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${activeTab === tab.id
+                                                        ? 'bg-violet-50 text-violet-700 shadow-sm'
+                                                        : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                                                    }`}
+                                            >
+                                                <Icon className="w-4 h-4 flex-shrink-0" />
+                                                {tab.label}
+                                            </button>
+                                        );
+                                    })}
+
+                                    {/* Status indicator */}
+                                    <div className="mt-4 px-3 py-2 border-t border-gray-100">
+                                        <div className="flex items-center gap-2 text-xs">
+                                            <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                                            <span className="text-gray-500">Agent Active</span>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
-                        </div>
+                        )}
 
                         {/* Main Content */}
                         <div className="flex-1 min-w-0">

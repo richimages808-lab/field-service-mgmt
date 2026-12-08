@@ -4,6 +4,7 @@ import * as sgMail from "@sendgrid/mail";
 import { createAccessToken } from "./accessTokens";
 import { sendJobScheduledCommunication } from "./customerCommunication";
 import { sendSMS } from "./twilio/sms";
+import { resolveFollowUpAutomation } from "./workflow/automationModes";
 
 const twilio = require("twilio");
 
@@ -80,10 +81,24 @@ export const processAppointmentReminders = functions.pubsub
 
             if (!snapshot.empty) {
                 console.log(`Processing ${snapshot.size} pending appointment reminders.`);
+                const orgFollowUpCache = new Map<string, string>();
 
                 const promises = snapshot.docs.map(async (doc) => {
                     const reminder = doc.data();
                     try {
+                        if (reminder.orgId) {
+                            let mode = orgFollowUpCache.get(reminder.orgId);
+                            if (!mode) {
+                                const orgSnap = await db.collection("organizations").doc(reminder.orgId).get();
+                                mode = resolveFollowUpAutomation(orgSnap.exists ? orgSnap.data() : {});
+                                orgFollowUpCache.set(reminder.orgId, mode);
+                            }
+                            if (mode === "manual") {
+                                console.log(`[AppointmentReminders] Skipping reminder ${doc.id} — org ${reminder.orgId} followUps is manual.`);
+                                await doc.ref.update({ status: "skipped_manual", updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+                                return;
+                            }
+                        }
                         // Generate/resolve a token link for the appointment
                         let trackingUrl = '';
                         if (reminder.ticketId || reminder.jobId) {

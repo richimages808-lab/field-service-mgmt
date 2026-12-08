@@ -1,6 +1,7 @@
 import * as functions from 'firebase-functions';
 import * as admin from 'firebase-admin';
 import { getAppBaseUrl } from './appLinks';
+import { formatCustomerScopeOfWork } from './twilio/voiceConfig';
 const Stripe = require('stripe');
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || functions.config().stripe?.secret_key || 'sk_test_fake', {
@@ -120,38 +121,10 @@ export const getStripeConnectDashboardUrl = functions.https.onCall(async (data, 
  * high-level assessment. Stripe limits product descriptions to ~500 chars.
  */
 function buildStripeDescription(quote: any): string {
-    // Prefer the customer's original request as a brief anchor
-    const customerRequest = quote.customerDescription || quote.request?.description || '';
-
-    // Try to extract just the assessment portion from scopeOfWork
-    // scopeOfWork format: "Assessment: ... Proposed Work: Step 1: ... Customer Request: ..."
-    let assessment = '';
-    if (quote.scopeOfWork) {
-        const scope = quote.scopeOfWork as string;
-        // Extract everything between "Assessment:" and "Proposed Work:" (or "Step 1:")
-        const assessmentMatch = scope.match(/Assessment:\s*([\s\S]*?)(?:\s*Proposed Work:|Step\s*1[:\.]|$)/i);
-        if (assessmentMatch && assessmentMatch[1].trim()) {
-            assessment = assessmentMatch[1].trim();
-        } else {
-            // No "Assessment:" header — take the first sentence or two before any "Step" references
-            const beforeSteps = scope.split(/\bStep\s*\d/i)[0].trim();
-            assessment = beforeSteps || scope;
-        }
-    }
-
-    // Build the final description: assessment + customer request, capped at 500 chars
-    let description = assessment || customerRequest || 'Service work as quoted';
-
-    // If we have a customer request and it's different from the assessment, append it
-    if (customerRequest && assessment && !assessment.toLowerCase().includes(customerRequest.toLowerCase().slice(0, 30))) {
-        description = `${assessment}\n\nCustomer Request: ${customerRequest}`;
-    }
-
-    // Stripe product descriptions should be concise — cap at 500 chars
+    const description = formatCustomerScopeOfWork(quote, 'Service work as quoted');
     if (description.length > 500) {
-        description = description.slice(0, 497) + '...';
+        return description.slice(0, 497) + '...';
     }
-
     return description;
 }
 

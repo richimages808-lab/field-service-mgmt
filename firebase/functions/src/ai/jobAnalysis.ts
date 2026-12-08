@@ -6,6 +6,7 @@ import { getFlashModel, getLatestFlashModelName } from './aiConfig';
 import { searchVendorsForMaterial } from '../portal';
 import { sanitizeForFirestore } from '../utils/sanitize';
 import { filterOutOfScopeParts, isInventoryMatchCompatible, buildScopeRelevancePromptRules, assessServiceScope, SERVICE_SCOPE_JSON_SCHEMA, ServiceScopeReview } from './scopeRelevance';
+import { resolveJobAutomation } from '../workflow/automationModes';
 
 const db = admin.firestore();
 
@@ -722,6 +723,8 @@ When recommending "partsNeeded", prioritize standard items from these categories
         assistantRole = `You are an expert field service technician assistant representing ${orgProfile.businessName || 'a field service contractor'} specializing strictly in ${trade} (${specialty}).`;
     }
 
+    const ratesAndCatalogContext = formatOrgRatesAndCatalogPrompt(orgProfile);
+
     return `${assistantRole} Analyze this service request and provide a detailed, complete estimate strictly within their trade scope.
 
 **Service Request:**
@@ -731,7 +734,7 @@ When recommending "partsNeeded", prioritize standard items from these categories
 - Customer: ${job.customer.name || 'Not specified'}
 - Location: ${job.customer.address || 'Not specified'}
 ${job.site_name ? `- Site: ${job.site_name}` : ''}
-${inventoryContext}${workHistoryContext}${previousEstimateContext}${tradeScopeContext}${orgPatterns ? `\n\n${orgPatterns}` : ''}
+${inventoryContext}${workHistoryContext}${previousEstimateContext}${tradeScopeContext}${ratesAndCatalogContext}${orgPatterns ? `\n\n${orgPatterns}` : ''}
 ${buildScopeRelevancePromptRules(effectiveDescription, orgProfile?.industry)}
 
 **Please provide a structured analysis in the following JSON format:**
@@ -867,6 +870,22 @@ export const autoAnalyzeNewJob = functions.firestore
         }
 
         try {
+            // Check Jobs Automation setting ('manual' | 'partial' | 'auto')
+            let orgData: any = null;
+            if (job.org_id) {
+                try {
+                    const orgDoc = await db.collection('organizations').doc(job.org_id).get();
+                    orgData = orgDoc.exists ? orgDoc.data() : null;
+                } catch (orgErr) {
+                    console.warn(`[autoAnalyzeNewJob] Failed to load org ${job.org_id} for Jobs Automation check:`, orgErr);
+                }
+            }
+            const jobAutomation = resolveJobAutomation(orgData);
+            if (jobAutomation === 'manual') {
+                console.log(`[autoAnalyzeNewJob] Jobs automation set to 'manual' for org ${job.org_id} — skipping AI job analysis.`);
+                return;
+            }
+
             // Fetch technician's inventory if assigned
             const techInventory = job.assigned_tech_id
                 ? await fetchTechInventory(job.assigned_tech_id)
@@ -927,22 +946,16 @@ export const autoAnalyzeNewJob = functions.firestore
             const scopeReview = buildScopeReview(job.request?.description || '', orgProfile, recommendation, job.scopeReview);
             recommendation.scopeReview = scopeReview;
 
-            // Fetch org profile to check for auto-scheduling settings
+            // Check Jobs Automation setting: only 'auto' auto-creates/approves job quotes automatically
+            // (quote-request jobs & out-of-scope requests still require human review).
             const orgId = job.org_id;
-            let autoApprove = false;
-            // Quote request jobs (quote_pending status or ticket-linked) must never be auto-approved without tech & customer sign off.
-            // Out-of-scope requests must be reviewed by a dispatcher first.
             const isQuoteRequestJob = job.status === 'quote_pending' || !!job.ticketId;
-            if (orgId && !isQuoteRequestJob && scopeReview.status !== 'needs_review') {
-                try {
-                    const orgDoc = await db.collection('organizations').doc(orgId).get();
-                    if (orgDoc.exists) {
-                        autoApprove = !!orgDoc.data()?.autoApproveScheduling;
-                    }
-                } catch (orgErr) {
-                    console.warn(`[autoAnalyzeNewJob] Failed to check autoApproveScheduling for org ${orgId}:`, orgErr);
-                }
-            }
+            const autoApprove = Boolean(
+                orgId &&
+                !isQuoteRequestJob &&
+                scopeReview.status !== 'needs_review' &&
+                jobAutomation === 'auto'
+            );
 
             if (autoApprove) {
                 console.log(`[autoAnalyzeNewJob] Auto-scheduling enabled for org ${orgId}. Generating auto-approved quote...`);
@@ -950,10 +963,10 @@ export const autoAnalyzeNewJob = functions.firestore
                 const lineItems: any[] = [];
                 let total = 0;
 
-                // Labor item
+                // Labor item (calibrated from company's configured hourly rate)
                 const durationMinutes = recommendation.estimatedDuration || 60;
                 const hours = durationMinutes / 60;
-                const laborRate = 120; // default standard labor rate
+                const laborRate = orgProfile?.rateCard?.baseHourlyRate || 120;
                 const laborTotal = Math.round(hours * laborRate * 100) / 100;
                 lineItems.push({
                     description: `${job.request?.type || 'Service'} Labor`,
@@ -963,6 +976,18 @@ export const autoAnalyzeNewJob = functions.firestore
                     type: 'labor'
                 });
                 total += laborTotal;
+
+                const tripFee = orgProfile?.rateCard?.driveTimeCharge || 0;
+                if (tripFee > 0) {
+                    lineItems.push({
+                        description: 'Service Call / Trip Charge',
+                        quantity: 1,
+                        unitPrice: tripFee,
+                        total: tripFee,
+                        type: 'travel'
+                    });
+                    total += tripFee;
+                }
 
                 // Material items
                 if (recommendation.partsNeeded && recommendation.partsNeeded.length > 0) {
@@ -1052,12 +1077,68 @@ export interface OrgTradeProfile {
         name: string;
         description?: string;
         category?: string;
+        unit_price?: number;
+        unit?: string;
+        estimated_duration_minutes?: number;
         active?: boolean;
     }>;
+    catalogItems?: Array<{
+        name: string;
+        type: 'service' | 'material';
+        unit_price: number;
+        unit?: string;
+        description?: string;
+        estimatedDuration?: number;
+    }>;
+    rateCard?: {
+        baseHourlyRate?: number;
+        materialMarkup?: number;
+        driveTimeCharge?: number;
+    };
     businessName?: string;
     workCategories?: Array<{ id?: string; name: string; subcategories?: string[]; subSubcategories?: Record<string, string[]> }>;
     toolCategories?: Array<{ id?: string; name: string; subcategories?: string[]; subSubcategories?: Record<string, string[]> }>;
     materialCategories?: Array<{ id?: string; name: string; subcategories?: string[]; subSubcategories?: Record<string, string[]> }>;
+}
+
+/**
+ * Format company default rates and priced catalog items for Gemini estimating/quoting prompts.
+ */
+export function formatOrgRatesAndCatalogPrompt(orgProfile?: OrgTradeProfile): string {
+    if (!orgProfile) return '';
+    const lines: string[] = [];
+
+    if (orgProfile.rateCard) {
+        const rc = orgProfile.rateCard;
+        const rateParts: string[] = [];
+        if (typeof rc.baseHourlyRate === 'number' && rc.baseHourlyRate > 0) rateParts.push(`Hourly Labor Rate: $${rc.baseHourlyRate}/hr`);
+        if (typeof rc.materialMarkup === 'number' && rc.materialMarkup >= 0) rateParts.push(`Material Markup: ${rc.materialMarkup}%`);
+        if (typeof rc.driveTimeCharge === 'number' && rc.driveTimeCharge > 0) rateParts.push(`Service Call / Trip Fee: $${rc.driveTimeCharge}`);
+        if (rateParts.length > 0) {
+            lines.push(`- Standard Company Rates: ${rateParts.join(' | ')}`);
+        }
+    }
+
+    const catalogLines: string[] = [];
+    if (Array.isArray(orgProfile.catalogItems) && orgProfile.catalogItems.length > 0) {
+        for (const item of orgProfile.catalogItems.slice(0, 30)) {
+            const unitLabel = item.unit ? ` (${item.unit.replace(/_/g, ' ')})` : '';
+            const durLabel = item.estimatedDuration ? `, ~${item.estimatedDuration} min` : '';
+            catalogLines.push(`  • [${item.type === 'material' ? 'MATERIAL' : 'SERVICE'}] ${item.name} — $${Number(item.unit_price || 0).toFixed(2)}${unitLabel}${durLabel}${item.description ? `: ${item.description}` : ''}`);
+        }
+    } else if (Array.isArray(orgProfile.servicesOffered)) {
+        for (const s of orgProfile.servicesOffered.filter(x => x && x.unit_price && x.unit_price > 0).slice(0, 20)) {
+            const unitLabel = s.unit ? ` (${s.unit.replace(/_/g, ' ')})` : '';
+            catalogLines.push(`  • [SERVICE] ${s.name} — $${Number(s.unit_price).toFixed(2)}${unitLabel}${s.estimated_duration_minutes ? `, ~${s.estimated_duration_minutes} min` : ''}`);
+        }
+    }
+
+    if (catalogLines.length > 0) {
+        lines.push(`- Priced Company Services & Catalog Rates (reference these for realistic duration and pricing):\n${catalogLines.join('\n')}`);
+    }
+
+    if (lines.length === 0) return '';
+    return `\n\n**COMPANY PRICING BENCHMARKS & CATALOG:**\n${lines.join('\n')}`;
 }
 
 /**
@@ -1080,12 +1161,28 @@ function formatCategoryList(categories?: Array<{ id?: string; name: string; subc
  */
 async function fetchOrgProfile(orgId: string): Promise<OrgTradeProfile | undefined> {
     try {
-        const orgDoc = await db.collection('organizations').doc(orgId).get();
+        const [orgDoc, catalogSnap] = await Promise.all([
+            db.collection('organizations').doc(orgId).get(),
+            db.collection('products_services').where('org_id', '==', orgId).limit(50).get().catch(() => null),
+        ]);
         if (!orgDoc.exists) return undefined;
         const data = orgDoc.data();
         const rawServices = data?.settings?.servicesOffered || [];
         const activeServices = Array.isArray(rawServices) ? rawServices.filter((s: any) => s.active !== false) : [];
         const invSettings = data?.inventorySettings || {};
+        const catalogItems = catalogSnap && !catalogSnap.empty
+            ? catalogSnap.docs.map(d => {
+                const cd = d.data() || {};
+                return {
+                    name: String(cd.name || ''),
+                    type: (cd.type === 'material' ? 'material' : 'service') as 'service' | 'material',
+                    unit_price: Number(cd.unit_price) || 0,
+                    unit: cd.unit,
+                    description: cd.description,
+                    estimatedDuration: cd.estimatedDuration || cd.estimated_duration_minutes,
+                };
+            }).filter(c => c.name)
+            : [];
 
         return {
             industry: data?.settings?.industry || data?.industry || 'General Field Service',
@@ -1094,6 +1191,12 @@ async function fetchOrgProfile(orgId: string): Promise<OrgTradeProfile | undefin
                 ? activeServices.map((s: any) => s.name)
                 : (data?.services || data?.settings?.serviceTypes),
             servicesOffered: activeServices,
+            catalogItems,
+            rateCard: {
+                baseHourlyRate: data?.rateCard?.baseHourlyRate ?? data?.settings?.defaultHourlyRate,
+                materialMarkup: data?.rateCard?.materialMarkup ?? data?.settings?.materialMarkup,
+                driveTimeCharge: data?.rateCard?.driveTimeCharge ?? data?.settings?.driveTimeCharge,
+            },
             businessName: data?.dbaName || data?.name || data?.businessName || 'Service Provider',
             workCategories: Array.isArray(invSettings.workCategories) ? invSettings.workCategories : [],
             toolCategories: Array.isArray(invSettings.toolCategories) ? invSettings.toolCategories : [],
@@ -1177,7 +1280,7 @@ Reference what you see in the photos in your "diagnosis" field. For example:
   "Based on the photos, the leak appears to originate from a corroded copper fitting near the shut-off valve..."
   Do NOT say "no photos were provided" or "cannot determine from photos" — you can see them right here.
 ` : '- Photos Available: 0'}
-${inventoryList}${orgContext}${categoriesContext}${orgPatterns || ''}
+${inventoryList}${orgContext}${categoriesContext}${formatOrgRatesAndCatalogPrompt(orgProfile)}${orgPatterns || ''}
 ${buildScopeRelevancePromptRules(job.request?.description || '', orgProfile?.industry)}
 
 **Please provide a structured analysis in the following JSON format:**

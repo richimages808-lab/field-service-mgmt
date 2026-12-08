@@ -1,3 +1,5 @@
+import { resolveQuoteAutomation } from '../workflow/automationModes';
+
 export interface VoiceServiceItem {
     name: string;
     description: string;
@@ -51,6 +53,7 @@ export interface ResolvedVoiceSettings {
     maxTurns: number;
     callForwardNumber?: string;
     callbackMode: string;
+    fullQuoteAutomation: boolean;
     enableFallbackCommunication: boolean;
     requireConfirmation: boolean;
     confirmationTemplate?: string;
@@ -453,6 +456,7 @@ export function resolveVoiceAgentSettings(params: {
         maxTurns,
         callForwardNumber,
         callbackMode: String(orgData.callbackMode || voiceConfig.callbackMode || 'with_quote'),
+        fullQuoteAutomation: isFullQuoteAutomationEnabled(orgData),
         enableFallbackCommunication: profile.collection?.enableFallbackCommunication !== false,
         requireConfirmation: profile.collection?.requireConfirmation === true,
         confirmationTemplate,
@@ -771,4 +775,161 @@ export async function syncOrgDetailsToVoiceConfig(
     updates.updatedAt = new Date().toISOString();
     await vapiRef.set(updates, { merge: true });
     return true;
+}
+
+/**
+ * Fallback A2P-verified 10DLC sender used until multi-tenant orgs complete dedicated A2P campaigns.
+ */
+export function getApprovedA2pSmsNumber(): string {
+    const raw = process.env.TWILIO_A2P_SMS_NUMBER || '+18085567141';
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length === 10) return `+1${digits}`;
+    if (digits.length >= 11) return `+${digits}`;
+    return raw;
+}
+
+/**
+ * Resolve the outbound SMS `From` number: use the org's own number ONLY if dedicated A2P approval
+ * is active, otherwise route through the shared A2P-verified sender to avoid carrier 30034 drops.
+ */
+export function resolveOutboundSmsSender(params: {
+    requestedFrom?: string | null;
+    orgHasDedicatedApprovedSms?: boolean;
+}): string {
+    const requested = (params.requestedFrom || '').trim();
+    if (params.orgHasDedicatedApprovedSms && requested) {
+        const digits = requested.replace(/\D/g, '');
+        if (digits.length === 10) return `+1${digits}`;
+        if (digits.length >= 11) return `+${digits}`;
+        return requested;
+    }
+    return getApprovedA2pSmsNumber();
+}
+
+const CANONICAL_PROD_APP_URL = 'https://dispatch-box.com';
+const SANDBOX_APP_URL = 'https://dispatch-box-sb.web.app';
+const PROD_FIREBASE_HOST_RE = /^https:\/\/maintenancemanager-c5533\.(web\.app|firebaseapp\.com)\/?$/i;
+
+/**
+ * Resolve customer-facing base URL, normalizing production Firebase Hosting origins
+ * (.web.app / .firebaseapp.com) to dispatch-box.com so SMS & email links match our registered brand.
+ */
+export function normalizeCustomerBaseUrl(overrideUrl?: string, isSandbox: boolean = false): string {
+    if (overrideUrl && typeof overrideUrl === 'string' && overrideUrl.startsWith('http')) {
+        const clean = overrideUrl.replace(/\/+$/, '');
+        if (!isSandbox && PROD_FIREBASE_HOST_RE.test(clean)) {
+            return CANONICAL_PROD_APP_URL;
+        }
+        return clean;
+    }
+    return isSandbox ? SANDBOX_APP_URL : CANONICAL_PROD_APP_URL;
+}
+
+/**
+ * Format carrier-compliant quote notification SMS containing company name, branded URL, and STOP opt-out.
+ */
+export function buildQuoteSmsBody(params: {
+    orgName?: string | null;
+    quoteNumber?: string | null;
+    total?: number | null;
+    quoteUrl: string;
+    isRevision?: boolean;
+}): string {
+    const brand = (params.orgName || 'DispatchBox').trim();
+    const actionLabel = params.isRevision ? 'updated quote' : 'quote';
+    const quoteRef = params.quoteNumber ? ` ${String(params.quoteNumber).trim()}` : '';
+    const amountSuffix =
+        typeof params.total === 'number' && Number.isFinite(params.total)
+            ? ` for $${params.total.toFixed(2)}`
+            : '';
+    return `${brand}: Your ${actionLabel}${quoteRef}${amountSuffix} is ready for review! View and approve it here: ${params.quoteUrl}  Reply STOP to opt out.`;
+}
+
+/**
+ * Whether AI draft/auto quotes should be generated on intake (`quotes !== 'manual'`).
+ */
+export function isAutoQuoteDraftEnabled(orgData?: any): boolean {
+    return resolveQuoteAutomation(orgData) !== 'manual';
+}
+
+/**
+ * Whether the organization has enabled Full Quote Automation (`quotes === 'auto'`),
+ * auto-approving & sending newly generated quotes without waiting for dispatcher or technician review.
+ */
+export function isFullQuoteAutomationEnabled(orgData?: any): boolean {
+    return resolveQuoteAutomation(orgData) === 'auto';
+}
+
+/**
+ * Determine whether an AI-generated quote should be marked sent and dispatched directly to
+ * the customer, or held in draft awaiting dispatcher/tech review.
+ */
+export function shouldAutoSendQuote(params: {
+    fullAutoQuote?: boolean;
+    outOfScope?: boolean;
+}): boolean {
+    return params.fullAutoQuote === true && !params.outOfScope;
+}
+
+/**
+ * Extract a concise, high-level customer-facing summary from a quote or scope string.
+ * Removes internal technician step-by-step procedures (`Proposed Work: Step 1...`), metadata tags,
+ * and third-person boilerplate while keeping full technical details intact internally for staff.
+ */
+export function formatCustomerScopeOfWork(
+    quoteOrScope?: string | { customerScopeSummary?: string; scopeOfWork?: string; customerDescription?: string } | null,
+    fallback: string = 'Service and repair as requested.'
+): string {
+    if (!quoteOrScope) return fallback;
+
+    const cleanTags = (text: string): string => text
+        .replace(/^\[(?:Refined AI Estimate Iteration v\d+|Portal Quote Request|Public Portal Request)\]\s*/gim, '')
+        .replace(/^Category of Work:.*$/gim, '')
+        .replace(/^Urgency:\s*[a-z0-9_-]+\s*/gim, '')
+        .replace(/\n*Safety Notes:[\s\S]*$/i, '')
+        .trim();
+
+    const stripStepDetails = (text: string): string => text
+        .replace(/\n*Proposed Work:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .replace(/\bStep\s*1\s*[:\.-][\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .trim();
+
+    const polishLeadIn = (text: string): string => {
+        const cleaned = text
+            .replace(/^(?:Assessment|Summary|Overview)\s*:\s*/i, '')
+            .replace(/^(?:The\s+)?customer\s+(?:is\s+requesting|needs|wants|would\s+like)\s+(?:to\s+have\s+|the\s+|a\s+)?/i, '')
+            .trim();
+        if (!cleaned) return '';
+        return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    };
+
+    if (typeof quoteOrScope === 'object' && quoteOrScope.customerScopeSummary?.trim()) {
+        const explicit = polishLeadIn(stripStepDetails(cleanTags(quoteOrScope.customerScopeSummary)));
+        if (explicit) return explicit;
+    }
+
+    const rawScope = typeof quoteOrScope === 'string'
+        ? quoteOrScope
+        : (quoteOrScope.scopeOfWork || quoteOrScope.customerDescription || '');
+    const normalized = cleanTags(rawScope);
+    if (!normalized) return fallback;
+
+    const assessmentMatch = normalized.match(/Assessment:\s*([\s\S]*?)(?=\n*Proposed Work:|\n*Customer Request:|\bStep\s*1\s*[:\.-]|$)/i);
+    if (assessmentMatch && assessmentMatch[1]?.trim()) {
+        const summary = polishLeadIn(stripStepDetails(assessmentMatch[1]));
+        if (summary) return summary;
+    }
+
+    const withoutSteps = stripStepDetails(normalized);
+    const strippedRequestOnly = withoutSteps.replace(/^Customer Request:\s*/im, '').trim();
+    if (strippedRequestOnly) {
+        return polishLeadIn(strippedRequestOnly) || fallback;
+    }
+
+    const requestMatch = normalized.match(/Customer Request:\s*([\s\S]*?)$/i);
+    if (requestMatch && requestMatch[1]?.trim()) {
+        return polishLeadIn(requestMatch[1]) || fallback;
+    }
+
+    return fallback;
 }

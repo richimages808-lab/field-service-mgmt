@@ -3,6 +3,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getFunctions, httpsCallable } from 'firebase/functions';
+import { formatCustomerScopeOfWork } from '../lib/quoteTerms';
 import {
     Loader2,
     CheckCircle,
@@ -287,7 +288,7 @@ export const DepositPayment: React.FC = () => {
                             <FileText className="w-5 h-5 text-gray-400 mt-0.5 flex-shrink-0" />
                             <div>
                                 <p className="text-sm text-gray-500">Quote #{quote?.quoteNumber}</p>
-                                <p className="text-gray-800 font-medium">{quote?.scopeOfWork || 'Service request'}</p>
+                                <p className="text-gray-800 font-medium">{formatCustomerScopeOfWork(quote, 'Service request')}</p>
                                 {quote?.customer?.name && (
                                     <p className="text-sm text-gray-500 mt-1">For: {quote.customer.name}</p>
                                 )}

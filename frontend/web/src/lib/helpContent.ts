@@ -164,39 +164,39 @@ export const HELP_ARTICLES: HelpArticle[] = [
     },
     {
         id: 'workflow-setup-how-you-run-jobs',
-        title: 'Workflow Setup: Tell DispatchBox How You Run Your Jobs',
+        title: 'Workflow & Automation Setup: Collapsible Dropdown Configuration',
         category: 'getting-started',
-        content: 'Answer a few plain questions once (Settings → Workflow Setup) and DispatchBox shapes the whole Quote → Approve → Schedule → Dispatch → Complete flow around your business.',
+        content: 'Configure how your business operates across four clean, collapsible dropdown sections in Settings → Workflow & Automation.',
         steps: [
             {
                 stepNumber: 1,
-                title: 'Open Settings → Workflow Setup',
-                description: 'Go to Settings and pick "Workflow Setup" under Getting Started. If you haven\'t set it up yet, the dashboard shows a blue "Set up workflow" banner that takes you straight there.',
+                title: 'Open Settings → Workflow & Automation',
+                description: 'Go to Settings and pick "Workflow & Automation" under Getting Started (or open Workflow Setup from your dashboard banner). All configuration options are grouped into collapsible dropdown panels with clear option pickers.',
                 screenshotUrl: '/help-screenshots/account/workflow-setup.png',
             },
             {
                 stepNumber: 2,
-                title: 'Pick who does the work',
-                description: 'Choose "Just me", "Small team", or "Company". This one answer fills in sensible defaults for every other question, so many businesses can simply click Save.',
+                title: 'Select Team Size & Field Operations',
+                description: 'Expand "1. Team & Field Operations" and choose "Just me", "Small team", or "Company" from the dropdown. Setting your operation size populates smart defaults for job prep, tech acceptance, and dispatch permissions.',
                 screenshotUrl: '/help-screenshots/account/workflow-setup.png',
                 tip: '"Just me" skips the Dispatch step entirely — your jobs go from Scheduled straight to Start driving.'
             },
             {
                 stepNumber: 3,
-                title: 'Adjust the answers that matter to you',
-                description: 'How you charge (fixed price, time & materials, or choose per job), how approved jobs get on the calendar (you schedule, auto-book, or customer picks), whether jobs can be scheduled before parts arrive, whether you use Job Prep, whether techs must tap Accept, and whether customers get an appointment text/email.',
+                title: 'Configure Billing, Parts Gate, Notifications & Automation Dropdowns',
+                description: 'Expand "2. Pricing & Billing Model" (Fixed price, Time & Materials, or Per-job), "3. Parts Gate & Booking Notifications" (require parts before booking and toggle appointment confirmation emails/texts), and "4. Automation Levels by Area" to set Fully Manual, Partially Automated, or Fully Automated independently for Scheduling, Quotes, Jobs, and Follow-Ups.',
                 screenshotUrl: '/help-screenshots/account/workflow-setup.png',
-                tip: 'Job Prep is optional. Turn it off and the Parts & Prep Hub and prep checks disappear.'
+                tip: 'Each section collapses or expands individually, and the bottom preview bar shows your live step-by-step workflow.'
             },
             {
                 stepNumber: 4,
-                title: 'Save your workflow',
-                description: 'Click "Save my workflow". The bottom bar shows your resulting flow, e.g. Quote → Approved → Schedule → Dispatch → Tech accepts → En route → Complete → Invoice.',
+                title: 'Save Your Workflow Settings',
+                description: 'Click "Save my workflow" to persist Sections 1–3, while Section 4 ("Automation Levels by Area") auto-saves immediately whenever you change an automation dropdown.',
                 screenshotUrl: '/help-screenshots/account/workflow-setup.png',
             },
         ],
-        lastUpdated: '2026-10-26',
-        keywords: ['workflow', 'setup', 'solo', 'small team', 'company', 'corporate', 'just me', 'job prep', 'prep optional', 'auto schedule', 'customer picks', 'parts rule', 'dispatch accept', 'time and materials', 'fixed price']
+        lastUpdated: '2026-12-08',
+        keywords: ['workflow', 'setup', 'automation', 'dropdown', 'solo', 'small team', 'company', 'corporate', 'just me', 'job prep', 'prep optional', 'auto schedule', 'customer picks', 'parts rule', 'dispatch accept', 'time and materials', 'fixed price']
     },
     {
         id: 'fixed-price-vs-time-and-materials',
@@ -871,12 +871,12 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 4,
                 title: 'Sign on-Glass and Submit Customer Approval',
-                description: 'Draw your digital signature on the on-glass signature canvas, check "I agree to the terms and conditions", and click "Approve Quote". The quote instantly transitions to Approved status, updates the customer communication history, and notifies the technician.',
+                description: 'Draw your digital signature (if required), check "I have read and agree to the terms and conditions" (when enabled in Organization Settings -> Legal & Quote Terms or overridden per quote in Edit Quote / Send Quote modal), and click "Approve Quote". Customer-facing views show only customer pricing and hide internal material markup percentages.',
                 screenshotUrl: '/help-screenshots/invoicing/quote-payment-terms-wide.png',
-                tip: 'Customers can also click "Propose Changes" to request scope or price revisions, which instantly routes back to the technician as an AI revision proposal.'
+                tip: 'Dispatchers can toggle the Terms & Services agreement checkbox org-wide in Settings -> Legal & Quote Terms or per quote in Create/Edit Quote and the Send Quote modal.'
             }
         ],
-        lastUpdated: '2026-09-29',
+        lastUpdated: '2026-12-02',
         keywords: ['sandbox quote', 'customer preview', 'testing', 'token resolution', 'quote email', 'digital signature', 'approve quote', 'propose changes', 'multi-channel dispatch', 'link expired']
     },
     {
@@ -1048,32 +1048,32 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 stepNumber: 1,
                 title: 'Open the Onboarding Setup Checklist from Anywhere',
                 description: 'Access the comprehensive setup checklist at any time by clicking the "Setup Checklist" pill button in the top navigation bar, choosing "Setup Checklist" from the profile dropdown menu, clicking "Open Checklist" from the dashboard progress card, or navigating to Organization Settings > Setup Checklist. The modal overlay allows you to view and configure missing requirements without leaving your active job or quote screen.',
-                screenshotUrl: '/help-screenshots/getting-started/setup-checklist-modal.png',
+                screenshotUrl: '/help-screenshots/getting-started/dashboard-overview.png',
                 tip: 'The checklist displays live completion status and badges for all 10 core configuration areas so you always know what remains to be set up.'
             },
             {
                 stepNumber: 2,
                 title: 'Configure Required Rates & Service Call Fees',
                 description: 'Set your Base Labor Rate ($/hr), Default Material Markup (%), and Drive Time / Service Call Fee ($). The checklist details both "What happens when included" (accurate automated estimates, consistent profit margins, and automatic travel cost reimbursement) and "What happens when NOT included" (manual calculation overhead, unbilled travel expenses, and warning banners on job creation).',
-                screenshotUrl: '/help-screenshots/account/financial-rates-settings.png',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
                 tip: 'You can save your Base Rate, Markup, and Drive Time fee directly from within the checklist modal using the inline quick-save buttons.'
             },
             {
                 stepNumber: 3,
                 title: 'Follow Interactive Feature Links Directly to Settings',
                 description: 'Whenever a feature detects a missing configuration (such as an unconfigured drive time fee on the Create Job screen), DispatchBox displays an interactive link with the destination path. Clicking the link takes you directly to the relevant settings tab and automatically scrolls to the specific input field with a glowing amber highlight ring and guidance banner explaining what needs to be entered.',
-                screenshotUrl: '/help-screenshots/jobs/create-job-drive-time-link.png',
+                screenshotUrl: '/help-screenshots/jobs/create-job-form.png',
                 tip: 'Clicking "View in Checklist" on any feature alert allows you to configure the missing setting immediately in a modal without losing your current form input.'
             },
             {
                 stepNumber: 4,
                 title: 'Review Operating Hours, Taxes & Payment Gateways',
-                description: 'Complete secondary critical requirements including Company Operating Hours & Timezone (ensuring online portal appointment slots match your real availability), Service Region Sales Tax Rates (ensuring compliant invoice calculations), and Stripe Account Connection (enabling instant credit card deposits and invoice collection).',
-                screenshotUrl: '/help-screenshots/account/operating-hours-and-taxes.png',
-                tip: 'Setting operating hours prevents clients from scheduling after-hours service appointments on the self-service web portal.'
+                description: 'Use the Category and Status dropdown filters inside Setup Checklist to focus on incomplete items. Click any requirement row to expand its guidance and deep-link directly to Scheduling Rules (for Working Hours, Time Zone, and Appointment Confirmations), Rates, Taxes & Deposits (for Base Labor Rate, Markup, and Sales Tax), or Integrations & Payments (for Stripe).',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'Setting operating hours in Settings → Scheduling Rules prevents clients from booking after-hours service appointments on the customer portal.'
             }
         ],
-        lastUpdated: '2026-09-18',
+        lastUpdated: '2026-12-08',
         keywords: ['onboarding', 'setup', 'checklist', 'drive time', 'rate card', 'operating hours', 'markup', 'hourly rate', 'tax rate', 'stripe', 'configuration']
     },
     {
@@ -1656,9 +1656,9 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 1,
                 title: 'Review Quote Delivery Audit Banner',
-                description: 'When opening any quote that was previously delivered, a prominent banner indicates the exact date, time, delivery channel (Email, SMS, Both, or AI Voice Callback), and current quote status.',
+                description: 'When opening any quote that was previously delivered, a prominent banner shows the exact date, time, delivery channel (Email, SMS, Both, or AI Voice Callback), branded /t/TOKEN customer link, and live delivery status (Sent, Delivered, or Failed via Twilio carrier callbacks).',
                 screenshotUrl: '/help-screenshots/invoicing/quote-editor.png',
-                tip: 'The primary button automatically switches to a greyed-out "Resend Quote" style to prevent inadvertent repeat sends.'
+                tip: 'The primary button automatically switches to a greyed-out "Resend Quote" style to prevent inadvertent repeat sends, and failed SMS attempts display the carrier error message so you can resend immediately.'
             },
             {
                 stepNumber: 2,
@@ -1674,7 +1674,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 tip: 'Resending logs a new outbound communication event into the customer and job event history timelines.'
             }
         ],
-        lastUpdated: '2026-08-20',
+        lastUpdated: '2026-12-02',
         keywords: ['quote sent', 'resend quote', 'quote delivery', 'delivery tracking', 'duplicate quote', 'email quote', 'sms quote', 'voice quote']
     },
     {
@@ -2163,45 +2163,45 @@ export const HELP_ARTICLES: HelpArticle[] = [
     },
     {
         id: 'jobs-scheduling-rules',
-        title: 'Configuring Scheduling Rules & Automation',
+        title: 'Configuring Scheduling Rules, Hours & Automation',
         category: 'jobs',
-        content: `Configure how appointments are offered, set material delivery buffers, and enable full auto-scheduling without dispatcher review.`,
+        content: `Manage scheduling automation, company working hours, dispatch mode, appointment confirmations, parts lead times, and AI route priorities from five clean dropdown panels.`,
         steps: [
             {
                 stepNumber: 1,
                 title: 'Navigate to Scheduling Rules',
-                description: 'Click "Scheduling Rules" in the left sidebar under the Work section, or go to Settings → Scheduling. This opens the Scheduling Rules settings console.',
+                description: 'Open Settings → Scheduling Rules (under Operations), or click "Scheduling Rules" from the sidebar. Settings are organized into five collapsible accordion dropdown sections.',
                 screenshotUrl: '/help-screenshots/getting-started/sidebar-navigation.png'
             },
             {
                 stepNumber: 2,
-                title: 'Set Material-Aware Scheduling Mode',
-                description: 'Choose how the system handles required parts for jobs. Select "Schedule Anytime" (allow scheduling immediately), "Wait for Materials" (only offer slots after parts are estimated to arrive), or "In-Stock Only" (block scheduling until parts are fully in stock).',
-                screenshotUrl: '/help-screenshots/account/org-settings.png'
+                title: 'Set Scheduling Automation, Hours & Dispatch Mode',
+                description: 'Expand "1. Scheduling Automation Level" to pick Fully Manual, Partially Automated, or Fully Automated (with Customer Picks vs. AI Proposes Slot). Expand "2. Dispatch Mode, Working Hours & Time Zone" to configure Solo Self-Dispatch vs. Team Dispatch, company operating hours, and your local time zone.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'Moving Working Hours and Appointment Confirmations into Scheduling Rules keeps every scheduling control in one place.'
             },
             {
                 stepNumber: 3,
-                title: 'Set Material Lead Time Buffer',
-                description: 'Under "Material Lead Time Buffer", enter the number of additional business days to add to parts delivery estimates. This buffer accounts for shipping delays, receiving, inspection, and inventory put-away before a job is booked.',
-                screenshotUrl: '/help-screenshots/account/org-settings.png',
-                tip: 'Adding a 2-day buffer ensures that if a part takes 3 days to arrive, scheduling options are only offered 5 days out — preventing scheduling conflicts.'
-            },
-            {
-                stepNumber: 4,
-                title: 'Configure Default Contact Channel',
-                description: 'Choose your default scheduling channel: Email (sends a self-booking link), SMS / Text (sends interactive booking choices), or AI Phone Call (the AI assistant calls the customer\'s cell phone to schedule).',
+                title: 'Configure Scheduling Channels & Confirmations',
+                description: 'Expand "3. Scheduling Channel & Appointment Confirmations" to select your default customer contact channel (Email, SMS / Text, or AI Phone Call) and choose whether scheduled appointments automatically send confirmation Email/SMS reminders.',
                 screenshotUrl: '/help-screenshots/account/org-settings.png'
             },
             {
-                stepNumber: 5,
-                title: 'Enable Full Auto-Scheduling (Optional)',
-                description: 'Toggle "Full Auto-Scheduling (No Dispatcher Review)" to automate the entire booking pipeline. When enabled, the system automatically generates and approves quotes/recommendations for new jobs and contacts customers immediately.',
+                stepNumber: 4,
+                title: 'Set Material-Aware Scheduling & Lead Time Buffer',
+                description: 'Expand "4. Material-Aware Scheduling & Lead Time Buffer" to pick Schedule Anytime, Wait for Materials, or In-Stock Only from the dropdown, and enter additional business buffer days to allow for shipping, receiving, and staging.',
                 screenshotUrl: '/help-screenshots/account/org-settings.png',
-                tip: '⚠️ WARNING: Auto-scheduling bypasses human dispatcher review. Verify your rate cards and pricing before enabling this option.'
+                tip: 'Adding a 2-day buffer ensures that if a part takes 3 days to arrive, scheduling options start 5 days out — preventing dry-run trips.'
+            },
+            {
+                stepNumber: 5,
+                title: 'Rank AI Scheduling Metric Priorities',
+                description: 'Expand "5. AI Scheduling Metric Priorities" to rank routing preferences such as shortest driving route, priority urgency, and balanced technician utilization across your team.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png'
             }
         ],
-        lastUpdated: '2026-07-21',
-        keywords: ['rules', 'buffer', 'lead time', 'auto-schedule', 'auto', 'automatic', 'materials buffer', 'days', 'warning', 'review', 'approve']
+        lastUpdated: '2026-12-08',
+        keywords: ['rules', 'buffer', 'lead time', 'operating hours', 'timezone', 'dispatch mode', 'confirmations', 'auto-schedule', 'auto', 'manual', 'partial', 'partially automated', 'fully automated', 'quotes automation', 'jobs automation', 'follow-ups', 'materials buffer', 'days']
     },
     {
         id: 'account-privacy-a2p-compliance',
@@ -4551,10 +4551,10 @@ export const HELP_ARTICLES: HelpArticle[] = [
             },
             {
                 stepNumber: 2,
-                title: 'Set Up Aliases',
-                description: 'Go to Organization Settings > Email Settings. Scroll to the Email Aliases section. Type a new alias prefix and click Add. Aliases must be globally unique, lowercase, using letters, numbers, dots, and hyphens only. Click Save Changes.',
+                title: 'Add, Copy & Test Email Aliases',
+                description: 'Go to Settings > Email Settings > 1. Service Email & Department Aliases. Type a department prefix (for example, "support" or "billing") and click "+ Add" to activate it immediately. Click "Copy" on your primary Service Email or any alias pill (or click "Copy All") to copy the complete single-string email address without spaces, or click the mail icon ("Test Email") to open a test draft right away.',
                 screenshotUrl: '/help-screenshots/account/org-settings.png',
-                tip: 'Each ticket created from an alias email is tagged with a sourceAlias field (e.g., "support") for filtering and auto-assignment rules.'
+                tip: 'Each ticket created from an alias email is tagged with a sourceAlias field (e.g., "support") for filtering and auto-assignment rules. You can also copy your Service Email or any mailbox alias directly from the Comms > Email Inbox sidebar.'
             },
             {
                 stepNumber: 3,
@@ -4563,8 +4563,8 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 tip: 'Aliases work with all existing features: AI triage, auto-reply, forwarding, and proxy reply. Remove an alias anytime by clicking the X button in Email Settings.'
             }
         ],
-        lastUpdated: '2026-06-15',
-        keywords: ['email', 'alias', 'aliases', 'multi-address', 'routing', 'department', 'support', 'billing', 'emergency', 'prefix', 'inbound']
+        lastUpdated: '2026-12-08',
+        keywords: ['email', 'alias', 'aliases', 'multi-address', 'routing', 'department', 'support', 'billing', 'emergency', 'prefix', 'inbound', 'copy email', 'test email']
     },
     {
         id: 'email-inbox',
@@ -6231,38 +6231,39 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
     },
     {
         id: 'unified-module-settings-hub',
-        title: 'Centralized Module Settings & Clean Sandbox Navigation',
+        title: 'Centralized Organization Settings & Dropdown Navigation',
         category: 'account',
-        content: `Manage all system settings and configuration for every module from a single unified Organization Settings hub.`,
+        content: `Manage every company, operational, financial, and communication option from collapsible dropdown sections in Organization Settings.`,
         steps: [
             {
                 stepNumber: 1,
                 title: 'Open Organization Settings',
-                description: 'Click "Settings" at the bottom of the sidebar or navigate to /settings. All operational module settings are now centralized here instead of cluttering the main menu.',
+                description: 'Click "Settings" at the bottom of the sidebar (or visit /settings). All setup forms across Organization Settings, Workflow & Automation, Scheduling Rules, Communications Hub, Asset Trackers, and Onboarding Signup use clean collapsible accordion panels and dropdown option pickers.',
                 screenshotUrl: '/help-screenshots/account/org-settings-top.png'
             },
             {
                 stepNumber: 2,
-                title: 'Browse Settings by Functional Domain',
-                description: 'Use the left-hand navigation in Settings to switch between Company (Profile, Branding & Website), Operations (Active Modules, Services Catalog, Scheduling Rules, Asset Trackers, Categories), Financial (Plan & Billing, Rates & Taxes, Vendors, Integrations & Payments), and Communications (Email, Texting & SMS, AI Voice Agent, Follow-up, Legal & Terms).',
-                screenshotUrl: '/help-screenshots/account/org-settings-modules.png'
+                title: 'Browse Reorganized Settings Categories',
+                description: 'Navigate cleanly between Getting Started (Setup Checklist, Workflow & Automation), Company (Profile, Branding & Website, Navigation & Layout), Operations (Active Modules, Scheduling Rules, Job & Quote Policies, Services Catalog, Asset Trackers & Alerts, Categories), Financial (Plan & Billing, Rates, Taxes & Deposits, Vendors & Suppliers, Integrations & Payments), and Communications (Email Settings, Texting & SMS, AI Voice Agent, Follow-up Engine, Legal & Terms).',
+                screenshotUrl: '/help-screenshots/account/org-settings-modules.png',
+                tip: 'On mobile viewports or compact views, a top grouped dropdown selector replaces long pill bars for instant section switching.'
             },
             {
                 stepNumber: 3,
-                title: 'Configure Module Rules & Automations',
-                description: 'Configure Twilio SMS auto-replies and 10DLC carrier compliance under Texting & SMS, train AI receptionist behaviors and custom call instructions under AI Voice Agent, and manage billable standard service rates under Services Catalog.',
-                screenshotUrl: '/help-screenshots/communications/comms-hub.png',
-                tip: 'Individual module settings feature inline saving and instant updates across the system, with clean validation alerts.'
+                title: 'Configure Policies & Rules in Their Rightful Places',
+                description: 'Company working hours, timezone, dispatch mode, and appointment confirmation toggles live in Scheduling Rules; equipment/scope approval gates and role deletion permissions live in the dedicated Job & Quote Policies tab; and labor rates, markup, drive fees, and deposit rules live together in Rates, Taxes & Deposits.',
+                screenshotUrl: '/help-screenshots/communications/comms-hub-full.png',
+                tip: 'Individual automation and scheduling panels auto-save directly when changed, while form-based tabs share the Save button cleanly without overwriting other tabs.'
             },
             {
                 stepNumber: 4,
                 title: 'Enjoy Clean Daily Operational Navigation in Sandbox',
-                description: 'In sandbox architectures (Process Pipeline, Domain Hubs), the main menu focuses strictly on daily operational tasks like creating jobs, dispatching technicians, and managing invoices, without mixing in static configuration panels.',
+                description: 'Setup and configuration panels stay organized inside Settings and dropdown accordions so daily dispatch boards, calendars, quotes, and invoices remain uncluttered.',
                 screenshotUrl: '/help-screenshots/getting-started/dashboard-overview.png'
             }
         ],
-        lastUpdated: new Date().toISOString().split('T')[0],
-        keywords: ['settings', 'organization settings', 'module settings', 'sandbox navigation', 'pipeline navigation', 'ai voice settings', 'texting settings', 'sms automation', 'services catalog', 'integrations', 'scheduling rules']
+        lastUpdated: '2026-12-08',
+        keywords: ['settings', 'organization settings', 'dropdown', 'accordion', 'job and quote policies', 'rates taxes deposits', 'workflow automation', 'scheduling rules', 'module settings', 'sandbox navigation', 'ai voice settings', 'texting settings', 'services catalog', 'integrations']
     },
     {
         id: 'solo-ai-quote-generation-and-supplier-pricing',
@@ -6411,6 +6412,126 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
         ],
         lastUpdated: '2026-11-02',
         keywords: ['trackers', 'tags', 'asset tracking', 'minew', 'mg5', 'e8', 'ble tags', 'left behind alert', 'traffic sms', 'jobsite arrival', 'server rules', 'alerts report', 'telemetry logs', 'csv export', 'delete tag', 'delete tracker', 'remove demo', 'demo fleet', 'gateway', 'location history', 'live devices']
+    },
+    {
+        id: 'quote-review-gate-and-full-automation',
+        title: 'Separated Automation Modes: Scheduling, Quotes, Jobs & Follow-Ups',
+        category: 'invoicing',
+        content: 'Choose Fully Manual, Partially Automated, or Fully Automated independently for Quotes, Jobs, Scheduling, and Follow-Ups & Reminders.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Select Your Quotes Automation Level',
+                description: 'Open Settings → Workflow & Automation ("4. Automation Levels by Area" dropdown) or Communications Hub → Overview to pick Quotes Automation: Fully Manual (team writes every quote), Partially Automated (AI builds Draft quotes held as "Under Technician Review" until approved and sent, showing only a high-level scope summary to customers), or Fully Automated (in-scope quotes mark Sent and go straight to customers).',
+                screenshotUrl: '/help-screenshots/invoicing/quotes-list.png',
+                tip: 'Out-of-scope requests are always held for dispatcher review even when Quotes Automation is Fully Automated.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Select Jobs & Follow-Ups Automation Levels',
+                description: 'Independently choose Jobs Automation from its dropdown (Fully Manual work orders, Partially Automated AI job analysis/prep with team approval, or Fully Automated non-quote job approval) and Follow-Ups & Reminders (also accessible inside Settings → Follow-up Engine → "1. Follow-Ups & Reminders Automation Level").',
+                screenshotUrl: '/help-screenshots/communications/comms-hub-full.png'
+            },
+            {
+                stepNumber: 3,
+                title: 'Select Scheduling Automation Level',
+                description: 'In Settings → Scheduling Rules ("1. Scheduling Automation Level" dropdown) or Workflow & Automation, pick Fully Manual (you pick tech and time on the board), Partially Automated (Customer Picks Time via Email/SMS/Voice or AI Proposes a tentative slot awaiting confirmation), or Fully Automated (assigns the best tech, locks the earliest slot, and notifies the customer immediately).',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'All automation dropdowns stay live-synced across Workflow & Automation, Scheduling Rules, Follow-up Engine, and Communications Hub.'
+            }
+        ],
+        lastUpdated: '2026-12-08',
+        keywords: ['quote review', 'under technician review', 'dispatcher review', 'full automation', 'partially automated', 'fully manual', 'scheduling automation', 'jobs automation', 'follow-ups', 'quotes automation', 'auto-quote', 'draft quote']
+    },
+    {
+        id: 'services-catalog-ai-autofill',
+        title: 'AI Quick Auto-Fill for Services Catalog & Default Rates',
+        category: 'account',
+        content: 'Auto-populate typical billable services, common parts, and default company rates in seconds using a short AI prompt, then edit anything manually to power faster manual and AI quoting.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Open Settings → Services Catalog',
+                description: 'Go to Settings → Services Catalog (or open the Rates, Taxes & Deposits tab for default rates only). At the top of Services Catalog, expand the "AI Quick Auto-Fill Services & Rates" panel.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'The auto-fill panel opens automatically when your catalog is empty so new organizations can build a complete price book right away.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Enter a Typical Job Prompt or Pick a Quick Preset',
+                description: 'Type a short prompt describing your typical jobs (for example, "Residential drain clearing, water heaters, and faucet leak repairs"), or leave it blank to generate items directly from your company trade profile and location. Choose whether to include Services & Common Parts, Services Only, or Materials Only, then click "Auto-Fill with AI" (or click any quick-fill chip).',
+                screenshotUrl: '/help-screenshots/account/org-settings.png'
+            },
+            {
+                stepNumber: 3,
+                title: 'Review, Edit Prices & Save to Your Catalog',
+                description: 'Before anything is saved, edit any suggested service name, pricing unit (Flat Rate, Per Hour, Diagnostic, Per Unit), unit price, duration, or description directly in the draft list, adjust the suggested Base Hourly Rate / Material Markup / Trip Fee, and click "Save Items to Catalog". You can also edit or delete any catalog item later.',
+                screenshotUrl: '/help-screenshots/invoicing/quotes-list.png',
+                tip: 'Saved catalog items and default rates are automatically shared with the AI estimator and quote generator so future AI quotes align with your real prices and trade benchmarks.'
+            }
+        ],
+        lastUpdated: '2026-12-08',
+        keywords: ['services catalog', 'ai auto fill', 'autofill', 'rates', 'hourly rate', 'material markup', 'trip fee', 'price book', 'products and services', 'quoting']
+    },
+    {
+        id: 'business-type-trade-capabilities',
+        title: 'Change Business Type & Lookup Trade Services',
+        category: 'account',
+        content: 'Clear or switch your company trade specialty, remove custom business types you added, and look up or append standard services across any trade without losing existing scopes.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Open Settings → Profile & Industry Trade',
+                description: 'Go to Settings → Profile and expand section "2. Industry Trade & Business Specialty". Click the dropdown to search built-in trade sectors or type a custom specialty name.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'If you enter a custom business type that is not in the standard list, it is matched to the closest trade or saved under Custom & Specialized Services.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Clear, Change, or Delete a Business Type',
+                description: 'Click the Clear (X) icon inside the trade selector or click "Clear Business Type" below it to wipe the current trade and start fresh. For custom business types created by your organization, hover over the item in the dropdown list and click the trash icon to delete it.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png'
+            },
+            {
+                stepNumber: 3,
+                title: 'Lookup or Append Services for Any Trade',
+                description: 'Click "Lookup / Populate Services for Trade" under your business specialty to generate scopes for the new trade, or expand section "4. Trade Capabilities & AI Service Scopes" and click "Lookup & Add Services" to search across All Trades & Specialties and click "+ Add" or "+ Add All" without overwriting your existing scopes.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'When refining existing scopes, any new lookups or additions merge into your list so previously configured scopes remain intact unless you delete them.'
+            }
+        ],
+        lastUpdated: '2026-12-08',
+        keywords: ['business type', 'industry', 'trade sector', 'specialty', 'clear business type', 'delete business type', 'lookup services', 'trade capabilities', 'service scopes', 'custom trade']
+    },
+    {
+        id: 'custom-country-legal-terms',
+        title: 'Per-Region Legal Documents, Custom Caveats & AI Implications Q&A',
+        category: 'invoicing',
+        content: 'Create and save separate regional Terms & Conditions documents (such as France, Hawaii, or Canada), bake in custom company caveats, and query how each document works and its legal implications before having your legal team review.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Open Settings → Legal & Terms & Review the Best-Effort Disclaimer',
+                description: 'Navigate to Settings → Legal & Terms and expand section "2. Regional Legal Documents, Caveats & AI Q&A". Note the top disclaimer: all generated clauses and AI explanations are best-effort informational drafts that your legal team or local attorney should review for accuracy before use.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png'
+            },
+            {
+                stepNumber: 2,
+                title: 'Generate or Select Any Region & Enter Custom Caveats',
+                description: 'Type a new country/region (for example, "France" or "Ontario, Canada") along with your optional Company Caveats & Legalese Instructions (such as deposit rules, warranty caps, excluded pre-existing conditions, or dispute venues) and click "Generate & Save Region". Each region is saved independently in Saved Regional Legal Documents so you can switch between regions, update caveats per region, click "Update Clauses with Caveats", or mark Legal Counsel Review Status.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'You can maintain separate saved documents for every state or country you operate in, edit any region later, or remove custom regions you no longer serve.'
+            },
+            {
+                stepNumber: 3,
+                title: 'Query Implications, Save Dated Versions & Export (Word / PDF)',
+                description: 'With any region selected, switch to "Query Implications" to ask AI how clauses work and what to flag for legal review. Enable "Save Version History" per region (or click "Save Version Now") to store date-and-time-stamped snapshots under the "Versions" tab, and click "Export Word (.docx)" (editable), "Export PDF (Adobe)" (non-editable), "Copy Text", or "Email Draft" to share any active document or historical version for legal review.',
+                screenshotUrl: '/help-screenshots/invoicing/quotes-list.png',
+                tip: 'Every exported Word (.docx) and Adobe PDF (.pdf) document embeds the best-effort draft disclaimer and your saved date/time stamp.'
+            }
+        ],
+        lastUpdated: '2026-12-08',
+        keywords: ['legal', 'terms', 'conditions', 'france', 'country', 'international', 'jurisdiction', 'custom country', 'caveats', 'multi-region', 'query implications', 'legal review', 'disclaimer', 'export word', 'export pdf', 'docx', 'version history', 'generate legal terms']
     }
 ];
 

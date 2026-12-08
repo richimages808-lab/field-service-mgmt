@@ -8,6 +8,7 @@ import { usePortalContext } from './CustomerPortalLayout';
 import { db } from '../../firebase';
 import { collection, query, where, orderBy, getDocs } from 'firebase/firestore';
 import { Quote } from '../../types';
+import { isQuotePendingTechReview, formatCustomerScopeOfWork } from '../../lib/quoteTerms';
 import { FileText, CheckCircle, XCircle, Clock, DollarSign, Calendar, AlertTriangle } from 'lucide-react';
 
 export const CustomerPortalQuotes: React.FC = () => {
@@ -51,9 +52,12 @@ export const CustomerPortalQuotes: React.FC = () => {
         });
     };
 
-    const getStatusInfo = (status: Quote['status']) => {
+    const getStatusInfo = (quote: Quote) => {
+        if (isQuotePendingTechReview(quote, false)) {
+            return { label: 'Under Technician Review', color: 'bg-blue-50 text-blue-700 border-blue-200', icon: Clock };
+        }
         const statusMap = {
-            draft: { label: 'Draft', color: 'bg-gray-100 text-gray-800 border-gray-200', icon: FileText },
+            draft: { label: 'Under Technician Review', color: 'bg-blue-50 text-blue-700 border-blue-200', icon: Clock },
             sent: { label: 'Sent', color: 'bg-blue-100 text-blue-800 border-blue-200', icon: FileText },
             viewed: { label: 'Viewed', color: 'bg-amber-100 text-amber-800 border-amber-200', icon: Clock },
             approved: { label: 'Approved', color: 'bg-green-100 text-green-800 border-green-200', icon: CheckCircle },
@@ -62,7 +66,7 @@ export const CustomerPortalQuotes: React.FC = () => {
             superseded: { label: 'Superseded', color: 'bg-gray-100 text-gray-700 border-gray-200', icon: FileText },
             completed: { label: 'Completed', color: 'bg-green-100 text-green-800 border-green-200', icon: CheckCircle },
         };
-        return statusMap[status] || statusMap.draft;
+        return statusMap[quote.status] || statusMap.draft;
     };
 
     const isExpired = (quote: Quote) => {
@@ -138,9 +142,10 @@ export const CustomerPortalQuotes: React.FC = () => {
             ) : (
                 <div className="space-y-4">
                     {filteredQuotes.map((quote) => {
-                        const statusInfo = getStatusInfo(quote.status);
+                        const statusInfo = getStatusInfo(quote);
                         const StatusIcon = statusInfo.icon;
-                        const needsResponse = isPending(quote);
+                        const pendingTechReview = isQuotePendingTechReview(quote, false);
+                        const needsResponse = !pendingTechReview && isPending(quote);
                         const expired = isExpired(quote);
 
                         return (
@@ -170,7 +175,7 @@ export const CustomerPortalQuotes: React.FC = () => {
                                                 )}
                                             </div>
                                             <p className="text-gray-600 text-sm line-clamp-2">
-                                                {quote.scopeOfWork}
+                                                {formatCustomerScopeOfWork(quote)}
                                             </p>
                                         </div>
                                         <span className={`px-3 py-1 text-sm font-medium rounded-full border whitespace-nowrap flex items-center gap-1.5 ${statusInfo.color}`}>
@@ -181,10 +186,17 @@ export const CustomerPortalQuotes: React.FC = () => {
 
                                     {/* Quote Details */}
                                     <div className="flex flex-wrap gap-4 text-sm text-gray-600">
-                                        <div className="flex items-center gap-1.5">
-                                            <DollarSign className="w-4 h-4" />
-                                            <span className="font-semibold text-gray-900">${quote.total.toFixed(2)}</span>
-                                        </div>
+                                        {pendingTechReview ? (
+                                            <div className="flex items-center gap-1.5 text-blue-700 font-medium">
+                                                <Clock className="w-4 h-4" />
+                                                <span>Awaiting technician review</span>
+                                            </div>
+                                        ) : (
+                                            <div className="flex items-center gap-1.5">
+                                                <DollarSign className="w-4 h-4" />
+                                                <span className="font-semibold text-gray-900">${quote.total.toFixed(2)}</span>
+                                            </div>
+                                        )}
                                         <div className="flex items-center gap-1.5">
                                             <Calendar className="w-4 h-4" />
                                             <span>Created {formatDate(quote.createdAt)}</span>

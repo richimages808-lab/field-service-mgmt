@@ -3,6 +3,7 @@ import { db } from '../firebase';
 import { doc, getDoc, updateDoc, collection, query, where, getDocs, setDoc, deleteDoc, addDoc, serverTimestamp } from 'firebase/firestore';
 import { useAuth } from '../auth/AuthProvider';
 import toast from 'react-hot-toast';
+import { SettingsSelectRow, SettingsBooleanSelect } from './settings/SettingsDropdownUI';
 import {
   Clock, Bot, Mail, MessageSquare, Plus, Trash2, Play, X,
   AlertTriangle, CheckCircle2, Settings, Activity, Sparkles, RefreshCw,
@@ -12,26 +13,26 @@ import {
 export interface FollowUpRule {
   id: string;
   enabled: boolean;
-  triggerEvent: 
-    | 'unanswered_quote' 
-    | 'quote_unscheduled' 
-    | 'quote_declined'
-    | 'missed_appointment' 
-    | 'appointment_unconfirmed' 
-    | 'tech_running_late' 
-    | 'job_completed'
-    | 'unpaid_invoice' 
-    | 'unanswered_question' 
-    | 'maintenance_seasonal';
+  triggerEvent:
+  | 'unanswered_quote'
+  | 'quote_unscheduled'
+  | 'quote_declined'
+  | 'missed_appointment'
+  | 'appointment_unconfirmed'
+  | 'tech_running_late'
+  | 'job_completed'
+  | 'unpaid_invoice'
+  | 'unanswered_question'
+  | 'maintenance_seasonal';
   delayValue: number;
   delayUnit: 'hours' | 'days';
-  actionType: 
-    | 'resend_email_sms' 
-    | 'ai_call' 
-    | 'auto_reschedule' 
-    | 'ask_feedback' 
-    | 'tech_late_sms' 
-    | 'send_review_request';
+  actionType:
+  | 'resend_email_sms'
+  | 'ai_call'
+  | 'auto_reschedule'
+  | 'ask_feedback'
+  | 'tech_late_sms'
+  | 'send_review_request';
   maxRetries: number;
 }
 
@@ -199,7 +200,7 @@ export const FollowUpEngineSettings: React.FC = () => {
       return;
     }
     setSavingRule(true);
-    
+
     const newRule: FollowUpRule = {
       id: crypto.randomUUID(),
       enabled: true,
@@ -212,7 +213,7 @@ export const FollowUpEngineSettings: React.FC = () => {
 
     const updatedRules = [...rules, newRule];
     const success = await saveRulesToDb(updatedRules);
-    
+
     setSavingRule(false);
     if (success) {
       toast.success('Follow-up rule added successfully!');
@@ -291,7 +292,7 @@ export const FollowUpEngineSettings: React.FC = () => {
       });
 
       toast.success(
-        isCompleted 
+        isCompleted
           ? `Follow-up complete! Reached max retries (${item.maxRetries}).`
           : `Attempt ${nextRetry}/${item.maxRetries} executed successfully! Next attempt scheduled.`,
         { id: loadingToast }
@@ -322,44 +323,28 @@ export const FollowUpEngineSettings: React.FC = () => {
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-      {/* Sub-tabs header */}
-      <div className="flex justify-between items-center bg-gray-50 border-b border-gray-200 px-6 py-4 flex-wrap gap-4">
-        <div className="flex gap-2">
-          <button
-            onClick={() => setActiveTab('rules')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 ${
-              activeTab === 'rules'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
-            }`}
-          >
-            <Settings className="w-4 h-4" />
-            Rules Configuration
-          </button>
-          <button
-            onClick={() => setActiveTab('queue')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 ${
-              activeTab === 'queue'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
-            }`}
-          >
-            <Activity className="w-4 h-4" />
-            Pending Action Queue
-            {queue.length > 0 && (
-              <span className="bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full font-bold">
-                {queue.length}
-              </span>
-            )}
-          </button>
+      {/* Section Switcher Dropdown + Build Rule Action */}
+      <div className="bg-gray-50 border-b border-gray-200 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex-1 max-w-md">
+          <SettingsSelectRow
+            id="followup-engine-view-select"
+            label="Follow-Up Engine Section"
+            value={activeTab}
+            onChange={(val) => setActiveTab(val as 'rules' | 'queue')}
+            options={[
+              { value: 'rules', label: `Rules Configuration (${rules.length} rule${rules.length === 1 ? '' : 's'})` },
+              { value: 'queue', label: `Pending Action Queue (${queue.length} pending)` },
+            ]}
+          />
         </div>
 
         {activeTab === 'rules' && (
           <button
+            type="button"
             onClick={() => setShowAddForm(!showAddForm)}
-            className="flex items-center gap-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-bold py-2 px-3 rounded-lg shadow transition-all"
+            className="flex items-center justify-center gap-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-bold py-2.5 px-4 rounded-lg shadow transition-all shrink-0"
           >
-            {showAddForm ? <X className="w-4.5 h-4.5" /> : <Plus className="w-4.5 h-4.5" />}
+            {showAddForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
             {showAddForm ? 'Cancel Builder' : 'Build Custom Rule'}
           </button>
         )}
@@ -511,37 +496,25 @@ export const FollowUpEngineSettings: React.FC = () => {
                 {rules.map((rule) => (
                   <div
                     key={rule.id}
-                    className={`border rounded-xl p-4 transition-all duration-200 shadow-sm ${
-                      rule.enabled 
-                        ? 'border-indigo-150 bg-indigo-50/5 hover:shadow-md' 
+                    className={`border rounded-xl p-4 transition-all duration-200 shadow-sm ${rule.enabled
+                        ? 'border-indigo-150 bg-indigo-50/5 hover:shadow-md'
                         : 'border-gray-200 bg-gray-50/40 opacity-70'
-                    }`}
+                      }`}
                   >
                     <div className="flex justify-between items-start mb-3">
                       <div>
-                        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                          rule.triggerEvent === 'unanswered_quote' ? 'bg-indigo-100 text-indigo-800 border border-indigo-150' :
-                          rule.triggerEvent === 'unanswered_question' ? 'bg-amber-100 text-amber-800 border border-amber-150' :
-                          rule.triggerEvent === 'unpaid_invoice' ? 'bg-rose-100 text-rose-800 border border-rose-150' :
-                          'bg-emerald-100 text-emerald-800 border border-emerald-150'
-                        }`}>
+                        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${rule.triggerEvent === 'unanswered_quote' ? 'bg-indigo-100 text-indigo-800 border border-indigo-150' :
+                            rule.triggerEvent === 'unanswered_question' ? 'bg-amber-100 text-amber-800 border border-amber-150' :
+                              rule.triggerEvent === 'unpaid_invoice' ? 'bg-rose-100 text-rose-800 border border-rose-150' :
+                                'bg-emerald-100 text-emerald-800 border border-emerald-150'
+                          }`}>
                           {TRIGGER_LABELS[rule.triggerEvent] || rule.triggerEvent}
                         </span>
                       </div>
-                      
+
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleToggleRule(rule.id)}
-                          className="text-gray-400 hover:text-gray-600 focus:outline-none transition-colors"
-                          title={rule.enabled ? 'Disable rule' : 'Enable rule'}
-                        >
-                          {rule.enabled ? (
-                            <ToggleRight className="w-7 h-7 text-indigo-600" />
-                          ) : (
-                            <ToggleLeft className="w-7 h-7 text-gray-450" />
-                          )}
-                        </button>
-                        <button
+                          type="button"
                           onClick={() => handleDeleteRule(rule.id)}
                           className="text-gray-450 hover:text-red-600 p-1 rounded hover:bg-gray-100/80 transition-colors"
                           title="Delete rule"
@@ -551,6 +524,17 @@ export const FollowUpEngineSettings: React.FC = () => {
                       </div>
                     </div>
 
+                    <div className="mb-3">
+                      <SettingsBooleanSelect
+                        id={`followup-rule-enabled-${rule.id}`}
+                        label="Rule Status"
+                        value={rule.enabled}
+                        onChange={() => handleToggleRule(rule.id)}
+                        trueLabel="Enabled — Rule runs automatically"
+                        falseLabel="Paused — Rule disabled"
+                      />
+                    </div>
+
                     <div className="space-y-2.5 text-xs text-gray-600">
                       <div className="flex items-center gap-2">
                         <Clock className="w-4 h-4 text-gray-400 shrink-0" />
@@ -558,7 +542,7 @@ export const FollowUpEngineSettings: React.FC = () => {
                           Trigger delay: <strong className="text-gray-800 font-semibold">{rule.delayValue} {rule.delayUnit}</strong>
                         </span>
                       </div>
-                      
+
                       <div className="flex items-center gap-2">
                         <Bot className="w-4 h-4 text-indigo-500 shrink-0" />
                         <span>
@@ -630,9 +614,8 @@ export const FollowUpEngineSettings: React.FC = () => {
                             {date.toLocaleString()}
                           </td>
                           <td className="px-5 py-3.5 whitespace-nowrap font-semibold">
-                            <span className={`px-2 py-0.5 rounded text-[10px] ${
-                              item.retryCount > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'
-                            }`}>
+                            <span className={`px-2 py-0.5 rounded text-[10px] ${item.retryCount > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'
+                              }`}>
                               {item.retryCount} / {item.maxRetries}
                             </span>
                           </td>

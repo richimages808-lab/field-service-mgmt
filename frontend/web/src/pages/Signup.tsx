@@ -8,6 +8,11 @@ import { useAuth } from '../auth/AuthProvider';
 import { Check, Building2, User, Users, Briefcase, ArrowRight, ArrowLeft, Loader2, Phone, Globe, Search, MessageSquare, Mic, Mail, FileText, Package, ShoppingCart } from 'lucide-react';
 import { getDefaultInventorySettings } from '../utils/defaultInventoryCategories';
 import { SupportChatBot } from '../components/SupportChatBot';
+import {
+    SettingsSectionAccordion,
+    SettingsSelectRow,
+    SettingsBooleanSelect,
+} from '../components/settings/SettingsDropdownUI';
 
 // Independent add-on service definitions
 const DOMAIN_TIERS = [
@@ -854,34 +859,47 @@ export const Signup: React.FC = () => {
                                 {selectedPlan === 'individual' && (
                                     <>
                                         <hr className="my-6 border-gray-200" />
-                                        <h3 className="font-semibold text-gray-800 text-lg mb-4">🛠️ Trade Certifications & Skills</h3>
-                                        <div>
-                                            <label className="block text-sm font-medium text-gray-700 mb-2">Select Your Focus Areas</label>
-                                            <div className="flex flex-wrap gap-2">
-                                                {['EPA Section 608', 'Journeyman License', 'Master Electrician', 'NATE Certified', 'Commercial HVAC', 'Residential Plumbing', 'Emergency Repair'].map((cert) => {
-                                                    const isSelected = formData.certifications.includes(cert);
-                                                    return (
-                                                        <button
-                                                            key={cert}
-                                                            type="button"
-                                                            onClick={() => {
-                                                                const nextCerts = isSelected
-                                                                    ? formData.certifications.filter(c => c !== cert)
-                                                                    : [...formData.certifications, cert];
-                                                                handleInputChange('certifications', nextCerts);
-                                                            }}
-                                                            className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all ${
-                                                                isSelected
-                                                                    ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
-                                                                    : 'bg-gray-50 border-gray-300 text-gray-700 hover:bg-gray-100'
-                                                            }`}
-                                                        >
-                                                            {cert}
-                                                        </button>
-                                                    );
-                                                })}
+                                        <SettingsSectionAccordion
+                                            id="signup-step3-certifications"
+                                            title="Trade Certifications & Skills"
+                                            subtitle="Select focus areas or add certifications from the dropdown below."
+                                            summary={`${formData.certifications.length} selected`}
+                                            defaultOpen={true}
+                                        >
+                                            <div className="space-y-3">
+                                                <SettingsSelectRow
+                                                    id="signup-add-certification"
+                                                    label="Add Certification / Focus Area"
+                                                    value=""
+                                                    onChange={(cert) => {
+                                                        if (cert && !formData.certifications.includes(cert)) {
+                                                            handleInputChange('certifications', [...formData.certifications, cert]);
+                                                        }
+                                                    }}
+                                                    options={[
+                                                        { value: '', label: '— Choose a certification or focus area to add —' },
+                                                        ...['EPA Section 608', 'Journeyman License', 'Master Electrician', 'NATE Certified', 'Commercial HVAC', 'Residential Plumbing', 'Emergency Repair']
+                                                            .filter(c => !formData.certifications.includes(c))
+                                                            .map(c => ({ value: c, label: c })),
+                                                    ]}
+                                                />
+                                                {formData.certifications.length > 0 && (
+                                                    <div className="flex flex-wrap gap-2">
+                                                        {formData.certifications.map((cert) => (
+                                                            <button
+                                                                key={cert}
+                                                                type="button"
+                                                                onClick={() => handleInputChange('certifications', formData.certifications.filter(c => c !== cert))}
+                                                                className="px-3 py-1 rounded-full text-xs font-semibold border bg-blue-600 border-blue-600 text-white hover:bg-blue-700 transition-colors"
+                                                                title="Click to remove"
+                                                            >
+                                                                {cert} ✕
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                )}
                                             </div>
-                                        </div>
+                                        </SettingsSectionAccordion>
                                     </>
                                 )}
                             </div>
@@ -915,156 +933,96 @@ export const Signup: React.FC = () => {
                     {step === 4 && (
                         <div className="max-w-3xl mx-auto">
                             <h2 className="text-2xl font-bold text-gray-800 mb-2">Choose Your Core Modules</h2>
-                            <p className="text-gray-500 mb-6 font-sans">Select which operational modules you would like to enable to start with. You can toggle these on or off at any time, and your background data will remain fully synced.</p>
+                            <p className="text-gray-500 mb-6 font-sans">Expand each module below and pick whether to enable it now. You can change any module setting later in Organization Settings.</p>
 
-                            <div className="space-y-4">
-                                {/* MODULE 1: Communications Hub */}
-                                <div className={`rounded-xl border-2 p-5 transition-all ${formData.moduleComms ? 'border-blue-500 bg-blue-50/10' : 'border-gray-250 bg-white'}`}>
-                                    <div className="flex items-start justify-between">
-                                        <div className="flex items-start gap-4">
-                                            <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${formData.moduleComms ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                <Mail size={24} />
-                                            </div>
-                                            <div>
-                                                <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
-                                                    💬 Communications Hub
-                                                    <span className="text-[10px] font-semibold bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">Email, SMS & AI Voice</span>
-                                                </h3>
-                                                <p className="text-sm text-gray-600 mt-1">Unified workspace to converse with customers, track emails, handle A2P SMS notifications, and review transcripts of automated phone desk inquiries.</p>
-                                                
-                                                <div className="mt-3 bg-white p-3 rounded-lg border border-gray-150 text-xs text-gray-500 space-y-1.5 shadow-sm">
-                                                    <p>📌 <b>How it's used:</b> Route support emails, send automated appointment texts, and let AI triage phone calls.</p>
-                                                    <p>👀 <b>What it looks like:</b> Double-pane email inbox view showing chronological conversations with emerald (inbound) and purple (outbound) messages.</p>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="relative pt-1">
-                                            <input 
-                                                type="checkbox" 
-                                                checked={formData.moduleComms} 
-                                                onChange={(e) => handleInputChange('moduleComms', e.target.checked)} 
-                                                className="sr-only" 
-                                                id="toggle-comms"
-                                            />
-                                            <label htmlFor="toggle-comms" className="cursor-pointer block">
-                                                <div className={`w-12 h-6 rounded-full transition-colors ${formData.moduleComms ? 'bg-blue-600' : 'bg-gray-300'}`}>
-                                                    <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-1.5 left-0.5 ${formData.moduleComms ? 'translate-x-6' : ''}`} />
-                                                </div>
-                                            </label>
-                                        </div>
+                            <div className="space-y-3">
+                                <SettingsSectionAccordion
+                                    id="signup-step4-comms"
+                                    title="💬 Communications Hub"
+                                    subtitle="Unified inbox for email, two-way A2P SMS notifications, and AI phone transcripts."
+                                    icon={<Mail className="w-4 h-4" />}
+                                    badge="Email, SMS & AI Voice"
+                                    summary={formData.moduleComms ? 'Enabled' : 'Disabled'}
+                                    defaultOpen={true}
+                                >
+                                    <div className="space-y-3">
+                                        <SettingsBooleanSelect
+                                            id="signup-mod-comms"
+                                            label="Communications Hub Module"
+                                            value={formData.moduleComms}
+                                            onChange={(val) => handleInputChange('moduleComms', val)}
+                                            trueLabel="Enabled — Include Communications Hub in workspace"
+                                            falseLabel="Disabled — Start without Communications Hub"
+                                            trueDescription="Double-pane inbox for inbound/outbound customer emails, SMS texts, and AI voice logs."
+                                        />
                                     </div>
-                                </div>
+                                </SettingsSectionAccordion>
 
-                                {/* MODULE 2: Invoicing & Estimates */}
-                                <div className={`rounded-xl border-2 p-5 transition-all ${formData.moduleFinancial ? 'border-indigo-500 bg-indigo-50/10' : 'border-gray-250 bg-white'}`}>
-                                    <div className="flex items-start justify-between">
-                                        <div className="flex items-start gap-4">
-                                            <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${formData.moduleFinancial ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                <FileText size={24} />
-                                            </div>
-                                            <div>
-                                                <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
-                                                    💳 Invoicing & Estimates
-                                                    <span className="text-[10px] font-semibold bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full">Financial Suite</span>
-                                                </h3>
-                                                <p className="text-sm text-gray-600 mt-1">Professional estimates and billing invoices. Send digital checkout pages to collect customer payments instantly via cards.</p>
-                                                
-                                                <div className="mt-3 bg-white p-3 rounded-lg border border-gray-150 text-xs text-gray-500 space-y-1.5 shadow-sm">
-                                                    <p>📌 <b>How it's used:</b> Draft job quotes, calculate regional sales tax inline, set customer discount codes, and issue digital invoices upon job completion.</p>
-                                                    <p>👀 <b>What it looks like:</b> Financial grid showing paid/unpaid/overdue status charts, breakdown items, and signed legal terms of agreement.</p>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="relative pt-1">
-                                            <input 
-                                                type="checkbox" 
-                                                checked={formData.moduleFinancial} 
-                                                onChange={(e) => handleInputChange('moduleFinancial', e.target.checked)} 
-                                                className="sr-only" 
-                                                id="toggle-financial"
-                                            />
-                                            <label htmlFor="toggle-financial" className="cursor-pointer block">
-                                                <div className={`w-12 h-6 rounded-full transition-colors ${formData.moduleFinancial ? 'bg-indigo-600' : 'bg-gray-300'}`}>
-                                                    <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-1.5 left-0.5 ${formData.moduleFinancial ? 'translate-x-6' : ''}`} />
-                                                </div>
-                                            </label>
-                                        </div>
+                                <SettingsSectionAccordion
+                                    id="signup-step4-financial"
+                                    title="💳 Invoicing & Estimates"
+                                    subtitle="Professional estimates, regional sales tax calculation, and digital invoice checkout."
+                                    icon={<FileText className="w-4 h-4" />}
+                                    badge="Financial Suite"
+                                    summary={formData.moduleFinancial ? 'Enabled' : 'Disabled'}
+                                    defaultOpen={false}
+                                >
+                                    <div className="space-y-3">
+                                        <SettingsBooleanSelect
+                                            id="signup-mod-financial"
+                                            label="Invoicing & Estimates Module"
+                                            value={formData.moduleFinancial}
+                                            onChange={(val) => handleInputChange('moduleFinancial', val)}
+                                            trueLabel="Enabled — Include Invoicing & Quotes suite"
+                                            falseLabel="Disabled — Start without Financial suite"
+                                            trueDescription="Draft itemized quotes, compute tax automatically, collect signatures, and send digital invoices."
+                                        />
                                     </div>
-                                </div>
+                                </SettingsSectionAccordion>
 
-                                {/* MODULE 3: Inventory Tracking */}
-                                <div className={`rounded-xl border-2 p-5 transition-all ${formData.moduleInventory ? 'border-teal-500 bg-teal-50/10' : 'border-gray-250 bg-white'}`}>
-                                    <div className="flex items-start justify-between">
-                                        <div className="flex items-start gap-4">
-                                            <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${formData.moduleInventory ? 'bg-teal-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                <Package size={24} />
-                                            </div>
-                                            <div>
-                                                <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
-                                                    📦 Inventory Tracking
-                                                    <span className="text-[10px] font-semibold bg-teal-100 text-teal-700 px-2 py-0.5 rounded-full">Materials & Tools</span>
-                                                </h3>
-                                                <p className="text-sm text-gray-600 mt-1">Real-time logs for warehouse parts, truck inventories, stock thresholds, and physical tool check-in/check-out logs.</p>
-                                                
-                                                <div className="mt-3 bg-white p-3 rounded-lg border border-gray-150 text-xs text-gray-500 space-y-1.5 shadow-sm">
-                                                    <p>📌 <b>How it's used:</b> Log parts used on job sites to auto-decrement inventory levels, and assign heavy tools to technicians for operational audit control.</p>
-                                                    <p>👀 <b>What it looks like:</b> Materials grid detailing current stock counts, low-stock reorder thresholds (Amber/Red warnings), and check-out logs.</p>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="relative pt-1">
-                                            <input 
-                                                type="checkbox" 
-                                                checked={formData.moduleInventory} 
-                                                onChange={(e) => handleInputChange('moduleInventory', e.target.checked)} 
-                                                className="sr-only" 
-                                                id="toggle-inventory"
-                                            />
-                                            <label htmlFor="toggle-inventory" className="cursor-pointer block">
-                                                <div className={`w-12 h-6 rounded-full transition-colors ${formData.moduleInventory ? 'bg-teal-600' : 'bg-gray-300'}`}>
-                                                    <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-1.5 left-0.5 ${formData.moduleInventory ? 'translate-x-6' : ''}`} />
-                                                </div>
-                                            </label>
-                                        </div>
+                                <SettingsSectionAccordion
+                                    id="signup-step4-inventory"
+                                    title="📦 Inventory Tracking"
+                                    subtitle="Real-time warehouse stock, truck inventory, reorder thresholds, and tool logs."
+                                    icon={<Package className="w-4 h-4" />}
+                                    badge="Materials & Tools"
+                                    summary={formData.moduleInventory ? 'Enabled' : 'Disabled'}
+                                    defaultOpen={false}
+                                >
+                                    <div className="space-y-3">
+                                        <SettingsBooleanSelect
+                                            id="signup-mod-inventory"
+                                            label="Inventory Tracking Module"
+                                            value={formData.moduleInventory}
+                                            onChange={(val) => handleInputChange('moduleInventory', val)}
+                                            trueLabel="Enabled — Include Truck & Warehouse Inventory"
+                                            falseLabel="Disabled — Start without Inventory Tracking"
+                                            trueDescription="Auto-decrement job parts and audit heavy tool check-ins/check-outs."
+                                        />
                                     </div>
-                                </div>
+                                </SettingsSectionAccordion>
 
-                                {/* MODULE 4: Purchase Orders & Procurement */}
-                                <div className={`rounded-xl border-2 p-5 transition-all ${formData.modulePurchaseOrders ? 'border-amber-500 bg-amber-50/10' : 'border-gray-250 bg-white'}`}>
-                                    <div className="flex items-start justify-between">
-                                        <div className="flex items-start gap-4">
-                                            <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${formData.modulePurchaseOrders ? 'bg-amber-600 text-white' : 'bg-gray-100 text-gray-500'}`}>
-                                                <ShoppingCart size={24} />
-                                            </div>
-                                            <div>
-                                                <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
-                                                    🛒 Purchase Orders & Procurement
-                                                    <span className="text-[10px] font-semibold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">Sourcing Cockpit</span>
-                                                </h3>
-                                                <p className="text-sm text-gray-600 mt-1">Split-sourcing optimization console. Auto-resolve material deficits across scheduled jobs and warehouse deficits.</p>
-                                                
-                                                <div className="mt-3 bg-white p-3 rounded-lg border border-gray-150 text-xs text-gray-500 space-y-1.5 shadow-sm">
-                                                    <p>📌 <b>How it's used:</b> Auto-source parts across suppliers (Ferguson, Amazon, Grainger), copy credentials to checkout vendor portals in one tap, and log PO tracking.</p>
-                                                    <p>👀 <b>What it looks like:</b> Draggable backlog pipeline showing job-promised deficits and automated purchase order split proposals.</p>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="relative pt-1">
-                                            <input 
-                                                type="checkbox" 
-                                                checked={formData.modulePurchaseOrders} 
-                                                onChange={(e) => handleInputChange('modulePurchaseOrders', e.target.checked)} 
-                                                className="sr-only" 
-                                                id="toggle-po"
-                                            />
-                                            <label htmlFor="toggle-po" className="cursor-pointer block">
-                                                <div className={`w-12 h-6 rounded-full transition-colors ${formData.modulePurchaseOrders ? 'bg-amber-600' : 'bg-gray-300'}`}>
-                                                    <div className={`w-5 h-5 bg-white rounded-full shadow transition-transform absolute top-1.5 left-0.5 ${formData.modulePurchaseOrders ? 'translate-x-6' : ''}`} />
-                                                </div>
-                                            </label>
-                                        </div>
+                                <SettingsSectionAccordion
+                                    id="signup-step4-po"
+                                    title="🛒 Purchase Orders & Procurement"
+                                    subtitle="Split-sourcing console across suppliers and automatic job material deficits."
+                                    icon={<ShoppingCart className="w-4 h-4" />}
+                                    badge="Sourcing Cockpit"
+                                    summary={formData.modulePurchaseOrders ? 'Enabled' : 'Disabled'}
+                                    defaultOpen={false}
+                                >
+                                    <div className="space-y-3">
+                                        <SettingsBooleanSelect
+                                            id="signup-mod-po"
+                                            label="Purchase Orders & Procurement Module"
+                                            value={formData.modulePurchaseOrders}
+                                            onChange={(val) => handleInputChange('modulePurchaseOrders', val)}
+                                            trueLabel="Enabled — Include Purchase Orders & Vendor Sourcing"
+                                            falseLabel="Disabled — Start without Procurement Cockpit"
+                                            trueDescription="Resolve material deficits across jobs and track supplier purchase orders."
+                                        />
                                     </div>
-                                </div>
+                                </SettingsSectionAccordion>
                             </div>
 
                             {/* Summary */}
@@ -1096,77 +1054,214 @@ export const Signup: React.FC = () => {
                             </div>
                             <p className="text-gray-500 mb-6">Empower your operations with enterprise-grade tools. Select the capabilities that best fit your business workflows. You can configure these later from your dashboard.</p>
 
-                            {/* CARD 1: Custom Domain */}
-                            <div className={`rounded-xl border-2 mb-4 transition-all ${formData.enableDomain ? 'border-blue-500 bg-blue-50/30' : 'border-gray-200'}`}>
-                                <div className="p-5"><label className="flex items-center justify-between cursor-pointer">
-                                    <div className="flex items-center gap-3">
-                                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${formData.enableDomain ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-500'}`}><Globe size={20} /></div>
-                                        <div><h3 className="font-bold text-gray-900">ðŸŒ Use Your Own Domain</h3><p className="text-sm text-gray-500">from $4.99/mo â€” <i>e.g. app.billsplumbing.com</i></p></div>
-                                    </div>
-                                    <div className="relative"><input type="checkbox" checked={formData.enableDomain} onChange={(e) => handleInputChange('enableDomain', e.target.checked)} className="sr-only" /><div className={`w-12 h-6 rounded-full transition-colors ${formData.enableDomain ? 'bg-blue-600' : 'bg-gray-300'}`}><div className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform ${formData.enableDomain ? 'translate-x-6' : ''}`} /></div></div>
-                                </label></div>
-                                {formData.enableDomain && (<div className="px-5 pb-5 space-y-3">
-                                    <div className="bg-white rounded-lg p-3 border border-blue-100"><p className="text-xs text-gray-500">ðŸ’¡ <b>Bill's Plumbing</b> runs at <code className="text-blue-600">app.billsplumbing.com</code> â€” fully branded experience</p></div>
-                                    <div className="grid grid-cols-2 gap-3">{DOMAIN_TIERS.map(t => (<div key={t.id} onClick={() => handleInputChange('domainTier', t.id)} className={`rounded-lg p-3 border-2 cursor-pointer transition-all ${formData.domainTier === t.id ? 'border-blue-600 bg-white shadow' : 'border-gray-200 hover:border-blue-300'}`}>{'recommended' in t && t.recommended && <span className="text-xs bg-blue-600 text-white px-2 py-0.5 rounded-full">Recommended</span>}<p className="font-bold text-gray-900 mt-1">{t.name}</p><p className="text-blue-600 font-bold">{t.price}</p><p className="text-xs text-gray-500 mb-2">{t.description}</p><ul className="space-y-1">{t.features.map((f, i) => <li key={i} className="text-xs text-gray-600 flex items-start gap-1"><Check size={10} className="text-green-500 mt-0.5 flex-shrink-0" />{f}</li>)}</ul></div>))}</div>
-                                    <input type="text" value={formData.customDomain} onChange={(e) => handleInputChange('customDomain', e.target.value.toLowerCase().replace(/[^a-z0-9.-]/g, ''))} className="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-blue-500" placeholder={formData.domainTier === 'domain_new' ? 'Search for a domain (e.g. billsplumbing.com)' : 'Enter your existing domain'} />
-                                </div>)}
-                            </div>
+                            <div className="space-y-3">
+                                {/* CARD 1: Custom Domain */}
+                                <SettingsSectionAccordion
+                                    id="signup-step5-domain"
+                                    title="1. Custom Brand Domain (from $4.99/mo)"
+                                    subtitle="White-label customer portals & email under your own domain (e.g. app.billsplumbing.com)."
+                                    icon={<Globe size={16} />}
+                                    summary={formData.enableDomain ? (formData.customDomain || DOMAIN_TIERS.find(t => t.id === formData.domainTier)?.name || 'Enabled') : 'Disabled'}
+                                    defaultOpen={formData.enableDomain}
+                                >
+                                    <div className="space-y-3">
+                                        <SettingsBooleanSelect
+                                            id="signup-enable-domain"
+                                            label="Enable Custom Domain Branding"
+                                            value={formData.enableDomain}
+                                            onChange={(val) => {
+                                                handleInputChange('enableDomain', val);
+                                                if (!val && formData.enableEmail) handleInputChange('enableEmail', false);
+                                            }}
+                                            trueLabel="Enabled — Use your own domain"
+                                            falseLabel="Not Now — Use default dispatch-box URL"
+                                        />
 
-                            {/* CARD 2: Business Email (requires domain) */}
-                            <div className={`rounded-xl border-2 mb-4 transition-all ${formData.enableEmail ? 'border-teal-500 bg-teal-50/30' : formData.enableDomain ? 'border-gray-200' : 'border-gray-100 opacity-50'}`}>
-                                <div className="p-5"><label className={`flex items-center justify-between ${formData.enableDomain ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
-                                    <div className="flex items-center gap-3">
-                                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${formData.enableEmail ? 'bg-teal-600 text-white' : 'bg-gray-100 text-gray-500'}`}><Mail size={20} /></div>
-                                        <div><h3 className="font-bold text-gray-900">📧 Business Operations Email</h3><p className="text-sm text-gray-500">Provide direct support routing through your custom domain</p>{!formData.enableDomain && <p className="text-xs text-amber-600 mt-0.5">⚠ Enable Custom Brand Identity first</p>}</div>
+                                        {formData.enableDomain && (
+                                            <div className="space-y-3 pt-2">
+                                                <SettingsSelectRow
+                                                    id="signup-domain-tier"
+                                                    label="Domain Setup Option"
+                                                    value={formData.domainTier}
+                                                    onChange={(val) => handleInputChange('domainTier', val)}
+                                                    options={DOMAIN_TIERS.map(t => ({
+                                                        value: t.id,
+                                                        label: `${t.name} — ${t.price}${'recommended' in t && t.recommended ? ' (Recommended)' : ''}`,
+                                                        description: `${t.description}: ${t.features.join(' · ')}`,
+                                                    }))}
+                                                />
+                                                <input
+                                                    type="text"
+                                                    value={formData.customDomain}
+                                                    onChange={(e) => handleInputChange('customDomain', e.target.value.toLowerCase().replace(/[^a-z0-9.-]/g, ''))}
+                                                    className="w-full px-4 py-2.5 rounded-lg border border-gray-300 focus:ring-2 focus:ring-blue-500 text-sm"
+                                                    placeholder={formData.domainTier === 'domain_new' ? 'Search for a domain (e.g. billsplumbing.com)' : 'Enter your existing domain'}
+                                                />
+                                            </div>
+                                        )}
                                     </div>
-                                    <div className="relative"><input type="checkbox" checked={formData.enableEmail} onChange={(e) => { if (formData.enableDomain) handleInputChange('enableEmail', e.target.checked); }} className="sr-only" disabled={!formData.enableDomain} /><div className={`w-12 h-6 rounded-full transition-colors ${formData.enableEmail ? 'bg-teal-600' : 'bg-gray-300'}`}><div className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform ${formData.enableEmail ? 'translate-x-6' : ''}`} /></div></div>
-                                </label></div>
-                                {formData.enableEmail && (<div className="px-5 pb-5 space-y-3">
-                                    <div className="bg-white rounded-lg p-3 border border-teal-100"><p className="text-xs text-gray-500">💡 <b>Bill's Plumbing</b> gets <code className="text-teal-600">info@billsplumbing.com</code> and <code className="text-teal-600">support@billsplumbing.com</code> — all forwarded to their existing inbox. Professional email, zero hassle.</p></div>
-                                    <div className="grid grid-cols-3 gap-3">{EMAIL_TIERS.map(t => (<div key={t.id} onClick={() => handleInputChange('emailTier', t.id)} className={`rounded-lg p-3 border-2 cursor-pointer transition-all ${formData.emailTier === t.id ? 'border-teal-600 bg-white shadow' : 'border-gray-200 hover:border-teal-300'}`}>{'recommended' in t && t.recommended && <span className="text-xs bg-teal-600 text-white px-2 py-0.5 rounded-full">Popular</span>}<p className="font-bold text-gray-900 mt-1">{t.name}</p><p className="text-teal-600 font-bold">{t.price}</p><p className="text-xs text-gray-500 mb-1">{t.description}</p><ul className="space-y-0.5">{t.features.map((f, i) => <li key={i} className="text-xs text-gray-600 flex items-start gap-1"><Check size={10} className="text-green-500 mt-0.5 flex-shrink-0" />{f}</li>)}</ul></div>))}</div>
-                                    <div><h4 className="font-semibold text-gray-800 mb-1 text-sm flex items-center gap-2"><Mail size={14} /> Email Aliases</h4><p className="text-xs text-gray-500 mb-2">Comma-separated list of aliases (forwarded to {formData.email || 'your account email'})</p>
-                                        <input type="text" value={formData.emailAliases} onChange={(e) => handleInputChange('emailAliases', e.target.value.toLowerCase().replace(/[^a-z0-9,._-]/g, ''))} className="w-full px-3 py-2 rounded-lg border border-gray-300 focus:ring-2 focus:ring-teal-500 text-sm" placeholder="info, support, hello" />
-                                        {formData.customDomain && formData.emailAliases && <div className="mt-2 flex flex-wrap gap-1">{formData.emailAliases.split(',').filter(Boolean).map((alias: string, i: number) => <span key={i} className="inline-flex items-center gap-1 text-xs bg-teal-50 text-teal-700 px-2 py-1 rounded-full border border-teal-200"><Mail size={10} />{alias.trim()}@{formData.customDomain}</span>)}</div>}
-                                    </div>
-                                </div>)}
-                            </div>
+                                </SettingsSectionAccordion>
 
-                            {/* CARD 3: Text Communications */}
-                            <div className={`rounded-xl border-2 mb-4 transition-all ${formData.enableSms ? 'border-emerald-500 bg-emerald-50/30' : 'border-gray-200'}`}>
-                                <div className="p-5"><label className="flex items-center justify-between cursor-pointer">
-                                    <div className="flex items-center gap-3">
-                                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${formData.enableSms ? 'bg-emerald-600 text-white' : 'bg-gray-100 text-gray-500'}`}><MessageSquare size={20} /></div>
-                                        <div><h3 className="font-bold text-gray-900">ðŸ’¬ Real-Time Texting Portal</h3><p className="text-sm text-gray-500">Drive engagement with automated reminders and two-way SMS</p></div>
-                                    </div>
-                                    <div className="relative"><input type="checkbox" checked={formData.enableSms} onChange={(e) => handleInputChange('enableSms', e.target.checked)} className="sr-only" /><div className={`w-12 h-6 rounded-full transition-colors ${formData.enableSms ? 'bg-emerald-600' : 'bg-gray-300'}`}><div className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform ${formData.enableSms ? 'translate-x-6' : ''}`} /></div></div>
-                                </label></div>
-                                {formData.enableSms && (<div className="px-5 pb-5 space-y-4">
-                                    <div className="grid grid-cols-3 gap-3">{SMS_TIERS.map(t => (<div key={t.id} onClick={() => handleInputChange('smsTier', t.id)} className={`rounded-lg p-3 border-2 cursor-pointer transition-all ${formData.smsTier === t.id ? 'border-emerald-600 bg-white shadow' : 'border-gray-200 hover:border-emerald-300'}`}>{'recommended' in t && t.recommended && <span className="text-xs bg-emerald-600 text-white px-2 py-0.5 rounded-full">Popular</span>}<p className="font-bold text-gray-900 mt-1">{t.name}</p><p className="text-emerald-600 font-bold">{t.price}</p><p className="text-xs text-gray-500 mb-1">{t.description}</p><ul className="space-y-0.5">{t.features.map((f, i) => <li key={i} className="text-xs text-gray-600 flex items-start gap-1"><Check size={10} className="text-green-500 mt-0.5 flex-shrink-0" />{f}</li>)}</ul><p className="text-xs text-gray-400 mt-1">Overage: {t.overage}</p></div>))}</div>
-                                    <div><h4 className="font-semibold text-gray-800 mb-2 text-sm flex items-center gap-2"><Phone size={14} /> Select Your Number</h4>
-                                        <div className="flex gap-2 mb-2"><input type="text" value={formData.areaCode} onChange={(e) => handleInputChange('areaCode', e.target.value.replace(/\D/g, '').slice(0, 3))} className="w-28 px-3 py-2 rounded-lg border border-gray-300 focus:ring-2 focus:ring-emerald-500 text-sm" placeholder="Area code" maxLength={3} /><button type="button" onClick={searchPhoneNumbers} disabled={numberSearching || formData.areaCode.length < 3} className="px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-50 flex items-center gap-1">{numberSearching ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />} Search</button></div>
-                                        {availableNumbers.length > 0 && (<div className="grid grid-cols-2 gap-2">{availableNumbers.map((num: any) => (<div key={num.phoneNumber} onClick={() => handleInputChange('selectedNumber', num.phoneNumber)} className={`p-2 rounded-lg border-2 cursor-pointer flex items-center gap-2 text-sm ${formData.selectedNumber === num.phoneNumber ? 'border-emerald-600 bg-emerald-50' : 'border-gray-200 hover:border-emerald-300'}`}><Phone size={14} className={formData.selectedNumber === num.phoneNumber ? 'text-emerald-600' : 'text-gray-400'} /><span className="font-mono font-bold text-gray-900">{num.friendlyName || num.phoneNumber}</span>{formData.selectedNumber === num.phoneNumber && <Check size={14} className="text-emerald-600 ml-auto" />}</div>))}</div>)}
-                                    </div>
-                                    <div><h4 className="font-semibold text-gray-800 mb-1 text-sm flex items-center gap-2"><Building2 size={14} /> Business Address</h4><p className="text-xs text-gray-500 mb-2">Required by carriers for SMS approval</p>
-                                        <div className="space-y-2"><select value={formData.businessType} onChange={(e) => handleInputChange('businessType', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm"><option value="sole_proprietor">Sole Proprietor</option><option value="llc">LLC</option><option value="corporation">Corporation</option><option value="partnership">Partnership</option><option value="nonprofit">Nonprofit</option></select><input type="text" value={formData.businessStreet} onChange={(e) => handleInputChange('businessStreet', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="Street Address *" /><div className="grid grid-cols-3 gap-2"><input type="text" value={formData.businessCity} onChange={(e) => handleInputChange('businessCity', e.target.value)} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="City *" /><input type="text" value={formData.businessState} onChange={(e) => handleInputChange('businessState', e.target.value.toUpperCase().slice(0, 2))} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="State *" maxLength={2} /><input type="text" value={formData.businessZip} onChange={(e) => handleInputChange('businessZip', e.target.value.replace(/\D/g, '').slice(0, 5))} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="ZIP *" maxLength={5} /></div><input type="url" value={formData.websiteUrl} onChange={(e) => handleInputChange('websiteUrl', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="Website URL (optional)" /></div>
-                                    </div>
-                                    <label className="flex items-start gap-2.5 bg-gray-50 rounded-lg p-3 cursor-pointer border border-gray-200"><input type="checkbox" checked={formData.smsConsent} onChange={(e) => handleInputChange('smsConsent', e.target.checked)} className="mt-0.5 w-4 h-4 text-emerald-600 border-gray-300 rounded" /><span className="text-xs text-gray-600 leading-normal">I agree to the <a href="/terms" target="_blank" rel="noopener noreferrer" className="text-emerald-600 font-semibold underline">Terms of Service</a> and <a href="/privacy" target="_blank" rel="noopener noreferrer" className="text-emerald-600 font-semibold underline">Privacy Policy</a>, and consent to receive transactional and operational SMS text messages from DispatchBox. Message and data rates may apply. Message frequency varies. Text STOP to opt-out, HELP for help. Mobile opt-in data will not be shared with third parties for marketing.</span></label>
-                                </div>)}
-                            </div>
+                                {/* CARD 2: Business Email (requires domain) */}
+                                <SettingsSectionAccordion
+                                    id="signup-step5-email"
+                                    title="2. Business Operations Email"
+                                    subtitle="Forwarding aliases like info@yourbusiness.com and support routing through your custom domain."
+                                    icon={<Mail size={16} />}
+                                    summary={formData.enableEmail ? (EMAIL_TIERS.find(t => t.id === formData.emailTier)?.name || 'Enabled') : (formData.enableDomain ? 'Disabled' : 'Requires Custom Domain')}
+                                    defaultOpen={formData.enableEmail}
+                                >
+                                    <div className="space-y-3">
+                                        {!formData.enableDomain && (
+                                            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                                Enable Custom Brand Domain above first to activate domain-branded email aliases.
+                                            </p>
+                                        )}
+                                        <SettingsBooleanSelect
+                                            id="signup-enable-email"
+                                            label="Enable Business Operations Email"
+                                            value={formData.enableEmail}
+                                            disabled={!formData.enableDomain}
+                                            onChange={(val) => {
+                                                if (formData.enableDomain) handleInputChange('enableEmail', val);
+                                            }}
+                                            trueLabel="Enabled — Add custom domain email aliases"
+                                            falseLabel="Not Now — Use default dispatch-box email"
+                                        />
 
-                            {/* CARD 4: AI Phone Receptionist */}
-                            <div className={`rounded-xl border-2 mb-4 transition-all ${formData.enableAi ? 'border-amber-500 bg-amber-50/30' : 'border-gray-200'}`}>
-                                <div className="p-5"><label className="flex items-center justify-between cursor-pointer">
-                                    <div className="flex items-center gap-3">
-                                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${formData.enableAi ? 'bg-amber-600 text-white' : 'bg-gray-100 text-gray-500'}`}><Mic size={20} /></div>
-                                        <div><h3 className="font-bold text-gray-900">ðŸ¤– AI Predictive Desk</h3><p className="text-sm text-gray-500">Intelligently capture leads and route emergencies with AI</p></div>
+                                        {formData.enableEmail && (
+                                            <div className="space-y-3 pt-2">
+                                                <SettingsSelectRow
+                                                    id="signup-email-tier"
+                                                    label="Email Tier"
+                                                    value={formData.emailTier}
+                                                    onChange={(val) => handleInputChange('emailTier', val)}
+                                                    options={EMAIL_TIERS.map(t => ({
+                                                        value: t.id,
+                                                        label: `${t.name} — ${t.price}${'recommended' in t && t.recommended ? ' (Popular)' : ''}`,
+                                                        description: `${t.description}: ${t.features.join(' · ')}`,
+                                                    }))}
+                                                />
+                                                <div>
+                                                    <h4 className="font-semibold text-gray-800 mb-1 text-sm flex items-center gap-2"><Mail size={14} /> Email Aliases</h4>
+                                                    <p className="text-xs text-gray-500 mb-2">Comma-separated list of aliases (forwarded to {formData.email || 'your account email'})</p>
+                                                    <input type="text" value={formData.emailAliases} onChange={(e) => handleInputChange('emailAliases', e.target.value.toLowerCase().replace(/[^a-z0-9,._-]/g, ''))} className="w-full px-3 py-2 rounded-lg border border-gray-300 focus:ring-2 focus:ring-teal-500 text-sm" placeholder="info, support, hello" />
+                                                    {formData.customDomain && formData.emailAliases && <div className="mt-2 flex flex-wrap gap-1">{formData.emailAliases.split(',').filter(Boolean).map((alias: string, i: number) => <span key={i} className="inline-flex items-center gap-1 text-xs bg-teal-50 text-teal-700 px-2 py-1 rounded-full border border-teal-200"><Mail size={10} />{alias.trim()}@{formData.customDomain}</span>)}</div>}
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
-                                    <div className="relative"><input type="checkbox" checked={formData.enableAi} onChange={(e) => handleInputChange('enableAi', e.target.checked)} className="sr-only" /><div className={`w-12 h-6 rounded-full transition-colors ${formData.enableAi ? 'bg-amber-600' : 'bg-gray-300'}`}><div className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform ${formData.enableAi ? 'translate-x-6' : ''}`} /></div></div>
-                                </label></div>
-                                {formData.enableAi && (<div className="px-5 pb-5 space-y-4">
-                                    <div className="bg-white rounded-lg p-3 border border-amber-100"><p className="text-xs text-gray-500">ðŸ’¡ <b>Jones Security Services</b> used to miss 60% of after-hours calls. Now AI answers every call, books appointments, and routes emergencies â€” capturing an estimated <b>$3,000-$5,000/mo in leads</b>.</p></div>
-                                    <div className="grid grid-cols-3 gap-3">{AI_TIERS.map(t => (<div key={t.id} onClick={() => handleInputChange('aiTier', t.id)} className={`rounded-lg p-3 border-2 cursor-pointer transition-all ${formData.aiTier === t.id ? 'border-amber-600 bg-white shadow' : 'border-gray-200 hover:border-amber-300'}`}>{'recommended' in t && t.recommended && <span className="text-xs bg-amber-600 text-white px-2 py-0.5 rounded-full">Best Value</span>}<p className="font-bold text-gray-900 mt-1">{t.name}</p><p className="text-amber-600 font-bold">{t.price}</p><p className="text-xs text-gray-500 mb-1">{t.description}</p><ul className="space-y-0.5">{t.features.map((f, i) => <li key={i} className="text-xs text-gray-600 flex items-start gap-1"><Check size={10} className="text-green-500 mt-0.5 flex-shrink-0" />{f}</li>)}</ul><p className="text-xs text-gray-400 mt-1">Overage: {t.overage}</p></div>))}</div>
-                                    <div className="bg-amber-50 rounded-lg p-3"><h4 className="text-sm font-semibold text-amber-900 mb-1">What your AI Receptionist does:</h4><div className="grid grid-cols-2 gap-1 text-xs text-amber-800"><span>âœ“ Answers calls 24/7/365</span><span>âœ“ Books appointments</span><span>âœ“ Handles emergencies</span><span>âœ“ Captures lead info</span><span>âœ“ Sends confirmation texts</span><span>âœ“ Transfers to a human</span></div></div>
-                                </div>)}
+                                </SettingsSectionAccordion>
+
+                                {/* CARD 3: Text Communications */}
+                                <SettingsSectionAccordion
+                                    id="signup-step5-sms"
+                                    title="3. Real-Time Texting Portal (Two-Way SMS)"
+                                    subtitle="Dedicated local phone number for automated reminders, customer quote texts, and two-way SMS."
+                                    icon={<MessageSquare size={16} />}
+                                    summary={formData.enableSms ? (SMS_TIERS.find(t => t.id === formData.smsTier)?.name || 'Enabled') : 'Disabled'}
+                                    defaultOpen={formData.enableSms}
+                                >
+                                    <div className="space-y-4">
+                                        <SettingsBooleanSelect
+                                            id="signup-enable-sms"
+                                            label="Enable Real-Time Texting Portal"
+                                            value={formData.enableSms}
+                                            onChange={(val) => handleInputChange('enableSms', val)}
+                                            trueLabel="Enabled — Provision dedicated SMS number & texting"
+                                            falseLabel="Not Now — Skip dedicated SMS setup"
+                                        />
+
+                                        {formData.enableSms && (
+                                            <div className="space-y-4 pt-2">
+                                                <SettingsSelectRow
+                                                    id="signup-sms-tier"
+                                                    label="Texting Plan Tier"
+                                                    value={formData.smsTier}
+                                                    onChange={(val) => handleInputChange('smsTier', val)}
+                                                    options={SMS_TIERS.map(t => ({
+                                                        value: t.id,
+                                                        label: `${t.name} — ${t.price}${'recommended' in t && t.recommended ? ' (Popular)' : ''}`,
+                                                        description: `${t.description}: ${t.features.join(' · ')}`,
+                                                    }))}
+                                                />
+                                                <div>
+                                                    <h4 className="font-semibold text-gray-800 mb-2 text-sm flex items-center gap-2"><Phone size={14} /> Select Your Number</h4>
+                                                    <div className="flex gap-2 mb-2"><input type="text" value={formData.areaCode} onChange={(e) => handleInputChange('areaCode', e.target.value.replace(/\D/g, '').slice(0, 3))} className="w-28 px-3 py-2 rounded-lg border border-gray-300 focus:ring-2 focus:ring-emerald-500 text-sm" placeholder="Area code" maxLength={3} /><button type="button" onClick={searchPhoneNumbers} disabled={numberSearching || formData.areaCode.length < 3} className="px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-50 flex items-center gap-1">{numberSearching ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />} Search</button></div>
+                                                    {availableNumbers.length > 0 && (
+                                                        <SettingsSelectRow
+                                                            id="signup-selected-phone-number"
+                                                            label="Available Local Phone Numbers"
+                                                            value={formData.selectedNumber}
+                                                            onChange={(val) => handleInputChange('selectedNumber', val)}
+                                                            options={[
+                                                                { value: '', label: '— Choose a phone number —' },
+                                                                ...availableNumbers.map((num: any) => ({
+                                                                    value: num.phoneNumber,
+                                                                    label: num.friendlyName || num.phoneNumber,
+                                                                })),
+                                                            ]}
+                                                        />
+                                                    )}
+                                                </div>
+                                                <div>
+                                                    <h4 className="font-semibold text-gray-800 mb-1 text-sm flex items-center gap-2"><Building2 size={14} /> Business Address</h4>
+                                                    <p className="text-xs text-gray-500 mb-2">Required by carriers for SMS approval</p>
+                                                    <div className="space-y-2"><select value={formData.businessType} onChange={(e) => handleInputChange('businessType', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm"><option value="sole_proprietor">Sole Proprietor</option><option value="llc">LLC</option><option value="corporation">Corporation</option><option value="partnership">Partnership</option><option value="nonprofit">Nonprofit</option></select><input type="text" value={formData.businessStreet} onChange={(e) => handleInputChange('businessStreet', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="Street Address *" /><div className="grid grid-cols-3 gap-2"><input type="text" value={formData.businessCity} onChange={(e) => handleInputChange('businessCity', e.target.value)} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="City *" /><input type="text" value={formData.businessState} onChange={(e) => handleInputChange('businessState', e.target.value.toUpperCase().slice(0, 2))} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="State *" maxLength={2} /><input type="text" value={formData.businessZip} onChange={(e) => handleInputChange('businessZip', e.target.value.replace(/\D/g, '').slice(0, 5))} className="px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="ZIP *" maxLength={5} /></div><input type="url" value={formData.websiteUrl} onChange={(e) => handleInputChange('websiteUrl', e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm" placeholder="Website URL (optional)" /></div>
+                                                </div>
+                                                <label className="flex items-start gap-2.5 bg-gray-50 rounded-lg p-3 cursor-pointer border border-gray-200"><input type="checkbox" checked={formData.smsConsent} onChange={(e) => handleInputChange('smsConsent', e.target.checked)} className="mt-0.5 w-4 h-4 text-emerald-600 border-gray-300 rounded" /><span className="text-xs text-gray-600 leading-normal">I agree to the <a href="/terms" target="_blank" rel="noopener noreferrer" className="text-emerald-600 font-semibold underline">Terms of Service</a> and <a href="/privacy" target="_blank" rel="noopener noreferrer" className="text-emerald-600 font-semibold underline">Privacy Policy</a>, and consent to receive transactional and operational SMS text messages from DispatchBox. Message and data rates may apply. Message frequency varies. Text STOP to opt-out, HELP for help. Mobile opt-in data will not be shared with third parties for marketing.</span></label>
+                                            </div>
+                                        )}
+                                    </div>
+                                </SettingsSectionAccordion>
+
+                                {/* CARD 4: AI Phone Receptionist */}
+                                <SettingsSectionAccordion
+                                    id="signup-step5-ai"
+                                    title="4. AI Predictive Desk (24/7 Voice Receptionist)"
+                                    subtitle="Answer missed calls 24/7, book appointments, handle emergencies, and capture leads automatically."
+                                    icon={<Mic size={16} />}
+                                    summary={formData.enableAi ? (AI_TIERS.find(t => t.id === formData.aiTier)?.name || 'Enabled') : 'Disabled'}
+                                    defaultOpen={formData.enableAi}
+                                >
+                                    <div className="space-y-4">
+                                        <SettingsBooleanSelect
+                                            id="signup-enable-ai"
+                                            label="Enable AI Phone Receptionist"
+                                            value={formData.enableAi}
+                                            onChange={(val) => handleInputChange('enableAi', val)}
+                                            trueLabel="Enabled — Answer calls & book leads 24/7 with AI"
+                                            falseLabel="Not Now — Skip AI Phone Receptionist"
+                                        />
+
+                                        {formData.enableAi && (
+                                            <div className="space-y-3 pt-2">
+                                                <SettingsSelectRow
+                                                    id="signup-ai-tier"
+                                                    label="AI Receptionist Plan Tier"
+                                                    value={formData.aiTier}
+                                                    onChange={(val) => handleInputChange('aiTier', val)}
+                                                    options={AI_TIERS.map(t => ({
+                                                        value: t.id,
+                                                        label: `${t.name} — ${t.price}${'recommended' in t && t.recommended ? ' (Best Value)' : ''}`,
+                                                        description: `${t.description}: ${t.features.join(' · ')}`,
+                                                    }))}
+                                                />
+                                                <div className="bg-amber-50 rounded-lg p-3 border border-amber-200/70">
+                                                    <h4 className="text-sm font-semibold text-amber-900 mb-1">What your AI Receptionist does:</h4>
+                                                    <div className="grid grid-cols-2 gap-1 text-xs text-amber-800">
+                                                        <span>✓ Answers calls 24/7/365</span>
+                                                        <span>✓ Books appointments</span>
+                                                        <span>✓ Handles emergencies</span>
+                                                        <span>✓ Captures lead info</span>
+                                                        <span>✓ Sends confirmation texts</span>
+                                                        <span>✓ Transfers to a human</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                </SettingsSectionAccordion>
                             </div>
 
                             {/* Summary */}

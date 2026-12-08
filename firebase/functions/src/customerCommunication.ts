@@ -4,6 +4,7 @@ import * as sgMail from "@sendgrid/mail";
 const twilio = require("twilio");
 import { logTextingUsage } from "./textingService";
 import { sendSMS } from "./twilio/sms";
+import { getApprovedA2pSmsNumber } from "./twilio/voiceConfig";
 import { renderEmailLayout } from "./email/emailTemplate";
 import { getJobManageLink } from "./appLinks";
 
@@ -282,6 +283,7 @@ async function sendQuestionSMS(phone: string, question: string, jobId: string, o
         const messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID || "MGd2bbaa7d8acb6e34baa6f5b63f63c49b";
         await twilioClient.messages.create({
             body: `We have a question about your service request #${jobId.substring(0, 8)}:\n\n${question}\n\nPlease reply to this message with your answer.`,
+            from: getApprovedA2pSmsNumber(),
             messagingServiceSid: messagingServiceSid,
             to: normalizedPhone
         });

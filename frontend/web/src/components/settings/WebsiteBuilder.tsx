@@ -6,6 +6,7 @@ import { storage, db } from '../../firebase';
 import { CustomerPortalLogin } from '../../pages/portal/CustomerPortalLogin';
 import { useAuth } from '../../auth/AuthProvider';
 import { SectionEditor } from './SectionEditor';
+import { SettingsSectionAccordion, SettingsSelectRow } from './SettingsDropdownUI';
 import { v4 as uuidv4 } from 'uuid';
 import toast from 'react-hot-toast';
 
@@ -282,19 +283,18 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
 
     return (
         <div className="flex flex-col lg:flex-row gap-8">
-            {/* Left Column: Controls */}
-            <div className="flex-1 space-y-8 max-w-xl">
+            {/* Left Column: Collapsible Dropdown Controls */}
+            <div className="flex-1 space-y-4 max-w-xl">
                 <div>
                     <h2 className="text-xl font-bold text-gray-900 mb-1 flex items-center gap-2">
                         <LayoutTemplate className="w-5 h-5 text-indigo-600" />
                         Website Builder
                     </h2>
-                    <p className="text-sm text-gray-500 mb-6">Customize how your company portal appears to your customers.</p>
+                    <p className="text-sm text-gray-500">Customize how your customer portal appears to customers.</p>
                 </div>
 
-                {/* 0. Shareable Links Card */}
+                {/* 0. Shareable Links */}
                 {(() => {
-                    // Derive live slug from settings name so it updates as user types
                     const liveSlug = (settings.name || '')
                         .toLowerCase().trim()
                         .replace(/[^a-z0-9\s-]/g, '')
@@ -303,28 +303,26 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                         .replace(/^-|-$/g, '');
 
                     const liveEmailPrefix = settings.emailPrefix || liveSlug;
-
                     const portalUrl = organization?.customDomain
                         ? `https://${organization.customDomain}`
                         : `${window.location.origin}/portal/login${liveSlug ? `?org=${liveSlug}` : ''}`;
-
                     const serviceEmail = liveEmailPrefix ? `${liveEmailPrefix}@dispatch-box.com` : '';
 
                     return (
-                        <div className="bg-gradient-to-br from-indigo-50 via-white to-purple-50 p-6 rounded-xl border border-indigo-200 shadow-sm space-y-4">
-                            <h3 className="font-semibold text-gray-900 flex items-center gap-2 border-b border-indigo-200 pb-3">
-                                <Share2 className="w-4 h-4 text-indigo-500" />
-                                Share Your Portal
-                                <span className="ml-auto text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-medium">Share these with customers</span>
-                            </h3>
-
+                        <SettingsSectionAccordion
+                            title="1. Share Portal & Service Links"
+                            subtitle="Copy customer login URL and service email for your site or business cards"
+                            summary={liveSlug ? `/portal/login?org=${liveSlug}` : 'Portal Link'}
+                            icon={<Share2 className="w-5 h-5" />}
+                            iconBgClassName="bg-indigo-100 text-indigo-600"
+                            defaultOpen={true}
+                        >
                             <CopyableField
                                 label="Customer Portal URL"
                                 value={portalUrl}
                                 icon={<Globe className="w-4 h-4" />}
                                 isLink
                             />
-
                             {serviceEmail && (
                                 <CopyableField
                                     label="Service Email"
@@ -332,32 +330,30 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                                     icon={<Mail className="w-4 h-4" />}
                                 />
                             )}
-
                             <p className="text-xs text-gray-500 leading-relaxed">
-                                Share this URL on your website, social media, business cards, and email signatures so customers can log in, view jobs, and pay invoices.
-                                {!organization?.customDomain && (
-                                    <span className="text-indigo-600 font-medium"> Want a custom domain like yourcompany.com? Check Add-ons & Services.</span>
-                                )}
+                                Share this URL on your website, social media, and email signatures so customers can sign in, view jobs, and pay invoices.
                             </p>
-                        </div>
+                        </SettingsSectionAccordion>
                     );
                 })()}
 
                 {/* 1. Imagery */}
-                <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-5">
-                    <h3 className="font-semibold text-gray-900 flex items-center gap-2 border-b pb-3">
-                        <Upload className="w-4 h-4 text-gray-400" />
-                        Logos & Imagery
-                    </h3>
-
+                <SettingsSectionAccordion
+                    title="2. Logos & Hero Background Image"
+                    subtitle="Upload company logo and portal login hero artwork"
+                    summary={settings.logoUrl ? 'Logo uploaded' : 'No logo yet'}
+                    icon={<Upload className="w-5 h-5" />}
+                    iconBgClassName="bg-slate-100 text-slate-600"
+                    defaultOpen={false}
+                >
                     <ImageUploadZone
                         id="logo-upload-zone"
                         label="Company Logo"
-                        hint="Your logo appears in the portal header and on customer communications."
+                        hint="Appears in the portal header and customer emails/quotes."
                         currentUrl={settings.logoUrl || ''}
                         orgId={orgId}
                         storagePath="logo"
-                        aspectLabel="Recommended: square or wide — transparent PNG works best"
+                        aspectLabel="Recommended: square or wide transparent PNG"
                         onUpload={handleLogoUploaded}
                         onRemove={() => onChange('logoUrl', '')}
                     />
@@ -365,270 +361,245 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                     <ImageUploadZone
                         id="hero-upload-zone"
                         label="Hero Background Image"
-                        hint="A high-quality background image for the login split-screen."
+                        hint="High-quality background image for the login split screen."
                         currentUrl={settings.heroImageUrl || ''}
                         orgId={orgId}
                         storagePath="hero"
-                        aspectLabel="Recommended: landscape 1920×1080 or higher"
+                        aspectLabel="Recommended: landscape 1920×1080+"
                         onUpload={handleHeroUploaded}
                         onRemove={() => onChange('heroImageUrl', '')}
                     />
-                </div>
+                </SettingsSectionAccordion>
 
                 {/* 2. Colors & Typography */}
-                <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-6">
-                    <div className="flex items-center gap-2 border-b pb-3">
-                        <Palette className="w-4 h-4 text-gray-400" />
-                        <h3 className="font-semibold text-gray-900">Colors & Typography</h3>
-                    </div>
+                <SettingsSectionAccordion
+                    title="3. Theme Preset, Colors & Typography"
+                    subtitle="Choose a quick color theme preset or fine-tune brand hex codes and font"
+                    summary={settings.fontFamily || 'Inter'}
+                    icon={<Palette className="w-5 h-5" />}
+                    iconBgClassName="bg-purple-50 text-purple-600"
+                    defaultOpen={false}
+                >
+                    {(() => {
+                        const themes = [
+                            { name: 'Ocean', primary: '#0ea5e9', secondary: '#0c4a6e', accent: '#38bdf8' },
+                            { name: 'Sunset', primary: '#f97316', secondary: '#7c2d12', accent: '#fbbf24' },
+                            { name: 'Forest', primary: '#16a34a', secondary: '#14532d', accent: '#4ade80' },
+                            { name: 'Royal', primary: '#7c3aed', secondary: '#4c1d95', accent: '#a78bfa' },
+                            { name: 'Ember', primary: '#dc2626', secondary: '#450a0a', accent: '#f87171' },
+                            { name: 'Slate', primary: '#475569', secondary: '#0f172a', accent: '#94a3b8' },
+                            { name: 'Rose', primary: '#e11d48', secondary: '#4c0519', accent: '#fb7185' },
+                            { name: 'Teal', primary: '#0d9488', secondary: '#134e4a', accent: '#2dd4bf' },
+                            { name: 'Indigo', primary: '#6366f1', secondary: '#312e81', accent: '#818cf8' },
+                            { name: 'Amber', primary: '#d97706', secondary: '#451a03', accent: '#fbbf24' },
+                        ];
+                        const matchedTheme = themes.find(t =>
+                            t.primary?.toLowerCase() === (settings.primaryColor || '').toLowerCase() &&
+                            t.secondary?.toLowerCase() === (settings.secondaryColor || '').toLowerCase()
+                        );
+                        return (
+                            <SettingsSelectRow
+                                id="brand-theme-preset"
+                                label="Quick Color Theme Preset"
+                                value={matchedTheme?.name || 'custom'}
+                                onChange={(val) => {
+                                    const t = themes.find(x => x.name === val);
+                                    if (t) {
+                                        onChange('primaryColor', t.primary);
+                                        onChange('secondaryColor', t.secondary);
+                                        onChange('accentColor', t.accent);
+                                    }
+                                }}
+                                options={[
+                                    ...themes.map(t => ({ value: t.name, label: `${t.name} Theme` })),
+                                    ...(!matchedTheme ? [{ value: 'custom', label: 'Custom Colors' }] : []),
+                                ]}
+                            />
+                        );
+                    })()}
 
-                    {/* Quick Theme Presets */}
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Quick Themes</label>
-                        <div className="grid grid-cols-5 gap-2">
-                            {[
-                                { name: 'Ocean', primary: '#0ea5e9', secondary: '#0c4a6e', accent: '#38bdf8' },
-                                { name: 'Sunset', primary: '#f97316', secondary: '#7c2d12', accent: '#fbbf24' },
-                                { name: 'Forest', primary: '#16a34a', secondary: '#14532d', accent: '#4ade80' },
-                                { name: 'Royal', primary: '#7c3aed', secondary: '#4c1d95', accent: '#a78bfa' },
-                                { name: 'Ember', primary: '#dc2626', secondary: '#450a0a', accent: '#f87171' },
-                                { name: 'Slate', primary: '#475569', secondary: '#0f172a', accent: '#94a3b8' },
-                                { name: 'Rose', primary: '#e11d48', secondary: '#4c0519', accent: '#fb7185' },
-                                { name: 'Teal', primary: '#0d9488', secondary: '#134e4a', accent: '#2dd4bf' },
-                                { name: 'Indigo', primary: '#6366f1', secondary: '#312e81', accent: '#818cf8' },
-                                { name: 'Amber', primary: '#d97706', secondary: '#451a03', accent: '#fbbf24' }
-                            ].map(theme => (
-                                <button
-                                    key={theme.name}
-                                    onClick={() => {
-                                        onChange('primaryColor', theme.primary);
-                                        onChange('secondaryColor', theme.secondary);
-                                        onChange('accentColor', theme.accent);
-                                    }}
-                                    className="group flex flex-col items-center gap-1 p-2 rounded-lg border border-gray-200 hover:border-indigo-400 hover:shadow-md transition-all"
-                                    title={theme.name}
-                                >
-                                    <div className="flex gap-0.5">
-                                        <div className="w-5 h-5 rounded-l-md" style={{ backgroundColor: theme.primary }} />
-                                        <div className="w-5 h-5" style={{ backgroundColor: theme.secondary }} />
-                                        <div className="w-5 h-5 rounded-r-md" style={{ backgroundColor: theme.accent }} />
-                                    </div>
-                                    <span className="text-[10px] text-gray-500 group-hover:text-indigo-600 font-medium">{theme.name}</span>
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-                    
-                    {/* Color Pickers — Large */}
                     <div className="grid grid-cols-3 gap-4">
                         {[
-                            { label: 'Primary Color', field: 'primaryColor', value: settings.primaryColor, hint: 'Header bar, buttons' },
-                            { label: 'Secondary Color', field: 'secondaryColor', value: settings.secondaryColor || '#ffffff', hint: 'Backgrounds, accents' },
-                            { label: 'Accent Color', field: 'accentColor', value: settings.accentColor || '#f59e0b', hint: 'Highlights, badges' }
+                            { label: 'Primary', field: 'primaryColor', value: settings.primaryColor, hint: 'Header & buttons' },
+                            { label: 'Secondary', field: 'secondaryColor', value: settings.secondaryColor || '#ffffff', hint: 'Backgrounds' },
+                            { label: 'Accent', field: 'accentColor', value: settings.accentColor || '#f59e0b', hint: 'Highlights' },
                         ].map(color => (
                             <div key={color.field}>
-                                <label className="block text-sm font-medium text-gray-700 mb-1.5">{color.label}</label>
-                                <div className="relative group">
-                                    <input
-                                        type="color"
-                                        value={color.value}
-                                        onChange={(e) => onChange(color.field, e.target.value)}
-                                        className="w-full h-16 border-2 border-gray-200 rounded-xl cursor-pointer appearance-none bg-transparent hover:border-indigo-400 transition-colors"
-                                        style={{ padding: 0 }}
-                                    />
-                                </div>
+                                <label className="block text-xs font-semibold text-gray-700 mb-1.5">{color.label}</label>
+                                <input
+                                    type="color"
+                                    value={color.value}
+                                    onChange={(e) => onChange(color.field, e.target.value)}
+                                    className="w-full h-12 border-2 border-gray-200 rounded-xl cursor-pointer bg-transparent"
+                                    style={{ padding: 0 }}
+                                />
                                 <input
                                     type="text"
                                     value={color.value}
                                     onChange={(e) => onChange(color.field, e.target.value)}
-                                    className="mt-1.5 w-full px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs text-center focus:ring-2 focus:ring-indigo-500"
+                                    className="mt-1.5 w-full px-2 py-1 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs text-center"
                                 />
                                 <p className="text-[10px] text-gray-400 mt-0.5 text-center">{color.hint}</p>
                             </div>
                         ))}
                     </div>
 
-                    {/* Font Family */}
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-1.5">
-                            <Type className="w-4 h-4" /> Font Family
-                        </label>
-                        <select
-                            value={settings.fontFamily || 'Inter'}
-                            onChange={(e) => onChange('fontFamily', e.target.value)}
-                            className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:bg-white"
-                        >
-                            {[
-                                { id: 'Inter', name: 'Inter — Modern & Clean' },
-                                { id: 'Roboto', name: 'Roboto — Familiar & Friendly' },
-                                { id: 'Playfair Display', name: 'Playfair Display — Elegant Serif' },
-                                { id: 'Outfit', name: 'Outfit — Geometric & Bold' },
-                                { id: 'Poppins', name: 'Poppins — Rounded & Warm' },
-                                { id: 'Montserrat', name: 'Montserrat — Strong & Professional' },
-                                { id: 'Lato', name: 'Lato — Neutral & Universal' },
-                                { id: 'Open Sans', name: 'Open Sans — Readable & Accessible' },
-                                { id: 'Raleway', name: 'Raleway — Thin & Stylish' },
-                                { id: 'DM Sans', name: 'DM Sans — Compact & Modern' }
-                            ].map(f => (
-                                <option key={f.id} value={f.id}>{f.name}</option>
-                            ))}
-                        </select>
-                    </div>
-                </div>
+                    <SettingsSelectRow
+                        id="brand-font-family"
+                        label="Portal Font Family"
+                        value={settings.fontFamily || 'Inter'}
+                        onChange={(val) => onChange('fontFamily', val)}
+                        options={[
+                            { value: 'Inter', label: 'Inter — Modern & Clean' },
+                            { value: 'Roboto', label: 'Roboto — Familiar & Friendly' },
+                            { value: 'Playfair Display', label: 'Playfair Display — Elegant Serif' },
+                            { value: 'Outfit', label: 'Outfit — Geometric & Bold' },
+                            { value: 'Poppins', label: 'Poppins — Rounded & Warm' },
+                            { value: 'Montserrat', label: 'Montserrat — Strong & Professional' },
+                            { value: 'Lato', label: 'Lato — Neutral & Universal' },
+                            { value: 'Open Sans', label: 'Open Sans — Readable & Accessible' },
+                            { value: 'Raleway', label: 'Raleway — Thin & Stylish' },
+                            { value: 'DM Sans', label: 'DM Sans — Compact & Modern' },
+                        ]}
+                    />
+                </SettingsSectionAccordion>
 
                 {/* 2b. Button & Layout */}
-                <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-5">
-                    <div className="flex items-center gap-2 border-b pb-3">
-                        <LayoutTemplate className="w-4 h-4 text-gray-400" />
-                        <h3 className="font-semibold text-gray-900">Button & Layout</h3>
-                    </div>
+                <SettingsSectionAccordion
+                    title="4. Button Shape & Header Copy"
+                    subtitle="Set login button styling, CTA label, subtitle, and tagline"
+                    summary={`${settings.buttonStyle || 'rounded'} buttons`}
+                    icon={<LayoutTemplate className="w-5 h-5" />}
+                    iconBgClassName="bg-blue-50 text-blue-600"
+                    defaultOpen={false}
+                >
+                    <SettingsSelectRow
+                        id="brand-button-style"
+                        label="Button Shape Style"
+                        value={settings.buttonStyle || 'rounded'}
+                        onChange={(val) => onChange('buttonStyle', val)}
+                        options={[
+                            { value: 'rounded', label: 'Rounded Corners (8px radius)' },
+                            { value: 'pill', label: 'Pill Shaped (Full capsule edges)' },
+                            { value: 'square', label: 'Square Edges (0px radius)' },
+                        ]}
+                    />
 
-                    {/* Button Shape */}
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Button Style</label>
-                        <div className="grid grid-cols-3 gap-3">
-                            {[
-                                { id: 'rounded', label: 'Rounded', radius: '8px' },
-                                { id: 'pill', label: 'Pill', radius: '999px' },
-                                { id: 'square', label: 'Square', radius: '0px' }
-                            ].map(style => (
-                                <button
-                                    key={style.id}
-                                    onClick={() => onChange('buttonStyle', style.id)}
-                                    className={`p-3 border-2 rounded-lg transition-all flex flex-col items-center gap-2
-                                        ${settings.buttonStyle === style.id
-                                            ? 'border-indigo-500 bg-indigo-50 ring-2 ring-indigo-200'
-                                            : 'border-gray-200 hover:border-gray-300'
-                                        }`}
-                                >
-                                    <div
-                                        className="w-full py-2 text-white text-xs font-semibold text-center"
-                                        style={{
-                                            backgroundColor: settings.primaryColor,
-                                            borderRadius: style.radius
-                                        }}
-                                    >
-                                        Button
-                                    </div>
-                                    <span className="text-xs text-gray-600 font-medium">{style.label}</span>
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-
-                    {/* Button Text */}
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Button Text</label>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Button Text</label>
                         <input
                             type="text"
                             value={settings.buttonText || ''}
                             onChange={(e) => onChange('buttonText', e.target.value)}
                             placeholder="Send Magic Link"
-                            className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+                            className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm"
                         />
-                        <p className="text-xs text-gray-400 mt-1">Text shown on the main sign-in button</p>
                     </div>
 
-                    {/* Header Subtitle */}
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Header Subtitle</label>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Header Subtitle</label>
                         <input
                             type="text"
                             value={settings.headerSubtitle || ''}
                             onChange={(e) => onChange('headerSubtitle', e.target.value)}
                             placeholder="Service History & Account"
-                            className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+                            className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm"
                         />
-                        <p className="text-xs text-gray-400 mt-1">Shown below your company name in the header</p>
                     </div>
 
-                    {/* Tagline */}
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Business Tagline</label>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Business Tagline</label>
                         <input
                             type="text"
                             value={settings.tagline || ''}
                             onChange={(e) => onChange('tagline', e.target.value)}
                             placeholder="Your trusted home service experts since 2010"
-                            className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+                            className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm"
                         />
-                        <p className="text-xs text-gray-400 mt-1">Displayed above the login card as a subtitle</p>
                     </div>
-                </div>
+                </SettingsSectionAccordion>
 
                 {/* 3. Messaging & Social */}
-                <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm space-y-5">
-                    <h3 className="font-semibold text-gray-900 flex items-center gap-2 border-b pb-3">
-                        <MessageSquare className="w-4 h-4 text-gray-400" />
-                        Messaging & Social
-                    </h3>
-                    
+                <SettingsSectionAccordion
+                    title="5. Welcome Message & Social Links"
+                    subtitle="Set login greeting and external website/social URLs"
+                    defaultOpen={false}
+                    icon={<MessageSquare className="w-5 h-5" />}
+                    iconBgClassName="bg-emerald-50 text-emerald-600"
+                >
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Welcome Message</label>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Welcome Message</label>
                         <textarea
                             value={settings.welcomeMessage || ''}
                             onChange={(e) => onChange('welcomeMessage', e.target.value)}
                             rows={3}
                             placeholder="Welcome to our customer portal!"
-                            className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:bg-white resize-none"
+                            className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm resize-none"
                         />
                     </div>
 
-                    <div className="space-y-3 pt-2">
-                        <label className="block text-sm font-medium text-gray-700 flex items-center gap-1.5">
-                            <LinkIcon className="w-4 h-4" /> Social Links
+                    <div className="space-y-2.5">
+                        <label className="block text-xs font-semibold text-gray-700 flex items-center gap-1.5">
+                            <LinkIcon className="w-3.5 h-3.5" /> Social &amp; Web Links
                         </label>
-                        <div className="grid grid-cols-1 gap-3">
-                            <div className="flex rounded-md shadow-sm">
-                                <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 sm:text-sm">
-                                    <Globe className="w-4 h-4" />
-                                </span>
-                                <input
-                                    type="text"
-                                    value={settings.socialWebsite || ''}
-                                    onChange={(e) => onChange('socialWebsite', e.target.value)}
-                                    placeholder="https://yourwebsite.com"
-                                    className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-                                />
-                            </div>
-                            <div className="flex rounded-md shadow-sm">
-                                <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 sm:text-sm">
-                                    <Facebook className="w-4 h-4" />
-                                </span>
-                                <input
-                                    type="text"
-                                    value={settings.socialFacebook || ''}
-                                    onChange={(e) => onChange('socialFacebook', e.target.value)}
-                                    placeholder="https://facebook.com/yourpage"
-                                    className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-                                />
-                            </div>
-                            <div className="flex rounded-md shadow-sm">
-                                <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 sm:text-sm">
-                                    <Instagram className="w-4 h-4" />
-                                </span>
-                                <input
-                                    type="text"
-                                    value={settings.socialInstagram || ''}
-                                    onChange={(e) => onChange('socialInstagram', e.target.value)}
-                                    placeholder="https://instagram.com/yourpage"
-                                    className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-                                />
-                            </div>
+                        <div className="flex rounded-md shadow-xs">
+                            <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 text-sm">
+                                <Globe className="w-4 h-4" />
+                            </span>
+                            <input
+                                type="text"
+                                value={settings.socialWebsite || ''}
+                                onChange={(e) => onChange('socialWebsite', e.target.value)}
+                                placeholder="https://yourwebsite.com"
+                                className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 text-sm"
+                            />
+                        </div>
+                        <div className="flex rounded-md shadow-xs">
+                            <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 text-sm">
+                                <Facebook className="w-4 h-4" />
+                            </span>
+                            <input
+                                type="text"
+                                value={settings.socialFacebook || ''}
+                                onChange={(e) => onChange('socialFacebook', e.target.value)}
+                                placeholder="https://facebook.com/yourpage"
+                                className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 text-sm"
+                            />
+                        </div>
+                        <div className="flex rounded-md shadow-xs">
+                            <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 bg-gray-50 text-gray-500 text-sm">
+                                <Instagram className="w-4 h-4" />
+                            </span>
+                            <input
+                                type="text"
+                                value={settings.socialInstagram || ''}
+                                onChange={(e) => onChange('socialInstagram', e.target.value)}
+                                placeholder="https://instagram.com/yourpage"
+                                className="flex-1 min-w-0 block w-full px-3 py-2 rounded-none rounded-r-md border border-gray-300 text-sm"
+                            />
                         </div>
                     </div>
-                </div>
+                </SettingsSectionAccordion>
 
-                {/* 4. Website Sections (Advanced) */}
-                <SectionEditor
-                    sections={settings.sections || []}
-                    onChange={(newSections) => onChange('sections', newSections)}
-                    orgId={orgId}
-                    primaryColor={settings.primaryColor || '#6366f1'}
-                    orgSlug={(settings.name || '').toLowerCase().trim().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')}
-                    websiteTheme={settings.websiteTheme || null}
-                    onThemeChange={(theme) => onChange('websiteTheme', theme)}
-                />
+                {/* 4. Website Sections */}
+                <SettingsSectionAccordion
+                    title="6. Custom Public Portal Page Sections"
+                    subtitle="Reorder and customize public portal sections (About, Services, FAQs, Testimonials)"
+                    summary={`${(settings.sections || []).filter((s: any) => s.enabled !== false).length} sections`}
+                    icon={<LayoutTemplate className="w-5 h-5" />}
+                    iconBgClassName="bg-amber-50 text-amber-600"
+                    defaultOpen={false}
+                >
+                    <SectionEditor
+                        sections={settings.sections || []}
+                        onChange={(newSections) => onChange('sections', newSections)}
+                        orgId={orgId}
+                        primaryColor={settings.primaryColor || '#6366f1'}
+                        orgSlug={(settings.name || '').toLowerCase().trim().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')}
+                        websiteTheme={settings.websiteTheme || null}
+                        onThemeChange={(theme) => onChange('websiteTheme', theme)}
+                    />
+                </SettingsSectionAccordion>
             </div>
 
             {/* Right Column: Live Preview */}

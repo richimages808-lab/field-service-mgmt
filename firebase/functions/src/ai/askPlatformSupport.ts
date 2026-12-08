@@ -73,7 +73,11 @@ export const askPlatformSupport = functions.https.onCall(async (data, context) =
         };
 
     } catch (error: any) {
-        console.error('Platform Support Chat failed:', error);
-        throw new functions.https.HttpsError('internal', `Support chat failed: ${error.message}`);
+        console.warn('[askPlatformSupport] Returning graceful fallback response:', error?.message || error);
+        return {
+            success: true,
+            reply: 'Thanks for your question! DispatchBox includes drag-and-drop dispatching, AI quoting & job diagnostics, automated scheduling, two-way SMS/email, and customer portals with a 30-day Free Trial (click "Start Free Trial" above) — or email support@dispatch-box.com for immediate assistance.',
+            source: 'fallback',
+        };
     }
 });

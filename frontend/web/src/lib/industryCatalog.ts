@@ -9,7 +9,7 @@
  * 4. Fast, fuzzy search matching across sectors, specialties, and custom types.
  */
 
-import { collection, getDocs, addDoc, serverTimestamp, query, orderBy, limit } from 'firebase/firestore';
+import { collection, getDocs, addDoc, deleteDoc, doc, serverTimestamp, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../firebase';
 
 export interface CatalogServiceItem {
@@ -29,6 +29,7 @@ export interface CatalogServiceItem {
 
 export interface IndustrySpecialty {
     id: string;
+    docId?: string;
     name: string;
     description: string;
     keywords: string[];
@@ -2607,6 +2608,7 @@ export async function getMergedIndustryCatalog(): Promise<IndustrySector[]> {
         const snap = await getDocs(q);
 
         const customItems: Array<{
+            docId: string;
             sectorId: string;
             sectorName: string;
             specialtyName: string;
@@ -2619,7 +2621,8 @@ export async function getMergedIndustryCatalog(): Promise<IndustrySector[]> {
             const data = docSnap.data() as any;
             if (data?.specialtyName) {
                 customItems.push({
-                    sectorId: data.sectorId || 'other',
+                    docId: docSnap.id,
+                    sectorId: data.sectorId || 'custom',
                     sectorName: data.sectorName || 'Custom & Specialized Services',
                     specialtyName: data.specialtyName,
                     description: data.description || '',
@@ -2650,6 +2653,7 @@ export async function getMergedIndustryCatalog(): Promise<IndustrySector[]> {
             if (!existingSpec) {
                 sector.specialties.push({
                     id: `custom_${custom.specialtyName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+                    docId: custom.docId,
                     name: custom.specialtyName,
                     description: custom.description || `Specialized ${custom.specialtyName} service`,
                     keywords: custom.specialtyName.toLowerCase().split(/\s+/),
@@ -2676,21 +2680,37 @@ export async function saveCustomSpecialtyToGlobalCatalog(
     specialtyName: string,
     standardServices: CatalogServiceItem[],
     orgId?: string
-): Promise<void> {
-    if (!specialtyName || !specialtyName.trim()) return;
+): Promise<string | null> {
+    if (!specialtyName || !specialtyName.trim()) return null;
 
     try {
         const customCol = collection(db, 'system_catalogs_industries');
-        await addDoc(customCol, {
-            sectorName: sectorName || 'General Field Services',
-            sectorId: (sectorName || 'general').toLowerCase().replace(/[^a-z0-9]/g, '_'),
+        const created = await addDoc(customCol, {
+            sectorName: sectorName || 'Custom & Specialized Services',
+            sectorId: (sectorName || 'custom').toLowerCase().replace(/[^a-z0-9]/g, '_'),
             specialtyName: specialtyName.trim(),
             standardServices: standardServices || [],
             createdByOrgId: orgId || null,
             createdAt: serverTimestamp()
         });
         console.log(`[IndustryCatalog] Saved new custom specialty to global catalog: ${specialtyName}`);
+        return created.id;
     } catch (err) {
-        console.warn('[IndustryCatalog] Failed to persist custom specialty to Firestore:', err);
+        console.warn('[IndustryCatalog] Could not persist custom specialty to global catalog:', err);
+        return null;
+    }
+}
+
+/**
+ * Deletes a custom/community specialty created by the user's organization from Firestore.
+ */
+export async function deleteCustomSpecialtyFromGlobalCatalog(docId: string): Promise<boolean> {
+    if (!docId) return false;
+    try {
+        await deleteDoc(doc(db, 'system_catalogs_industries', docId));
+        return true;
+    } catch (err) {
+        console.warn('[IndustryCatalog] Failed to delete custom specialty:', err);
+        return false;
     }
 }

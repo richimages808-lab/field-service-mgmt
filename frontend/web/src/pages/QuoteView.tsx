@@ -5,13 +5,13 @@ import { doc, getDoc, updateDoc, serverTimestamp, addDoc, collection, onSnapshot
 import { db, functions } from '../firebase';
 import { httpsCallable } from 'firebase/functions';
 import { Quote } from '../types';
-import { generateQuoteTerms, OrgTermsConfig, resolveQuoteTerms } from '../lib/quoteTerms';
+import { formatCustomerScopeOfWork, generateQuoteTerms, isQuotePendingTechReview, isTermsAgreementRequired, OrgTermsConfig, resolveQuoteTerms } from '../lib/quoteTerms';
 import { QuoteJobTimeline } from '../components/QuoteJobTimeline';
 import { getCachedJurisdictionTerms, applyQuoteSpecificValues } from '../lib/quoteTermsCache';
 import { InlineAIQuotePanel } from '../components/InlineAIQuotePanel';
 import { ScopeReviewAccordion, ScopeVersionItem } from '../components/ScopeReviewAccordion';
 import { ScopeReviewBanner } from '../components/ScopeReviewBanner';
-import { approveQuote, declineQuote, proposeQuoteChanges } from '../lib/quoteService';
+import { approveQuote, declineQuote, getCustomerPortalBaseUrl, proposeQuoteChanges } from '../lib/quoteService';
 import toast from 'react-hot-toast';
 import {
     FileText,
@@ -60,77 +60,173 @@ interface SignaturePadProps {
 
 const SignaturePad: React.FC<SignaturePadProps> = ({ onSign, onClear }) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const [isDrawing, setIsDrawing] = useState(false);
+    const isDrawingRef = useRef(false);
+    const hasDrawnRef = useRef(false);
+    const activePointerIdRef = useRef<number | null>(null);
     const [hasSignature, setHasSignature] = useState(false);
+
+    const configureContext = useCallback((ctx: CanvasRenderingContext2D, dpr: number) => {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.strokeStyle = '#1e40af';
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+    }, []);
+
+    // Size/resize the backing bitmap whenever the canvas becomes visible (e.g., switching
+    // to the mobile "Schedule & Sign" tab where it starts inside a `hidden` container) or resizes.
+    const syncCanvasDimensions = useCallback((): boolean => {
+        const canvas = canvasRef.current;
+        if (!canvas) return false;
+
+        const rect = canvas.getBoundingClientRect();
+        const cssWidth = rect.width || canvas.offsetWidth;
+        const cssHeight = rect.height || canvas.offsetHeight;
+        if (cssWidth <= 0 || cssHeight <= 0) return false;
+
+        const dpr = Math.max(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
+        const targetWidth = Math.round(cssWidth * dpr);
+        const targetHeight = Math.round(cssHeight * dpr);
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return false;
+
+        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+            let snapshot: HTMLCanvasElement | null = null;
+            if (hasDrawnRef.current && canvas.width > 0 && canvas.height > 0) {
+                snapshot = document.createElement('canvas');
+                snapshot.width = canvas.width;
+                snapshot.height = canvas.height;
+                snapshot.getContext('2d')?.drawImage(canvas, 0, 0);
+            }
+
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+            configureContext(ctx, dpr);
+
+            if (snapshot) {
+                ctx.save();
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.drawImage(snapshot, 0, 0, targetWidth, targetHeight);
+                ctx.restore();
+            }
+        } else {
+            configureContext(ctx, dpr);
+        }
+
+        return true;
+    }, [configureContext]);
 
     useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
 
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
+        syncCanvasDimensions();
 
-        // Set canvas size
-        canvas.width = canvas.offsetWidth * 2;
-        canvas.height = canvas.offsetHeight * 2;
-        ctx.scale(2, 2);
+        // Prevent iOS Safari / Android Chrome from panning/scrolling while dragging a finger
+        // (keep `touchstart` uncancelled so pointerdown and keyboard blur behave natively).
+        const blockTouchScroll = (ev: TouchEvent) => {
+            if (ev.cancelable) ev.preventDefault();
+        };
+        canvas.addEventListener('touchmove', blockTouchScroll, { passive: false });
 
-        // Style
-        ctx.strokeStyle = '#1e40af';
-        ctx.lineWidth = 2;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-    }, []);
+        let observer: ResizeObserver | null = null;
+        if (typeof ResizeObserver !== 'undefined') {
+            observer = new ResizeObserver(() => {
+                syncCanvasDimensions();
+            });
+            observer.observe(canvas);
+        } else if (typeof window !== 'undefined') {
+            window.addEventListener('resize', syncCanvasDimensions);
+        }
 
-    const getCoords = (e: React.MouseEvent | React.TouchEvent) => {
+        return () => {
+            canvas.removeEventListener('touchmove', blockTouchScroll);
+            if (observer) {
+                observer.disconnect();
+            } else if (typeof window !== 'undefined') {
+                window.removeEventListener('resize', syncCanvasDimensions);
+            }
+        };
+    }, [syncCanvasDimensions]);
+
+    const getCoords = (clientX: number, clientY: number) => {
         const canvas = canvasRef.current;
         if (!canvas) return { x: 0, y: 0 };
-
         const rect = canvas.getBoundingClientRect();
-        if ('touches' in e) {
-            return {
-                x: e.touches[0].clientX - rect.left,
-                y: e.touches[0].clientY - rect.top
-            };
-        }
         return {
-            x: e.clientX - rect.left,
-            y: e.clientY - rect.top
+            x: clientX - rect.left,
+            y: clientY - rect.top,
         };
     };
 
-    const startDrawing = (e: React.MouseEvent | React.TouchEvent) => {
+    const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        if (!syncCanvasDimensions()) return;
+
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d');
-        if (!ctx) return;
+        if (!canvas || !ctx) return;
 
-        const { x, y } = getCoords(e);
+        try {
+            canvas.setPointerCapture(e.pointerId);
+            activePointerIdRef.current = e.pointerId;
+        } catch {
+            activePointerIdRef.current = null;
+        }
+
+        const { x, y } = getCoords(e.clientX, e.clientY);
         ctx.beginPath();
         ctx.moveTo(x, y);
-        setIsDrawing(true);
+        // Draw a minimal stroke immediately so quick taps/short marks still register visibly.
+        ctx.lineTo(x + 0.01, y + 0.01);
+        ctx.stroke();
+
+        isDrawingRef.current = true;
+        hasDrawnRef.current = true;
+        setHasSignature(true);
+        if (canvas.width > 0 && canvas.height > 0) {
+            onSign(canvas.toDataURL('image/png'));
+        }
     };
 
-    const draw = (e: React.MouseEvent | React.TouchEvent) => {
-        if (!isDrawing) return;
+    const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (!isDrawingRef.current) return;
+        if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+        e.preventDefault();
 
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d');
         if (!ctx) return;
 
-        const { x, y } = getCoords(e);
+        const { x, y } = getCoords(e.clientX, e.clientY);
         ctx.lineTo(x, y);
         ctx.stroke();
-        setHasSignature(true);
+        hasDrawnRef.current = true;
+        if (!hasSignature) setHasSignature(true);
     };
 
-    const stopDrawing = () => {
-        if (isDrawing && hasSignature) {
-            const canvas = canvasRef.current;
-            if (canvas) {
-                onSign(canvas.toDataURL('image/png'));
+    const finishStroke = (e?: React.PointerEvent<HTMLCanvasElement>) => {
+        if (!isDrawingRef.current) return;
+        if (e && activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+
+        const canvas = canvasRef.current;
+        if (canvas && activePointerIdRef.current !== null) {
+            try {
+                if (canvas.hasPointerCapture(activePointerIdRef.current)) {
+                    canvas.releasePointerCapture(activePointerIdRef.current);
+                }
+            } catch {
+                // Ignore if pointer capture was already released by the browser
             }
         }
-        setIsDrawing(false);
+
+        isDrawingRef.current = false;
+        activePointerIdRef.current = null;
+
+        if (hasDrawnRef.current && canvas && canvas.width > 0 && canvas.height > 0) {
+            onSign(canvas.toDataURL('image/png'));
+        }
     };
 
     const clear = () => {
@@ -138,24 +234,30 @@ const SignaturePad: React.FC<SignaturePadProps> = ({ onSign, onClear }) => {
         const ctx = canvas?.getContext('2d');
         if (!ctx || !canvas) return;
 
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.restore();
+
+        isDrawingRef.current = false;
+        activePointerIdRef.current = null;
+        hasDrawnRef.current = false;
         setHasSignature(false);
         onClear();
     };
 
     return (
         <div className="space-y-2">
-            <div className="relative border-2 border-dashed border-gray-300 rounded-lg bg-white">
+            <div className="relative border-2 border-dashed border-gray-300 rounded-lg bg-white select-none">
                 <canvas
                     ref={canvasRef}
-                    className="w-full h-32 cursor-crosshair touch-none"
-                    onMouseDown={startDrawing}
-                    onMouseMove={draw}
-                    onMouseUp={stopDrawing}
-                    onMouseLeave={stopDrawing}
-                    onTouchStart={startDrawing}
-                    onTouchMove={draw}
-                    onTouchEnd={stopDrawing}
+                    style={{ touchAction: 'none' }}
+                    className="block w-full h-32 cursor-crosshair touch-none select-none"
+                    onPointerDown={handlePointerDown}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={finishStroke}
+                    onPointerCancel={finishStroke}
+                    onLostPointerCapture={finishStroke}
                 />
                 {!hasSignature && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -164,6 +266,7 @@ const SignaturePad: React.FC<SignaturePadProps> = ({ onSign, onClear }) => {
                 )}
             </div>
             <button
+                type="button"
                 onClick={clear}
                 className="text-sm text-gray-500 hover:text-gray-700"
             >
@@ -208,10 +311,10 @@ export const QuoteView: React.FC = () => {
     const [submittingNote, setSubmittingNote] = useState(false);
 
     const isInternal = !isCustomerMode && !!user && (
-        user.role === 'technician' || 
-        user.role === 'dispatcher' || 
-        user.role === 'owner' || 
-        user.site_admin === true || 
+        user.role === 'technician' ||
+        user.role === 'dispatcher' ||
+        user.role === 'owner' ||
+        user.site_admin === true ||
         user.email?.toLowerCase() === 'rich@richheaton.com'
     );
 
@@ -452,7 +555,8 @@ export const QuoteView: React.FC = () => {
         }
         setDatesError(false);
 
-        if (!agreedToTerms) {
+        const termsCheckboxRequired = isTermsAgreementRequired(quote.agreement, orgTermsConfig);
+        if (termsCheckboxRequired && !agreedToTerms) {
             alert('Please agree to the terms and conditions');
             return;
         }
@@ -469,6 +573,7 @@ export const QuoteView: React.FC = () => {
                 signatureDataUrl,
                 signerName,
                 agreedToOverrun,
+                ...(termsCheckboxRequired ? { agreedToTerms } : {}),
                 ipAddress: '',
                 schedulingPreference: schedulingPref,
                 availabilityWindows,
@@ -514,7 +619,8 @@ export const QuoteView: React.FC = () => {
         }
         setDatesError(false);
 
-        if (!agreedToTerms) {
+        const termsCheckboxRequired = isTermsAgreementRequired(quote.agreement, orgTermsConfig);
+        if (termsCheckboxRequired && !agreedToTerms) {
             alert('Please agree to the terms and conditions');
             return;
         }
@@ -532,6 +638,7 @@ export const QuoteView: React.FC = () => {
                 signatureDataUrl,
                 signerName,
                 agreedToOverrun,
+                ...(termsCheckboxRequired ? { agreedToTerms } : {}),
                 ipAddress: '',
                 schedulingPreference: schedulingPref,
                 availabilityWindows,
@@ -610,7 +717,7 @@ export const QuoteView: React.FC = () => {
             const customerName = quote.customer?.name || 'Customer';
             const staffName = (user as any)?.name || user?.displayName || user?.email || 'Dispatcher';
             const verbalSig = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="220" height="40"><text y="26" font-size="13" font-family="sans-serif" font-weight="bold" fill="%2316a34a">✓ Verbal Customer Approval</text></svg>';
-            
+
             await approveQuote({
                 quoteId: token,
                 signatureDataUrl: verbalSig,
@@ -711,13 +818,19 @@ export const QuoteView: React.FC = () => {
             };
         };
 
+        const renderScopeText = (quoteLike: any, fallbackText: string): string => (
+            isInternal
+                ? (cleanDescription(quoteLike?.scopeOfWork || '') || fallbackText)
+                : formatCustomerScopeOfWork(quoteLike, fallbackText)
+        );
+
         if (prevVersions.length === 0) {
             const orig: ScopeVersionItem = {
                 id: 'orig-quote',
                 versionNumber: 1,
                 label: 'Original Scope of Work',
                 isOriginal: true,
-                scopeDescription: cleanDescription(quote.scopeOfWork) || 'Service and repair as requested.',
+                scopeDescription: renderScopeText(quote, 'Service and repair as requested.'),
                 timestamp: quote.createdAt,
                 status: quote.status,
                 approval: {
@@ -741,7 +854,7 @@ export const QuoteView: React.FC = () => {
             versionNumber: 1,
             label: 'Original Scope of Work',
             isOriginal: true,
-            scopeDescription: cleanDescription(v0.scopeOfWork) || 'Initial scope of work.',
+            scopeDescription: renderScopeText(v0, 'Initial scope of work.'),
             timestamp: v0.createdAt || quote.createdAt,
             status: v0.status || 'approved',
             approval: {
@@ -764,7 +877,7 @@ export const QuoteView: React.FC = () => {
                 versionNumber: i + 1,
                 label: `Modified Scope ${modItems.length + 1}`,
                 isOriginal: false,
-                scopeDescription: cleanDescription(vi.scopeOfWork) || 'Revised scope of work.',
+                scopeDescription: renderScopeText(vi, 'Revised scope of work.'),
                 changeReason: vi.changeReason || (vi.customerNotes?.find((n: any) => n.author === 'customer')?.text) || `Revision v${i + 1}`,
                 timestamp: vi.updatedAt || vi.sentAt,
                 status: vi.status || 'sent',
@@ -787,7 +900,7 @@ export const QuoteView: React.FC = () => {
             versionNumber: prevVersions.length + 1,
             label: `Modified Scope ${modItems.length + 1}`,
             isOriginal: false,
-            scopeDescription: cleanDescription(quote.scopeOfWork) || 'Current revised scope of work.',
+            scopeDescription: renderScopeText(quote, 'Current revised scope of work.'),
             changeReason: quote.customerNotes?.find((n: any) => n.author === 'customer')?.text || 'Active quote revision',
             timestamp: quote.updatedAt || quote.sentAt || new Date(),
             status: quote.status,
@@ -830,16 +943,16 @@ export const QuoteView: React.FC = () => {
 
     const checkSlotAvailability = async (index: number, dateVal: string) => {
         if (!dateVal || !orgSlug) return;
-        
+
         setCheckingAvailability(prev => ({ ...prev, [index]: true }));
         try {
             const checkPortalAvailabilityFn = httpsCallable(functions, 'checkPortalAvailability');
             const result = await checkPortalAvailabilityFn({ slug: orgSlug, date: dateVal });
             const data = result.data as any;
-            
+
             const isAvailable = !data.dayOff && data.slots.some((s: any) => s.available);
             const availableWindows = data.slots.filter((s: any) => s.available).map((s: any) => s.id);
-            
+
             setAvailabilityStatus(prev => ({
                 ...prev,
                 [index]: {
@@ -848,7 +961,7 @@ export const QuoteView: React.FC = () => {
                     availableWindows
                 }
             }));
-            
+
             if (isAvailable) {
                 const currentWindow = slots[index].timeWindow;
                 if (!availableWindows.includes(currentWindow)) {
@@ -1058,7 +1171,7 @@ export const QuoteView: React.FC = () => {
 
     if (!quote) return null;
 
-    const isPendingTechReview = !isInternal && (!quote.sentAt || quote.status === 'draft');
+    const isPendingTechReview = isQuotePendingTechReview(quote, isInternal);
 
     const isApproved = quote.status === 'approved';
     const isDeclined = quote.status === 'declined';
@@ -1094,8 +1207,8 @@ export const QuoteView: React.FC = () => {
                                     <div className="flex items-center gap-2 mt-2 text-blue-100">
                                         <Calendar className="w-4 h-4" />
                                         <span className="text-sm">
-                                            Submitted {quote.createdAt?.toDate 
-                                                ? quote.createdAt.toDate().toLocaleDateString() 
+                                            Submitted {quote.createdAt?.toDate
+                                                ? quote.createdAt.toDate().toLocaleDateString()
                                                 : new Date(quote.createdAt).toLocaleDateString()}
                                         </span>
                                     </div>
@@ -1178,6 +1291,7 @@ export const QuoteView: React.FC = () => {
     const effectiveDepositAmount = quote?.depositCondition === 'paid_estimate'
         ? rawDepositAmount
         : Math.min(rawDepositAmount, quote?.total || 0);
+    const termsCheckboxRequired = isTermsAgreementRequired(quote?.agreement, orgTermsConfig);
 
     const quoteContent = (
         <div className={isInternal ? "py-4" : "min-h-screen bg-slate-50 py-8 px-4 sm:px-6"}>
@@ -1211,12 +1325,11 @@ export const QuoteView: React.FC = () => {
                             <div className="flex items-center gap-2 mb-1">
                                 <FileText className="w-5 h-5 text-blue-600" />
                                 <span className="text-xs font-semibold uppercase tracking-wider text-blue-600">Service Quote</span>
-                                <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                                    isApproved ? 'bg-green-100 text-green-800' :
+                                <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${isApproved ? 'bg-green-100 text-green-800' :
                                     isDeclined ? 'bg-red-100 text-red-800' :
-                                    isInTechReview ? 'bg-amber-100 text-amber-800' :
-                                    'bg-blue-100 text-blue-800'
-                                }`}>
+                                        isInTechReview ? 'bg-amber-100 text-amber-800' :
+                                            'bg-blue-100 text-blue-800'
+                                    }`}>
                                     {quote.status.toUpperCase().replace('_', ' ')}
                                 </span>
                             </div>
@@ -1244,21 +1357,19 @@ export const QuoteView: React.FC = () => {
                         <div className="mt-6 pt-4 border-t border-slate-100 flex gap-2">
                             <button
                                 onClick={() => setActiveTab('details')}
-                                className={`flex-1 py-2.5 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 ${
-                                    activeTab === 'details'
-                                        ? 'bg-blue-600 text-white shadow-sm'
-                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
+                                className={`flex-1 py-2.5 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 ${activeTab === 'details'
+                                    ? 'bg-blue-600 text-white shadow-sm'
+                                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                    }`}
                             >
                                 <FileText className="w-4 h-4" /> 1. Review Quote & Details
                             </button>
                             <button
                                 onClick={() => setActiveTab('approve')}
-                                className={`flex-1 py-2.5 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 ${
-                                    activeTab === 'approve'
-                                        ? 'bg-green-600 text-white shadow-sm'
-                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
+                                className={`flex-1 py-2.5 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 ${activeTab === 'approve'
+                                    ? 'bg-green-600 text-white shadow-sm'
+                                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                    }`}
                             >
                                 <CheckCircle className="w-4 h-4" /> 2. Schedule & Sign
                             </button>
@@ -1340,7 +1451,7 @@ export const QuoteView: React.FC = () => {
                                     <div className="border rounded-xl divide-y text-sm">
                                         {quote.agreement.availabilityWindows.map((w: any, i: number) => (
                                             <div key={i} className="p-3 flex justify-between items-center bg-slate-50">
-                                                <span>Option {i+1}: {w.day}</span>
+                                                <span>Option {i + 1}: {w.day}</span>
                                                 <span className="capitalize px-2.5 py-1 bg-blue-50 text-blue-700 font-semibold rounded-full text-xs">
                                                     {w.preferredTime}
                                                 </span>
@@ -1377,7 +1488,9 @@ export const QuoteView: React.FC = () => {
                                     Scope of Work
                                 </h2>
                                 <p className="text-slate-700 text-sm leading-relaxed whitespace-pre-wrap">
-                                    {cleanDescription(quote.scopeOfWork) || 'Service and repair as requested.'}
+                                    {isInternal
+                                        ? (cleanDescription(quote.scopeOfWork) || 'Service and repair as requested.')
+                                        : formatCustomerScopeOfWork(quote, 'Service and repair as requested.')}
                                 </p>
                             </div>
                         )}
@@ -1420,7 +1533,7 @@ export const QuoteView: React.FC = () => {
                                 <DollarSign className="w-5 h-5 text-blue-600" />
                                 Quote Details
                             </h2>
-                            
+
                             {quote.presentationMode === 'single_price' ? (
                                 <div className="py-3 border-b border-slate-100 mb-4">
                                     <div className="flex justify-between items-center">
@@ -1502,7 +1615,7 @@ export const QuoteView: React.FC = () => {
                                     <div id="tm-terms-customer" className="mt-3 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-slate-700 space-y-1">
                                         <p className="font-semibold text-slate-900">This job is billed by time &amp; materials</p>
                                         <p>Labor: <strong>${Number(quote.tmTerms.laborRate || 0).toFixed(2)}/hour</strong> for time on site</p>
-                                        <p>Materials: cost + <strong>{Number(quote.tmTerms.materialMarkup || 0)}%</strong></p>
+                                        <p>Materials: <strong>Billed based on actual materials used</strong></p>
                                         {Number(quote.tmTerms.tripFee) > 0 && <p>Trip / service call fee: <strong>${Number(quote.tmTerms.tripFee).toFixed(2)}</strong></p>}
                                         {(Number(quote.tmTerms.estimateLow) > 0 || Number(quote.tmTerms.estimateHigh) > 0) && (
                                             <p>Expected range: <strong>${Number(quote.tmTerms.estimateLow || 0).toFixed(0)} – ${Number(quote.tmTerms.estimateHigh || quote.total).toFixed(0)}</strong></p>
@@ -1763,7 +1876,9 @@ export const QuoteView: React.FC = () => {
                                                 </button>
                                                 <button
                                                     onClick={() => {
-                                                        navigator.clipboard.writeText(`${window.location.origin}/quote/${quote.id}`);
+                                                        const base = getCustomerPortalBaseUrl();
+                                                        const url = quote.accessToken ? `${base}/t/${quote.accessToken}` : `${base}/quote/${quote.id}`;
+                                                        navigator.clipboard.writeText(url);
                                                         toast.success('Customer quote link copied to clipboard!');
                                                     }}
                                                     className="w-full py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition"
@@ -1823,7 +1938,7 @@ export const QuoteView: React.FC = () => {
                                             {datesError && (
                                                 <p id="preferred-dates-error" className="text-xs font-semibold text-red-600">Please pick at least 2 different dates before approving.</p>
                                             )}
-                                            
+
                                             <div className="space-y-2">
                                                 {slots.map((slot, index) => (
                                                     <div key={index} className="bg-white p-3 rounded-lg border border-slate-200 space-y-2">
@@ -1874,11 +1989,10 @@ export const QuoteView: React.FC = () => {
                                                         key={method}
                                                         type="button"
                                                         onClick={() => setSchedulingPref(method)}
-                                                        className={`py-2 px-2.5 rounded-xl border text-xs font-semibold capitalize transition-all flex items-center justify-center gap-1 ${
-                                                            schedulingPref === method
-                                                                ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                                                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                                                        }`}
+                                                        className={`py-2 px-2.5 rounded-xl border text-xs font-semibold capitalize transition-all flex items-center justify-center gap-1 ${schedulingPref === method
+                                                            ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                                                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                                            }`}
                                                     >
                                                         {method === 'email' && <Mail className="w-3.5 h-3.5" />}
                                                         {method === 'phone' && <Phone className="w-3.5 h-3.5" />}
@@ -1904,17 +2018,19 @@ export const QuoteView: React.FC = () => {
                                                     </span>
                                                 </label>
                                             )}
-                                            <label className="flex items-start gap-2.5 cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={agreedToTerms}
-                                                    onChange={(e) => setAgreedToTerms(e.target.checked)}
-                                                    className="mt-0.5 w-4 h-4 text-blue-600 rounded"
-                                                />
-                                                <span className="text-xs text-slate-600 leading-snug">
-                                                    I have read and agree to the terms and conditions.
-                                                </span>
-                                            </label>
+                                            {termsCheckboxRequired && (
+                                                <label className="flex items-start gap-2.5 cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={agreedToTerms}
+                                                        onChange={(e) => setAgreedToTerms(e.target.checked)}
+                                                        className="mt-0.5 w-4 h-4 text-blue-600 rounded"
+                                                    />
+                                                    <span className="text-xs text-slate-600 leading-snug">
+                                                        I have read and agree to the terms and conditions.
+                                                    </span>
+                                                </label>
+                                            )}
                                         </div>
 
                                         {/* Action Buttons */}
@@ -2031,171 +2147,169 @@ export const QuoteView: React.FC = () => {
     if (isInternal) {
         return (
             <div className="px-4 sm:px-6 lg:px-8 py-6 max-w-6xl mx-auto space-y-6">
-                    {/* Header */}
-                    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-                        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-                            <div>
-                                <button
-                                    onClick={() => navigate('/quotes')}
-                                    className="text-sm font-medium text-slate-500 hover:text-blue-600 transition-colors flex items-center gap-1.5 mb-2"
-                                >
-                                    &larr; Back to Quotes
-                                </button>
-                                <div className="flex items-center gap-3 flex-wrap">
-                                    <h1 className="text-2xl font-bold text-slate-900">
-                                        Quote {quote.quoteNumber || quote.id}
-                                    </h1>
-                                    <span className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider ${
-                                        quote.status === 'approved' ? 'bg-green-100 text-green-800' :
-                                        quote.status === 'declined' ? 'bg-red-100 text-red-800' :
+                {/* Header */}
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                        <div>
+                            <button
+                                onClick={() => navigate('/quotes')}
+                                className="text-sm font-medium text-slate-500 hover:text-blue-600 transition-colors flex items-center gap-1.5 mb-2"
+                            >
+                                &larr; Back to Quotes
+                            </button>
+                            <div className="flex items-center gap-3 flex-wrap">
+                                <h1 className="text-2xl font-bold text-slate-900">
+                                    Quote {quote.quoteNumber || quote.id}
+                                </h1>
+                                <span className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider ${quote.status === 'approved' ? 'bg-green-100 text-green-800' :
+                                    quote.status === 'declined' ? 'bg-red-100 text-red-800' :
                                         quote.status === 'sent' ? 'bg-blue-100 text-blue-800' :
-                                        quote.status === 'viewed' ? 'bg-purple-100 text-purple-800' :
-                                        quote.status === 'tech_review' ? 'bg-amber-100 text-amber-800 animate-pulse' :
-                                        'bg-slate-100 text-slate-700'
+                                            quote.status === 'viewed' ? 'bg-purple-100 text-purple-800' :
+                                                quote.status === 'tech_review' ? 'bg-amber-100 text-amber-800 animate-pulse' :
+                                                    'bg-slate-100 text-slate-700'
                                     }`}>
-                                        {quote.status === 'tech_review' ? 'Needs Review' : quote.status.toUpperCase().replace('_', ' ')}
+                                    {quote.status === 'tech_review' ? 'Needs Review' : quote.status.toUpperCase().replace('_', ' ')}
+                                </span>
+                                {quote.customer?.name && (
+                                    <span className="text-xs text-slate-500 font-medium flex items-center gap-1 bg-slate-100 px-2.5 py-1 rounded-lg">
+                                        <User className="w-3.5 h-3.5 text-slate-400" />
+                                        {quote.customer.name}
                                     </span>
-                                    {quote.customer?.name && (
-                                        <span className="text-xs text-slate-500 font-medium flex items-center gap-1 bg-slate-100 px-2.5 py-1 rounded-lg">
-                                            <User className="w-3.5 h-3.5 text-slate-400" />
-                                            {quote.customer.name}
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="text-xs text-slate-500 mt-1">
-                                    Detailed quote review, line items, and multi-channel delivery tracking.
-                                </p>
-                            </div>
-
-                            {/* Header Actions */}
-                            <div className="flex items-center gap-2 flex-wrap">
-                                {quote.job_id ? (
-                                    <button
-                                        onClick={() => navigate(`/jobs/${quote.job_id}`)}
-                                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
-                                    >
-                                        <CheckCircle className="w-4 h-4" />
-                                        View Linked Job
-                                    </button>
-                                ) : isApproved ? (
-                                    <button
-                                        onClick={() => navigate(`/jobs/new?quoteId=${quote.id}`)}
-                                        className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
-                                    >
-                                        <Calendar className="w-4 h-4" />
-                                        Book / Convert to Job
-                                    </button>
-                                ) : (
-                                    <button
-                                        onClick={handleRecordInternalApproval}
-                                        disabled={submitting}
-                                        className="px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
-                                    >
-                                        <Check className="w-4 h-4 text-emerald-600" />
-                                        Record Verbal Approval
-                                    </button>
                                 )}
+                            </div>
+                            <p className="text-xs text-slate-500 mt-1">
+                                Detailed quote review, line items, and multi-channel delivery tracking.
+                            </p>
+                        </div>
 
+                        {/* Header Actions */}
+                        <div className="flex items-center gap-2 flex-wrap">
+                            {quote.job_id ? (
                                 <button
-                                    id="quote-send-button"
-                                    onClick={openSendModalGuarded}
-                                    title={needsScopeReview ? 'Review the out-of-scope flag before sending' : undefined}
-                                    className={`px-4 py-2.5 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm transition ${needsScopeReview ? 'bg-slate-400 hover:bg-slate-500' : 'bg-blue-600 hover:bg-blue-700'}`}
+                                    onClick={() => navigate(`/jobs/${quote.job_id}`)}
+                                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
                                 >
-                                    <Send className="w-4 h-4" />
-                                    {quote.status === 'draft' ? 'Send Quote' : 'Resend / Delivery Options'}
+                                    <CheckCircle className="w-4 h-4" />
+                                    View Linked Job
                                 </button>
-
+                            ) : isApproved ? (
                                 <button
-                                    onClick={() => navigate(orgSlug ? `/${orgSlug}/quotes/${quote.id}/edit` : `/quotes/${quote.id}/edit`)}
-                                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+                                    onClick={() => navigate(`/jobs/new?quoteId=${quote.id}`)}
+                                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
                                 >
-                                    <Edit className="w-4 h-4" />
-                                    Edit Quote
+                                    <Calendar className="w-4 h-4" />
+                                    Book / Convert to Job
                                 </button>
+                            ) : (
+                                <button
+                                    onClick={handleRecordInternalApproval}
+                                    disabled={submitting}
+                                    className="px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+                                >
+                                    <Check className="w-4 h-4 text-emerald-600" />
+                                    Record Verbal Approval
+                                </button>
+                            )}
 
-                                {/* Tab Toggle: Quote Document vs AI Insights */}
-                                <div className="bg-slate-100 p-1 rounded-xl flex items-center">
-                                    <button
-                                        onClick={() => setInternalViewTab('quote')}
-                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                                            internalViewTab === 'quote'
-                                                ? 'bg-white text-blue-600 shadow-sm'
-                                                : 'text-slate-600 hover:text-slate-900'
+                            <button
+                                id="quote-send-button"
+                                onClick={openSendModalGuarded}
+                                title={needsScopeReview ? 'Review the out-of-scope flag before sending' : undefined}
+                                className={`px-4 py-2.5 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm transition ${needsScopeReview ? 'bg-slate-400 hover:bg-slate-500' : 'bg-blue-600 hover:bg-blue-700'}`}
+                            >
+                                <Send className="w-4 h-4" />
+                                {quote.status === 'draft' ? 'Send Quote' : 'Resend / Delivery Options'}
+                            </button>
+
+                            <button
+                                onClick={() => navigate(orgSlug ? `/${orgSlug}/quotes/${quote.id}/edit` : `/quotes/${quote.id}/edit`)}
+                                className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+                            >
+                                <Edit className="w-4 h-4" />
+                                Edit Quote
+                            </button>
+
+                            {/* Tab Toggle: Quote Document vs AI Insights */}
+                            <div className="bg-slate-100 p-1 rounded-xl flex items-center">
+                                <button
+                                    onClick={() => setInternalViewTab('quote')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${internalViewTab === 'quote'
+                                        ? 'bg-white text-blue-600 shadow-sm'
+                                        : 'text-slate-600 hover:text-slate-900'
                                         }`}
-                                    >
-                                        <FileText className="w-3.5 h-3.5" />
-                                        Quote View
-                                    </button>
-                                    <button
-                                        onClick={() => setInternalViewTab('ai')}
-                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                                            internalViewTab === 'ai'
-                                                ? 'bg-white text-purple-600 shadow-sm'
-                                                : 'text-slate-600 hover:text-slate-900'
+                                >
+                                    <FileText className="w-3.5 h-3.5" />
+                                    Quote View
+                                </button>
+                                <button
+                                    onClick={() => setInternalViewTab('ai')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${internalViewTab === 'ai'
+                                        ? 'bg-white text-purple-600 shadow-sm'
+                                        : 'text-slate-600 hover:text-slate-900'
                                         }`}
-                                    >
-                                        <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-                                        AI Insights
-                                    </button>
-                                </div>
+                                >
+                                    <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+                                    AI Insights
+                                </button>
                             </div>
                         </div>
                     </div>
-
-                    {/* Out-of-scope request — held for dispatcher review */}
-                    <ScopeReviewBanner
-                        scopeReview={quote.scopeReview}
-                        jobId={quote.job_id}
-                        quoteIds={[quote.id]}
-                        onResolved={(review) => setQuote(prev => (prev ? { ...prev, scopeReview: review, needsScopeReview: false } : prev))}
-                    />
-
-                    {/* Customer Delivery & Dispatch Summary Banner */}
-                    <QuoteDeliverySummaryBanner
-                        quote={quote}
-                        onOpenSendModal={openSendModalGuarded}
-                    />
-
-                    {/* Main Content Area */}
-                    {internalViewTab === 'quote' ? (
-                        quoteContent
-                    ) : (
-                        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-4">
-                            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-                                <Sparkles className="w-5 h-5 text-purple-600" />
-                                AI Quote Recommendation & Technical Insights
-                            </h2>
-                            <InlineAIQuotePanel
-                                job={{
-                                    ...linkedJob,
-                                    id: quote.job_id,
-                                    active_quote_id: quote.id
-                                }}
-                                onQuoteSent={() => {}}
-                                onNavigateToQuote={(jobId, quoteId) => navigate(`/quotes/${quoteId}/edit`)}
-                            />
-                        </div>
-                    )}
-
-                    {/* Send / Resend Multi-Channel Delivery Modal */}
-                    <SendQuoteDeliveryModal
-                        isOpen={isSendModalOpen}
-                        onClose={() => setIsSendModalOpen(false)}
-                        quoteId={quote.id}
-                        quoteNumber={quote.quoteNumber || quote.id}
-                        total={quote.total}
-                        customerName={quote.customer?.name || ''}
-                        initialEmail={quote.customer?.email}
-                        initialPhone={quote.customer?.phone}
-                        orgId={quote.org_id}
-                        jobId={quote.job_id}
-                        scopeOfWork={quote.scopeOfWork}
-                        onSuccess={() => {
-                            setIsSendModalOpen(false);
-                        }}
-                    />
                 </div>
+
+                {/* Out-of-scope request — held for dispatcher review */}
+                <ScopeReviewBanner
+                    scopeReview={quote.scopeReview}
+                    jobId={quote.job_id}
+                    quoteIds={[quote.id]}
+                    onResolved={(review) => setQuote(prev => (prev ? { ...prev, scopeReview: review, needsScopeReview: false } : prev))}
+                />
+
+                {/* Customer Delivery & Dispatch Summary Banner */}
+                <QuoteDeliverySummaryBanner
+                    quote={quote}
+                    onOpenSendModal={openSendModalGuarded}
+                />
+
+                {/* Main Content Area */}
+                {internalViewTab === 'quote' ? (
+                    quoteContent
+                ) : (
+                    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-4">
+                        <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                            <Sparkles className="w-5 h-5 text-purple-600" />
+                            AI Quote Recommendation & Technical Insights
+                        </h2>
+                        <InlineAIQuotePanel
+                            job={{
+                                ...linkedJob,
+                                id: quote.job_id,
+                                active_quote_id: quote.id
+                            }}
+                            onQuoteSent={() => { }}
+                            onNavigateToQuote={(jobId, quoteId) => navigate(`/quotes/${quoteId}/edit`)}
+                        />
+                    </div>
+                )}
+
+                {/* Send / Resend Multi-Channel Delivery Modal */}
+                <SendQuoteDeliveryModal
+                    isOpen={isSendModalOpen}
+                    onClose={() => setIsSendModalOpen(false)}
+                    quoteId={quote.id}
+                    quoteNumber={quote.quoteNumber || quote.id}
+                    total={quote.total}
+                    customerName={quote.customer?.name || ''}
+                    initialEmail={quote.customer?.email}
+                    initialPhone={quote.customer?.phone}
+                    orgId={quote.org_id}
+                    jobId={quote.job_id}
+                    scopeOfWork={formatCustomerScopeOfWork(quote, 'Service and repair as requested.')}
+                    initialTermsRequired={termsCheckboxRequired}
+                    onSuccess={() => {
+                        setIsSendModalOpen(false);
+                    }}
+                />
+            </div>
         );
     }
     return quoteContent;

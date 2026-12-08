@@ -947,7 +947,8 @@ service cloud.firestore {
 
     match /system_catalogs_industries/{catId} {
       allow read: if true;
-      allow write: if isSiteAdmin();
+      allow create: if isSignedIn() && isStaff();
+      allow update, delete: if isSiteAdmin() || (isSignedIn() && isStaff() && resource.data.createdByOrgId == getOrgId());
     }
 
     match /help_videos/{vidId} {

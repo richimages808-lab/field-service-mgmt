@@ -28,24 +28,24 @@ function extractStoragePathFromUrl(url: string): string {
 // ═══════════════════════════════════════════════════════════════
 
 const US_STATE_ABBRS = new Set([
-    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA','HI','ID','IL','IN','IA',
-    'KS','KY','LA','ME','MD','MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-    'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC','SD','TN','TX','UT','VT',
-    'VA','WA','WV','WI','WY','DC','PR','GU','VI'
+    'AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'FL', 'GA', 'HI', 'ID', 'IL', 'IN', 'IA',
+    'KS', 'KY', 'LA', 'ME', 'MD', 'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ',
+    'NM', 'NY', 'NC', 'ND', 'OH', 'OK', 'OR', 'PA', 'RI', 'SC', 'SD', 'TN', 'TX', 'UT', 'VT',
+    'VA', 'WA', 'WV', 'WI', 'WY', 'DC', 'PR', 'GU', 'VI'
 ]);
 
 const US_STATE_NAMES: Record<string, string> = {
-    'ALABAMA':'AL','ALASKA':'AK','ARIZONA':'AZ','ARKANSAS':'AR','CALIFORNIA':'CA',
-    'COLORADO':'CO','CONNECTICUT':'CT','DELAWARE':'DE','FLORIDA':'FL','GEORGIA':'GA',
-    'HAWAII':'HI','IDAHO':'ID','ILLINOIS':'IL','INDIANA':'IN','IOWA':'IA',
-    'KANSAS':'KS','KENTUCKY':'KY','LOUISIANA':'LA','MAINE':'ME','MARYLAND':'MD',
-    'MASSACHUSETTS':'MA','MICHIGAN':'MI','MINNESOTA':'MN','MISSISSIPPI':'MS','MISSOURI':'MO',
-    'MONTANA':'MT','NEBRASKA':'NE','NEVADA':'NV','NEW HAMPSHIRE':'NH','NEW JERSEY':'NJ',
-    'NEW MEXICO':'NM','NEW YORK':'NY','NORTH CAROLINA':'NC','NORTH DAKOTA':'ND','OHIO':'OH',
-    'OKLAHOMA':'OK','OREGON':'OR','PENNSYLVANIA':'PA','RHODE ISLAND':'RI','SOUTH CAROLINA':'SC',
-    'SOUTH DAKOTA':'SD','TENNESSEE':'TN','TEXAS':'TX','UTAH':'UT','VERMONT':'VT',
-    'VIRGINIA':'VA','WASHINGTON':'WA','WEST VIRGINIA':'WV','WISCONSIN':'WI','WYOMING':'WY',
-    'DISTRICT OF COLUMBIA':'DC'
+    'ALABAMA': 'AL', 'ALASKA': 'AK', 'ARIZONA': 'AZ', 'ARKANSAS': 'AR', 'CALIFORNIA': 'CA',
+    'COLORADO': 'CO', 'CONNECTICUT': 'CT', 'DELAWARE': 'DE', 'FLORIDA': 'FL', 'GEORGIA': 'GA',
+    'HAWAII': 'HI', 'IDAHO': 'ID', 'ILLINOIS': 'IL', 'INDIANA': 'IN', 'IOWA': 'IA',
+    'KANSAS': 'KS', 'KENTUCKY': 'KY', 'LOUISIANA': 'LA', 'MAINE': 'ME', 'MARYLAND': 'MD',
+    'MASSACHUSETTS': 'MA', 'MICHIGAN': 'MI', 'MINNESOTA': 'MN', 'MISSISSIPPI': 'MS', 'MISSOURI': 'MO',
+    'MONTANA': 'MT', 'NEBRASKA': 'NE', 'NEVADA': 'NV', 'NEW HAMPSHIRE': 'NH', 'NEW JERSEY': 'NJ',
+    'NEW MEXICO': 'NM', 'NEW YORK': 'NY', 'NORTH CAROLINA': 'NC', 'NORTH DAKOTA': 'ND', 'OHIO': 'OH',
+    'OKLAHOMA': 'OK', 'OREGON': 'OR', 'PENNSYLVANIA': 'PA', 'RHODE ISLAND': 'RI', 'SOUTH CAROLINA': 'SC',
+    'SOUTH DAKOTA': 'SD', 'TENNESSEE': 'TN', 'TEXAS': 'TX', 'UTAH': 'UT', 'VERMONT': 'VT',
+    'VIRGINIA': 'VA', 'WASHINGTON': 'WA', 'WEST VIRGINIA': 'WV', 'WISCONSIN': 'WI', 'WYOMING': 'WY',
+    'DISTRICT OF COLUMBIA': 'DC'
 };
 
 /**
@@ -587,7 +587,7 @@ export async function autoCreateJobAndQuote(
                         .orderBy('createdAt', 'desc')
                         .limit(3)
                         .get();
-                    
+
                     const contextEntries: string[] = [];
                     pastJobsSnap.docs.forEach(doc => {
                         const data = doc.data();
@@ -720,10 +720,16 @@ export async function autoCreateJobAndQuote(
             console.warn('[AutoQuote] Could not save scope review:', e);
         }
 
-        // 3. Fetch org rate card
+        // 3. Fetch org rate card (honor both org.rateCard and org.settings defaults)
         const orgDoc = await db.collection('organizations').doc(orgId).get();
         const orgData = orgDoc.exists ? orgDoc.data() : {};
-        const rateCard = orgData?.rateCard || { baseHourlyRate: 100, materialMarkup: 30, defaultTaxRate: orgData?.settings?.defaultTaxRate || 0 };
+        const rateCard = {
+            baseHourlyRate: orgData?.rateCard?.baseHourlyRate || orgData?.settings?.defaultHourlyRate || 100,
+            materialMarkup: orgData?.rateCard?.materialMarkup ?? orgData?.settings?.materialMarkup ?? 30,
+            driveTimeCharge: orgData?.rateCard?.driveTimeCharge ?? orgData?.settings?.driveTimeCharge ?? 0,
+            defaultTaxRate: orgData?.rateCard?.defaultTaxRate ?? orgData?.settings?.defaultTaxRate ?? 0,
+            ...(orgData?.rateCard || {}),
+        };
 
         // 4. Fetch org materials for real costs
         const materialsSnap = await db.collection('materials')
@@ -772,7 +778,7 @@ export async function autoCreateJobAndQuote(
         // Mark ticket so the UI knows auto-generation failed
         await db.collection('tickets').doc(ticketId).update({
             autoQuoteError: true
-        }).catch(() => {});
+        }).catch(() => { });
         return {};
     }
 }
@@ -979,8 +985,9 @@ Return ONLY valid JSON in this exact structure:
     "tradeCategory": "plumbing|electrical|hvac|low_voltage|appliance|roofing|general|carpentry",
     "primaryItem": "The main item being installed/repaired/replaced, or null if not applicable"
   },
-  "diagnosis": "Clear description of what this job involves and what the tech will do (2-3 sentences)",
-  "solution": "Step 1: ..., Step 2: ..., Step 3: ... (write out the actual procedure, comma-separated steps)",
+  "diagnosis": "Internal technician summary of what this job involves (2-3 sentences)",
+  "customerSummary": "High-level 1-2 sentence customer-facing overview of what will be performed and the end result. Write cleanly in second person or plain service language (no 'The customer is requesting', and NO step-by-step tech instructions).",
+  "solution": "Step 1: ..., Step 2: ..., Step 3: ... (write out the detailed internal procedure for the technician, comma-separated steps)",
   "estimatedDuration": 90,
   "complexity": "simple|medium|complex",
   "confidence": 0.85,
@@ -1528,11 +1535,18 @@ async function generateServerSideQuote(
     const validUntil = new Date();
     validUntil.setDate(validUntil.getDate() + 30);
 
-    // Build scope of work
+    // Build internal detailed scope of work (for dispatchers & techs) plus high-level customer summary
+    const { formatCustomerScopeOfWork } = require('./twilio/voiceConfig');
     const scopeParts: string[] = [];
     if (aiAnalysis?.diagnosis) scopeParts.push(`Assessment: ${aiAnalysis.diagnosis}`);
     if (aiAnalysis?.solution) scopeParts.push(`\nProposed Work:\n${aiAnalysis.solution}`);
     scopeParts.push(`\nCustomer Request: ${info.description}`);
+    const fullScopeOfWork = scopeParts.join('\n') || info.description;
+    const customerScopeSummary = formatCustomerScopeOfWork({
+        customerScopeSummary: aiAnalysis?.customerSummary,
+        scopeOfWork: fullScopeOfWork,
+        customerDescription: info.description,
+    }, info.description);
 
     // Strip undefined fields to prevent Firestore errors
     const cleanLineItems = lineItems.map((item: any) => {
@@ -1556,7 +1570,8 @@ async function generateServerSideQuote(
         },
         quoteNumber,
         version: 1,
-        scopeOfWork: scopeParts.join('\n') || info.description,
+        scopeOfWork: fullScopeOfWork,
+        customerScopeSummary,
         lineItems: cleanLineItems,
         subtotal,
         taxRate,
@@ -1580,7 +1595,8 @@ async function generateServerSideQuote(
                 return 'HI';
             })(),
             requiresDeposit: total >= 500,
-            signatureRequired: true
+            signatureRequired: true,
+            termsRequired: orgSettings?.termsConfig?.requireTermsAgreement !== false
         },
         status: 'draft',
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -1820,7 +1836,7 @@ If no products found, return [].`;
                     response.usageMetadata.totalTokenCount,
                     modelName,
                     'quoteVendorSearch'
-                ).catch(() => {});
+                ).catch(() => { });
             }
 
             let jsonText = response.text().trim();
@@ -1840,7 +1856,7 @@ If no products found, return [].`;
                     searchTerm: materialName,
                     products,
                     lastUpdated: admin.firestore.Timestamp.now()
-                }, { merge: true }).catch(() => {});
+                }, { merge: true }).catch(() => { });
             }
 
             // Parse prices from response

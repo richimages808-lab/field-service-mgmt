@@ -3,6 +3,9 @@ import { db } from '../firebase';
 import { Job, Quote, QuoteLineItem } from '../types';
 import { getCanonicalMaterialKey, findAllMaterialMatches } from './materialUtils';
 import { isItemRelevantToRequest, isInventoryMatchCompatible, filterOutOfScopeParts } from './scopeRelevance';
+import { formatCustomerScopeOfWork } from './quoteTerms';
+import { resolveOrgHourlyRate, resolveOrgMaterialMarkup, resolveOrgTravelFee } from './rateResolution';
+export { resolveOrgHourlyRate, resolveOrgMaterialMarkup, resolveOrgTravelFee };
 
 /**
  * Enhanced AI Quote Generator
@@ -149,6 +152,15 @@ async function fetchOrgMaterials(orgId: string): Promise<any[]> {
 async function fetchOrgTools(orgId: string): Promise<any[]> {
   try {
     const q = query(collection(db, 'tools'), where('org_id', '==', orgId));
+    const snap = await getDocs(q);
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch { return []; }
+}
+
+// ─── Helper: fetch organization priced catalog items ─────────────────────
+async function fetchOrgCatalogItems(orgId: string): Promise<any[]> {
+  try {
+    const q = query(collection(db, 'products_services'), where('org_id', '==', orgId));
     const snap = await getDocs(q);
     return snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } catch { return []; }
@@ -358,11 +370,12 @@ export async function generateAIDefaultQuote(
   const version = previousQuoteVersion + 1;
   const isReestimation = version > 1;
 
-  // ─── Fetch company inventory, tools, org profile, and similar jobs ─────────────────
+  // ─── Fetch company inventory, tools, catalog items, org profile, and similar jobs ─────────────────
   const orgId = job.org_id as string;
-  const [orgMaterials, orgTools, similarJobs, orgSnap, orgPattern] = await Promise.all([
+  const [orgMaterials, orgTools, orgCatalogItems, similarJobs, orgSnap, orgPattern] = await Promise.all([
     fetchOrgMaterials(orgId),
     fetchOrgTools(orgId),
+    fetchOrgCatalogItems(orgId),
     fetchSimilarJobs(orgId, job.request?.description || '', job.category),
     getDoc(doc(db, 'organizations', orgId)),
     fetchOrgPattern(orgId, job.request?.description || (job as any).title || '', job.category)
@@ -384,15 +397,15 @@ export async function generateAIDefaultQuote(
   const baseEstimatedHours = Math.max(1, Math.ceil(estimatedMinutes / 60));
   const complexity = aiRec?.complexity || (job as any).complexity || 'medium';
 
-  // ─── Rate card values ─────────────────────────────────────────────────
-  let hourlyRate = rateCard?.baseHourlyRate || 100;
+  // ─── Rate card values (prefer explicit rateCard, fall back to org rateCard / settings) ─────────────────
+  let hourlyRate = resolveOrgHourlyRate(rateCard, orgData, 100);
   if (defaultRateTierId && rateCard?.tiers?.[defaultRateTierId]) {
     hourlyRate = rateCard.tiers[defaultRateTierId].hourlyRate;
   }
   // Apply trade category multiplier
   hourlyRate = Math.round(hourlyRate * tradeRules.hourlyRateMultiplier * 100) / 100;
 
-  const materialMarkup = rateCard?.materialMarkup ?? 30; // percent
+  const materialMarkup = resolveOrgMaterialMarkup(rateCard, orgData, 30); // percent
   const equipmentDayRate = rateCard?.equipmentDayRate || 35;
 
   let taxRate = 0;
@@ -565,9 +578,7 @@ export async function generateAIDefaultQuote(
   }
 
   // ──── 2. TRAVEL ────────────────────────────────────────────────────────
-  const travelFee = typeof rateCard?.driveTimeCharge === 'number'
-    ? rateCard.driveTimeCharge
-    : (rateCard?.driveTimeCharge?.enabled ? (rateCard.driveTimeCharge.rate || 50) : (rateCard?.driveTimeCost || 0));
+  const travelFee = resolveOrgTravelFee(rateCard, orgData);
 
   if (travelFee > 0) {
     lineItems.push({
@@ -798,9 +809,16 @@ export async function generateAIDefaultQuote(
         baseCost = mat.estimatedCost;
         priceSource = 'ai_estimate';
       }
-    } else if (mat.estimatedCost && mat.estimatedCost > 0) {
-      baseCost = mat.estimatedCost;
-      priceSource = 'ai_estimate';
+    } else {
+      const catalogMatMatch = findInventoryMatch(mat.name, orgCatalogItems.filter(c => c.type === 'material'));
+      if (catalogMatMatch && catalogMatMatch.unit_price > 0) {
+        description = catalogMatMatch.name;
+        baseCost = catalogMatMatch.unit_price;
+        priceSource = 'inventory';
+      } else if (mat.estimatedCost && mat.estimatedCost > 0) {
+        baseCost = mat.estimatedCost;
+        priceSource = 'ai_estimate';
+      }
     }
 
     const finalDescLower = description.toLowerCase();
@@ -957,6 +975,11 @@ export async function generateAIDefaultQuote(
   const scopeOfWork = scopeParts.length > 0
     ? scopeParts.join('\n')
     : job.request?.description || 'Service call and repairs based on initial assessment';
+  const customerScopeSummary = formatCustomerScopeOfWork({
+    customerScopeSummary: (aiAnalysis as any)?.customerSummary,
+    scopeOfWork,
+    customerDescription: job.request?.description
+  }, job.request?.description || 'Service call and repairs based on initial assessment');
 
   // ═══════════════════════════════════════════════════════════════════════
   //  GENERATE QUOTE DOCUMENT
@@ -977,6 +1000,7 @@ export async function generateAIDefaultQuote(
     quoteNumber,
     version,
     scopeOfWork,
+    customerScopeSummary,
     workCategory: matchedWorkCat,
     workSubcategory: matchedSubCat,
     // Carry an unresolved out-of-scope flag from the job so the quote is held for review
@@ -1054,7 +1078,8 @@ export async function generateAIDefaultQuote(
         })(),
         requiresDeposit,
         ...(requiresDeposit && { depositAmount }),
-        signatureRequired: true
+        signatureRequired: true,
+        termsRequired: orgData?.settings?.termsConfig?.requireTermsAgreement !== false
       };
     })(),
     depositCondition: (() => {

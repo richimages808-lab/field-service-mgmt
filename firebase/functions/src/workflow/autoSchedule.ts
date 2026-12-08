@@ -13,6 +13,7 @@
  */
 
 import * as admin from "firebase-admin";
+import { resolveSchedulingAutomation } from "./automationModes";
 
 const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const SEARCH_DAYS = 14;
@@ -287,6 +288,7 @@ export async function runAutoSchedule(jobId: string): Promise<{ scheduled: boole
     ]);
     const org = orgSnap.data() || {};
     const tz = job.timezone || org.timezone || org.settings?.timezone || "Pacific/Honolulu";
+    const schedAuto = resolveSchedulingAutomation(org);
     const techs = techSnap.docs.map(d => ({ id: d.id, ...d.data() }));
 
     if (techs.filter((t: any) => t.status !== "inactive").length === 0) {
@@ -313,8 +315,15 @@ export async function runAutoSchedule(jobId: string): Promise<{ scheduled: boole
         autoScheduleReason: `Auto-assigned to ${pick.techName}. ${pick.reason}`,
         autoScheduledAt: admin.firestore.FieldValue.serverTimestamp(),
         autoScheduledBy: "workflow_auto_schedule",
-        // Proposal only — a dispatcher or tech confirms before the customer is told
-        schedule_confirmation: { status: "pending", proposedBy: "auto_schedule" },
+        // Full scheduling automation confirms directly; partial scheduling holds for staff confirmation.
+        schedule_confirmation: schedAuto.mode === "auto"
+            ? {
+                status: "confirmed",
+                proposedBy: "auto_schedule",
+                confirmedBy: "scheduling_automation",
+                confirmedAt: admin.firestore.FieldValue.serverTimestamp(),
+            }
+            : { status: "pending", proposedBy: "auto_schedule" },
     });
     return { scheduled: true, reason: pick.reason };
 }

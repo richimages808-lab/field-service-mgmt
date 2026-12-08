@@ -6,6 +6,7 @@ import { InventoryCategory } from '../../types';
 import { getDefaultInventorySettings, normalizeTradeKey } from '../../utils/defaultInventoryCategories';
 import { Plus, Trash2, Save, X, AlertCircle, CheckCircle, Briefcase, Wrench, Boxes, Sparkles, RefreshCw, FolderPlus } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { SettingsSelectRow } from './SettingsDropdownUI';
 
 export const InventoryCategoriesManager: React.FC = () => {
     const { organization } = useAuth();
@@ -172,66 +173,29 @@ export const InventoryCategoriesManager: React.FC = () => {
                 </div>
             </div>
 
-            {/* Navigation Tabs */}
-            <div className="flex gap-2 border-b border-gray-200 pb-px">
-                <button
-                    onClick={() => { setActiveSection('work'); setActiveAddSubId(null); setIsAddingParent(false); }}
-                    className={`pb-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-                        activeSection === 'work'
-                            ? 'border-blue-600 text-blue-600'
-                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                    }`}
-                >
-                    <Briefcase className="w-4 h-4" />
-                    <span>Categories of Work</span>
-                    <span className="ml-1 px-2 py-0.5 text-xs rounded-full bg-gray-100 text-gray-600 font-mono">
-                        {workCategories.length}
-                    </span>
-                </button>
-
-                <button
-                    onClick={() => { setActiveSection('tools'); setActiveAddSubId(null); setIsAddingParent(false); }}
-                    className={`pb-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-                        activeSection === 'tools'
-                            ? 'border-indigo-600 text-indigo-600'
-                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                    }`}
-                >
-                    <Wrench className="w-4 h-4" />
-                    <span>Tool Categories</span>
-                    <span className="ml-1 px-2 py-0.5 text-xs rounded-full bg-gray-100 text-gray-600 font-mono">
-                        {toolCategories.length}
-                    </span>
-                </button>
-
-                <button
-                    onClick={() => { setActiveSection('materials'); setActiveAddSubId(null); setIsAddingParent(false); }}
-                    className={`pb-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
-                        activeSection === 'materials'
-                            ? 'border-amber-600 text-amber-600'
-                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                    }`}
-                >
-                    <Boxes className="w-4 h-4" />
-                    <span>Material Categories</span>
-                    <span className="ml-1 px-2 py-0.5 text-xs rounded-full bg-gray-100 text-gray-600 font-mono">
-                        {materialCategories.length}
-                    </span>
-                </button>
-            </div>
-
-            {/* Explanatory helper text per tab */}
-            <div className="text-xs text-gray-500">
-                {activeSection === 'work' && (
-                    <span>Define standard service work scopes and subsystems. The AI uses these categories to categorize job estimates, quote line items, and dispatch scopes.</span>
-                )}
-                {activeSection === 'tools' && (
-                    <span>Define equipment classifications and tool groups. Technicians use these categories when reviewing truck loadouts and warehouse assets.</span>
-                )}
-                {activeSection === 'materials' && (
-                    <span>Define parts, pipe, hardware, and consumable categories. Used for vendor parts catalog matching, stock tracking, and material pricing.</span>
-                )}
-            </div>
+            {/* Category Section Dropdown Switcher */}
+            <SettingsSelectRow
+                id="inventory-category-section-select"
+                label="Category Type to Manage"
+                value={activeSection}
+                onChange={(val) => {
+                    setActiveSection(val as 'work' | 'tools' | 'materials');
+                    setActiveAddSubId(null);
+                    setIsAddingParent(false);
+                }}
+                help={
+                    activeSection === 'work'
+                        ? 'Define standard service work scopes and subsystems. AI uses these categories to organize estimates, quote line items, and dispatch scopes.'
+                        : activeSection === 'tools'
+                            ? 'Define equipment classifications and tool groups for truck loadouts and warehouse asset tracking.'
+                            : 'Define parts, pipe, hardware, and consumable categories used for vendor parts catalog matching and stock tracking.'
+                }
+                options={[
+                    { value: 'work', label: `Categories of Work (${workCategories.length})` },
+                    { value: 'tools', label: `Tool Categories (${toolCategories.length})` },
+                    { value: 'materials', label: `Material Categories (${materialCategories.length})` },
+                ]}
+            />
 
             {/* Category Cards List */}
             <div className="space-y-4">

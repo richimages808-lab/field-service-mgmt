@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build && node scripts/sync-hosting.mjs",
+    "build:staging": "vite build --mode staging && node scripts/sync-hosting.mjs",
     "lint": "eslint . --max-warnings 0",
     "test:logic": "node --test test/logic.test.mjs",
     "preview": "vite preview"

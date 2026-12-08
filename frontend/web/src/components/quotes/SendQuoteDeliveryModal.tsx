@@ -31,6 +31,7 @@ export interface SendQuoteDeliveryModalProps {
     orgId: string;
     jobId?: string;
     scopeOfWork?: string;
+    initialTermsRequired?: boolean;
     onSuccess?: (quoteId: string, channels: string[]) => void;
 }
 
@@ -55,6 +56,7 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
     orgId,
     jobId,
     scopeOfWork,
+    initialTermsRequired = true,
     onSuccess
 }) => {
     // Channel selection state
@@ -66,6 +68,8 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
     const [email, setEmail] = useState(initialEmail);
     const [phone, setPhone] = useState(initialPhone);
     const [name, setName] = useState(customerName);
+    const [termsRequired, setTermsRequired] = useState(initialTermsRequired);
+    const [termsChanged, setTermsChanged] = useState(false);
 
     const [isSending, setIsSending] = useState(false);
     const [validationError, setValidationError] = useState<string | null>(null);
@@ -76,6 +80,8 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
             setEmail(initialEmail || '');
             setPhone(initialPhone || '');
             setName(customerName || '');
+            setTermsRequired(initialTermsRequired);
+            setTermsChanged(false);
             setValidationError(null);
             // Default to Email if available; if only phone, default to SMS
             if (initialEmail) {
@@ -181,7 +187,8 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
                     email: emailEnabled,
                     sms: smsEnabled,
                     call: callEnabled
-                }
+                },
+                ...(termsChanged ? { termsRequired, termsOverridden: true } : {})
             });
 
             if (result.channelsDelivered.length > 0) {
@@ -524,17 +531,33 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
                     </div>
 
                     {/* Customer Name Confirmation */}
-                    <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
-                        <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-                            <User className="w-3.5 h-3.5" /> Customer Contact Name
+                    <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-3">
+                        <div>
+                            <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1 flex items-center gap-1.5">
+                                <User className="w-3.5 h-3.5" /> Customer Contact Name
+                            </label>
+                            <input
+                                type="text"
+                                value={name}
+                                onChange={(e) => setName(e.target.value)}
+                                placeholder="Customer Name"
+                                className="w-full text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                            />
+                        </div>
+                        <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1 border-t border-slate-200/70">
+                            <input
+                                type="checkbox"
+                                checked={termsRequired}
+                                onChange={(e) => {
+                                    setTermsRequired(e.target.checked);
+                                    setTermsChanged(true);
+                                }}
+                                className="mt-0.5 w-4 h-4 rounded text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="text-xs text-slate-700 font-medium leading-snug">
+                                Require customer to check &ldquo;I agree to the terms and conditions&rdquo; box before approving
+                            </span>
                         </label>
-                        <input
-                            type="text"
-                            value={name}
-                            onChange={(e) => setName(e.target.value)}
-                            placeholder="Customer Name"
-                            className="w-full text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
-                        />
                     </div>
                 </div>
 

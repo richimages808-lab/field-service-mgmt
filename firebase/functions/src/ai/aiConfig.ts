@@ -10,14 +10,35 @@ export function getGeminiApiKey(): string {
 // Initialize the core SDK (used as secondary fallback if Vertex AI is unavailable)
 export const genAI = new GoogleGenerativeAI(getGeminiApiKey());
 
-// Default to the latest Gemini 3.8 Flash model (with automatic fallback chain)
-const DEFAULT_FLASH_MODEL = 'gemini-3.8-flash';
-const FALLBACK_FLASH_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash'];
+// Default to working Vertex AI Global Flash model (with automatic fallback chain)
+export const DEFAULT_FLASH_MODEL = 'gemini-3.5-flash';
+export const FALLBACK_FLASH_MODELS = ['gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.8-flash'];
 const DEFAULT_PRO_MODEL = 'gemini-3.1-pro-preview';
 
+/**
+ * Resolve legacy/unprovisioned model aliases (such as depleted/throttled gemini-3.8-flash)
+ * to our primary available Vertex AI Flash model while keeping fallback options intact.
+ */
+export function resolveVertexFlashModel(preferredModel?: string): string {
+    const clean = (preferredModel || '').replace(/^models\//, '').trim();
+    if (!clean || clean === 'gemini-3.8-flash' || clean === 'gemini-2.5-flash') {
+        return DEFAULT_FLASH_MODEL;
+    }
+    return clean;
+}
+
+/**
+ * Normalize string or Content systemInstruction into Vertex AI REST Content format.
+ */
+export function normalizeSystemInstruction(sys: any): { parts: Array<{ text: string }> } | any {
+    if (!sys) return undefined;
+    if (typeof sys === 'string') {
+        return { parts: [{ text: sys }] };
+    }
+    return sys;
+}
+
 let cachedModelName = DEFAULT_FLASH_MODEL;
-let lastFetchedTime = 0;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 /**
  * Resolve the active GCP project ID for Vertex AI requests.
@@ -128,7 +149,7 @@ function normalizeToVertexContents(input: any): { contents: any[]; systemInstruc
     if (input && typeof input === 'object' && Array.isArray(input.contents)) {
         return {
             contents: input.contents,
-            systemInstruction: input.systemInstruction,
+            systemInstruction: normalizeSystemInstruction(input.systemInstruction),
             generationConfig: input.generationConfig,
             tools: input.tools,
         };
@@ -174,9 +195,10 @@ async function generateViaVertexAI(
     }
 
     const projectId = getActiveProjectId();
+    const primaryModel = resolveVertexFlashModel(preferredModel);
     const modelsToTry = [
-        preferredModel,
-        ...FALLBACK_FLASH_MODELS.filter((m) => m !== preferredModel),
+        primaryModel,
+        ...FALLBACK_FLASH_MODELS.filter((m) => m !== primaryModel),
     ];
 
     let lastError: Error | null = null;
@@ -204,7 +226,7 @@ async function generateViaVertexAI(
         }
 
         const controller = new AbortController();
-        const attemptTimeoutMs = hasFallbackRemaining ? 5000 : 8000;
+        const attemptTimeoutMs = hasFallbackRemaining ? 18000 : 25000;
         const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
         try {
             const res = await fetch(url, {
@@ -291,7 +313,7 @@ export function getSyncFlashModel(preferredModel: string = DEFAULT_FLASH_MODEL, 
 
                     const result = await generateViaVertexAI(preferredModel, {
                         contents: history,
-                        systemInstruction: chatParams?.systemInstruction,
+                        systemInstruction: normalizeSystemInstruction(chatParams?.systemInstruction),
                         tools: chatParams?.tools,
                         generationConfig: {
                             ...(defaultGenerationConfig || {}),
@@ -318,48 +340,7 @@ export function getSyncFlashModel(preferredModel: string = DEFAULT_FLASH_MODEL, 
  * that explicitly supports generateContent, defaulting to gemini-3.8-flash.
  */
 export async function getLatestFlashModelName(): Promise<string> {
-    const now = Date.now();
-    if (now - lastFetchedTime < CACHE_TTL_MS && lastFetchedTime !== 0) {
-        return cachedModelName;
-    }
-
-    try {
-        const apiKey = getGeminiApiKey();
-        if (!apiKey) return cachedModelName;
-
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-        if (!response.ok) return cachedModelName;
-
-        const data = await response.json();
-        if (data && data.models) {
-            const flashModels = data.models.filter((m: any) =>
-                m.name.includes('gemini-') &&
-                m.name.includes('-flash') &&
-                !m.name.includes('preview') &&
-                !m.name.includes('lite') &&
-                !m.name.includes('tts') &&
-                !m.name.includes('image') &&
-                (m.supportedGenerationMethods || []).includes('generateContent')
-            );
-
-            if (flashModels.length > 0) {
-                flashModels.sort((a: any, b: any) => {
-                    const getVersionStr = (name: string) => {
-                        const match = name.match(/gemini-(\d+\.\d+)/);
-                        return match ? parseFloat(match[1]) : 0;
-                    };
-                    return getVersionStr(b.name) - getVersionStr(a.name);
-                });
-
-                cachedModelName = flashModels[0].name.replace('models/', '');
-                lastFetchedTime = now;
-                console.log(`[AI Auto-Update]: Successfully cached newest model: ${cachedModelName}`);
-            }
-        }
-    } catch (error) {
-        console.error('[AI Auto-Update]: Failed to fetch newest model, using default', error);
-    }
-
+    cachedModelName = DEFAULT_FLASH_MODEL;
     return cachedModelName;
 }
 
