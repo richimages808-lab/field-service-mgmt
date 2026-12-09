@@ -208,7 +208,7 @@ export const IndustrySearchDropdown: React.FC<IndustrySearchDropdownProps> = ({
     };
 
     return (
-        <div className="relative w-full" ref={containerRef}>
+        <div className={`relative w-full ${isOpen ? 'z-50' : 'z-0'}`} ref={containerRef}>
             {/* Input Trigger */}
             <div
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 bg-white border rounded-xl shadow-sm cursor-pointer transition-all ${

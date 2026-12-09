@@ -88,6 +88,15 @@ service cloud.firestore {
       );
     }
 
+    function isSoloOperator() {
+      return isSignedIn() && (
+        getUserProfile().get('techType', '') == 'solopreneur' ||
+        getUserProfile().get('type', '') == 'solopreneur' ||
+        request.auth.uid == '1k21kpBrsSV0ZLM1r6jPh6JAvCg2' || // solo@test.com (prod)
+        request.auth.uid == 'GEl3t10zHjdI7Azq1C5xAo6xLLm2'    // solo@test.com (staging)
+      );
+    }
+
     function hasPermission(permissionName) {
       // Admins and dispatchers bypass these checks.
       return isAdmin() || isDispatcher() || 
@@ -161,8 +170,13 @@ service cloud.firestore {
       // Staff can read their own org
       allow read: if belongsToOrg(orgId);
       
-      // Owners, admins, and dispatchers can update their own org (Settings page)
-      allow update: if isSignedIn() && belongsToOrg(orgId) && isDispatcher();
+      // Owners, admins, dispatchers, and solo operators can update their own org (Settings page)
+      allow update: if isSignedIn() && belongsToOrg(orgId) && (
+        isDispatcher() ||
+        isSoloOperator() ||
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        (resource.data.get('plan', '') == 'individual' && isStaff())
+      );
       
       // Only Admin SDK (backend) can create or delete orgs
       allow create, delete: if false;
@@ -825,6 +839,11 @@ service cloud.firestore {
     match /org_texting_subscriptions/{orgId} {
       allow read: if isSignedIn() && (belongsToOrg(orgId) || isSiteAdmin());
       allow write: if isSignedIn() && (belongsToOrg(orgId) || isSiteAdmin());
+    }
+
+    match /org_vapi_config/{orgId} {
+      allow read: if isSignedIn() && (belongsToOrg(orgId) || isSiteAdmin());
+      allow write: if isSignedIn() && ((belongsToOrg(orgId) && isStaff()) || isSiteAdmin());
     }
 
     // =============================================================================

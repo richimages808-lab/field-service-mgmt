@@ -55,9 +55,7 @@ export const SettingsSectionAccordion: React.FC<SettingsSectionAccordionProps> =
     return (
         <section
             id={id}
-            className={`relative bg-white rounded-xl border transition-all duration-300 shadow-xs ${
-                isOpen ? 'z-20' : 'z-0'
-            } ${
+            className={`relative bg-white rounded-xl border transition-all duration-300 shadow-xs z-0 focus-within:z-40 ${
                 highlighted
                     ? 'border-amber-400 ring-4 ring-amber-300/70 shadow-md'
                     : isOpen

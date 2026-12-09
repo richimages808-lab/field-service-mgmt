@@ -577,8 +577,12 @@ export const OrganizationSettings: React.FC = () => {
                     phone: d.settings?.phone || d.phone || '',
                     supportEmail: d.settings?.supportEmail || d.outboundEmail?.fromEmail || '',
                     websiteUrl: d.settings?.websiteUrl || d.website || '',
-                    industry: d.settings?.industry || d.industry || (d.businessProfile ? d.businessProfile.charAt(0).toUpperCase() + d.businessProfile.slice(1) : ''),
-                    businessType: d.settings?.businessType || d.businessType || '',
+                    industry: d.settings?.industry !== undefined
+                        ? d.settings.industry
+                        : (d.industry || (d.businessProfile && d.businessProfile !== 'general'
+                            ? d.businessProfile.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())
+                            : '')),
+                    businessType: d.settings?.businessType !== undefined ? d.settings.businessType : (d.businessType || ''),
                     businessSubSpecialty: d.settings?.businessSubSpecialty || '',
                     serviceAreas: d.settings?.serviceAreas || [],
                     primaryServiceLocation: d.settings?.primaryServiceLocation || {
@@ -871,7 +875,9 @@ export const OrganizationSettings: React.FC = () => {
                 name: settings.name,
                 slug: newSlug,
                 businessName: settings.businessName || settings.name,
-                businessProfile: (settings.industry || 'general').toLowerCase().replace(/[^a-z0-9]/g, '_'),
+                industry: settings.industry || '',
+                businessType: settings.businessType || '',
+                businessProfile: settings.industry ? settings.industry.toLowerCase().replace(/[^a-z0-9]/g, '_') : '',
                 'settings.businessName': settings.businessName || settings.name,
                 'settings.dbaName': settings.dbaName || '',
                 'settings.phone': settings.phone || '',
@@ -1178,6 +1184,9 @@ export const OrganizationSettings: React.FC = () => {
         if (organization?.id) {
             try {
                 await updateDoc(doc(db, 'organizations', organization.id), {
+                    industry: '',
+                    businessType: '',
+                    businessProfile: '',
                     'settings.industry': '',
                     'settings.businessType': '',
                     'settings.businessSubSpecialty': '',
@@ -1502,7 +1511,7 @@ export const OrganizationSettings: React.FC = () => {
 
                 {/* Right content area */}
                 <div className="flex-1 min-w-0">
-                    <div className="bg-white rounded-lg shadow-sm overflow-hidden">
+                    <div className="bg-white rounded-lg shadow-sm overflow-visible">
                 <div className="p-6">
                     {/* Guidance Banner when navigated via a configuration deep-link */}
                     {highlightParam && (

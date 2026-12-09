@@ -120,13 +120,48 @@ const CATEGORY_DEFINITIONS: Record<string, CategoryMeta> = {
     }
 };
 
-const SUGGESTED_REFINEMENT_PROMPTS = [
-    { label: '🚫 Exclude Commercial', prompt: 'We only do residential home services. Remove all commercial kitchen grease lines and industrial items.' },
-    { label: '🚰 Add Tankless Water Heaters', prompt: 'Add gas and electric tankless water heater flushing, descaling, and installation capabilities.' },
-    { label: '📷 Add Camera Sewer Inspection', prompt: 'Add color video sewer camera inspection with locator and line recording scopes.' },
-    { label: '🚨 Add 24/7 Emergency Dispatch', prompt: 'Add 24/7 urgent water emergency shutoff and after-hours emergency dispatch scopes.' },
-    { label: '💧 Restrict to Leak Repairs', prompt: 'Focus our repair capabilities strictly on pipe leak detection, copper/PEX repiping, and slab leak fixes.' }
-];
+function getSuggestedRefinementPrompts(businessType?: string, industry?: string) {
+    const t = `${businessType || ''} ${industry || ''}`.toLowerCase();
+    if (/electr|wiring|panel|breaker|ev charger|solar/.test(t)) {
+        return [
+            { label: '🚫 Exclude Commercial', prompt: 'We only do residential electrical work. Exclude commercial high-voltage switchgear and industrial items.' },
+            { label: '⚡ Add EV Charger Installs', prompt: 'Add Level 2 residential and commercial EV charger circuit installation and panel load calculation scopes.' },
+            { label: '🔌 Add 200A Panel Upgrades', prompt: 'Add 200A main electrical service panel upgrades, subpanels, and whole-home surge protection scopes.' },
+            { label: '🚨 Add 24/7 Emergency Outages', prompt: 'Add 24/7 emergency breaker trip diagnostics, burnt panel troubleshooting, and after-hours restore scopes.' },
+        ];
+    }
+    if (/hvac|air cond|cool|heat|furnace|duct/.test(t)) {
+        return [
+            { label: '🚫 Exclude Commercial', prompt: 'We focus on residential & light commercial HVAC. Remove industrial chiller and heavy rooftop tonnage items.' },
+            { label: '❄️ Add Mini-Split Systems', prompt: 'Add ductless mini-split heat pump installation, line-set vacuum testing, and multi-zone service scopes.' },
+            { label: '🌬️ Add Duct Cleaning & IAQ', prompt: 'Add air duct sanitizing, UV purifier install, and MERV filtration upgrade capabilities.' },
+            { label: '🚨 Add 24/7 No-Cool Emergency', prompt: 'Add 24/7 urgent compressor/capacitor/no-cool emergency dispatch scopes.' },
+        ];
+    }
+    if (/low[ -]?volt|cabl|network|cat6|camera|security|av|audio|fiber/.test(t)) {
+        return [
+            { label: '🚫 Exclude High-Voltage', prompt: 'Restrict scopes strictly to Class 2 / low-voltage cabling, networking, and security; exclude line-voltage AC work.' },
+            { label: '🌐 Add Cat6A / Fiber Runs', prompt: 'Add commercial Cat6A plenum drops, OM3/OM4 fiber termination, and rack patch-panel certification scopes.' },
+            { label: '📹 Add IP PoE Cameras & NVR', prompt: 'Add indoor/outdoor PoE surveillance camera mounting, NVR provisioning, and remote mobile viewing setup.' },
+            { label: '📶 Add Enterprise Wi-Fi APs', prompt: 'Add ceiling-mounted commercial Wi-Fi access point cabling, PoE switch setup, and heat-map optimization.' },
+        ];
+    }
+    if (/plumb|drain|sewer|water heater|pipe/.test(t)) {
+        return [
+            { label: '🚫 Exclude Commercial', prompt: 'We only do residential home services. Remove all commercial kitchen grease lines and industrial items.' },
+            { label: '🚰 Add Tankless Water Heaters', prompt: 'Add gas and electric tankless water heater flushing, descaling, and installation capabilities.' },
+            { label: '📷 Add Camera Sewer Inspection', prompt: 'Add color video sewer camera inspection with locator and line recording scopes.' },
+            { label: '🚨 Add 24/7 Emergency Dispatch', prompt: 'Add 24/7 urgent water emergency shutoff and after-hours emergency dispatch scopes.' },
+            { label: '💧 Restrict to Leak Repairs', prompt: 'Focus our repair capabilities strictly on pipe leak detection, copper/PEX repiping, and slab leak fixes.' },
+        ];
+    }
+    return [
+        { label: '🚫 Residential Only', prompt: 'Focus on residential customer service scopes and exclude heavy industrial/commercial work.' },
+        { label: '🔍 Add Diagnostic Visit', prompt: 'Include standard on-site diagnostic inspection and upfront estimate assessment scopes.' },
+        { label: '🛠️ Add Preventive Maintenance', prompt: 'Add annual preventive maintenance inspection and multi-point safety tune-up scopes.' },
+        { label: '🚨 Add 24/7 Emergency Dispatch', prompt: 'Add 24/7 priority emergency after-hours troubleshooting and urgent dispatch scopes.' },
+    ];
+}
 
 export const CompanyServicesManager: React.FC<CompanyServicesManagerProps> = ({
     services,
@@ -449,7 +484,7 @@ export const CompanyServicesManager: React.FC<CompanyServicesManagerProps> = ({
 
                     {/* Quick suggestion chips */}
                     <div className="flex flex-wrap gap-1.5 pt-1">
-                        {SUGGESTED_REFINEMENT_PROMPTS.map((chip, idx) => (
+                        {getSuggestedRefinementPrompts(businessType, industry).map((chip, idx) => (
                             <button
                                 key={idx}
                                 type="button"
