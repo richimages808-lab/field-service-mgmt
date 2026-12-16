@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
+import { canAccessOrgSetup } from '../lib/techProfileMode';
 import {
     Bell,
     Search,
@@ -302,7 +303,7 @@ const GlobalSearchBar: React.FC = () => {
 // ─── Top Utility Bar ────────────────────────────────────
 // Slim bar across the top of the content area with search, notifications, profile
 export const TopUtilityBar: React.FC = () => {
-    const { user, logout } = useAuth();
+    const { user, organization, logout } = useAuth();
     const { orgPath } = useOrgPath();
     const navigate = useNavigate();
     const location = useLocation();
@@ -311,6 +312,13 @@ export const TopUtilityBar: React.FC = () => {
     const profileRef = useRef<HTMLDivElement>(null);
 
     const role = (user as any)?.role;
+    const canViewOrgSetup = canAccessOrgSetup({
+        userTechType: (user as any)?.techType,
+        orgPlan: organization?.plan,
+        orgWorkflowMode: organization?.settings?.workflowMode,
+        maxTechs: organization?.maxTechs,
+        role,
+    });
     const isSiteAdmin = user?.site_admin === true || user?.email?.toLowerCase() === 'rich@richheaton.com';
 
     // Close profile dropdown on outside click
@@ -392,15 +400,17 @@ export const TopUtilityBar: React.FC = () => {
                     {/* <span className="topbar__badge" /> */}
                 </button>
 
-                {/* Onboarding & Setup Checklist */}
-                <button
-                    onClick={() => setShowSetupModal(true)}
-                    className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50/90 hover:bg-indigo-100 border border-indigo-200 rounded-full transition-all shadow-sm hover:shadow"
-                    title="Open Setup Checklist"
-                >
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Setup Checklist</span>
-                </button>
+                {/* Onboarding & Setup Checklist (Admins, Dispatchers, & Solo Operators only) */}
+                {canViewOrgSetup && (
+                    <button
+                        onClick={() => setShowSetupModal(true)}
+                        className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50/90 hover:bg-indigo-100 border border-indigo-200 rounded-full transition-all shadow-sm hover:shadow"
+                        title="Open Setup Checklist"
+                    >
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Setup Checklist</span>
+                    </button>
+                )}
 
                 {/* Help */}
                 <button
@@ -444,19 +454,19 @@ export const TopUtilityBar: React.FC = () => {
                                     Your Profile
                                 </Link>
 
-                                <button
-                                    onClick={() => {
-                                        setIsProfileOpen(false);
-                                        setShowSetupModal(true);
-                                    }}
-                                    className="topbar__dropdown-item text-indigo-600 font-medium hover:bg-indigo-50 w-full text-left"
-                                >
-                                    <Sparkles className="w-4 h-4 text-indigo-600" />
-                                    Setup Checklist
-                                </button>
-
-                                {(role === 'admin' || role === 'dispatcher') && (
+                                {canViewOrgSetup && (
                                     <>
+                                        <button
+                                            onClick={() => {
+                                                setIsProfileOpen(false);
+                                                setShowSetupModal(true);
+                                            }}
+                                            className="topbar__dropdown-item text-indigo-600 font-medium hover:bg-indigo-50 w-full text-left"
+                                        >
+                                            <Sparkles className="w-4 h-4 text-indigo-600" />
+                                            Setup Checklist
+                                        </button>
+
                                         <Link
                                             to={orgPath('/settings')}
                                             className="topbar__dropdown-item"
@@ -502,7 +512,7 @@ export const TopUtilityBar: React.FC = () => {
                 </div>
             </div>
         </header>
-        {showSetupModal && (
+        {showSetupModal && canViewOrgSetup && (
             <OnboardingSetupGuide onClose={() => setShowSetupModal(false)} />
         )}
         </>

@@ -1,0 +1,60 @@
+{
+  "providerId": "dispatch-box.com",
+  "providerName": "DispatchBox",
+  "serviceId": "custom-portal-inbound",
+  "serviceName": "Customer Portal + Branded Email + Subdomain Inbound Routing",
+  "version": 1,
+  "logoUrl": "https://maintenancemanager-c5533.web.app/dispatchbox-logo.png",
+  "description": "Connects your customer portal subdomain, SendGrid outbound email authentication, and a dedicated inbound subdomain MX record without changing your root email inbox.",
+  "variableDescription": "Same variables as custom-portal plus inboundHost (for example inbound) routed to mx.sendgrid.net.",
+  "syncBlock": false,
+  "syncPubKeyDomain": "dispatch-box.com",
+  "syncRedirectDomain": "dispatch-box.com,dispatch-box-sb.web.app,maintenancemanager-c5533.web.app",
+  "records": [
+    {
+      "groupId": "website",
+      "type": "CNAME",
+      "host": "%portalHost%",
+      "pointsTo": "%portalTarget%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "verification",
+      "type": "TXT",
+      "host": "_dispatchbox",
+      "data": "%verifyToken%",
+      "ttl": "300",
+      "txtConflictMatchingMode": "Prefix",
+      "txtConflictMatchingPrefix": "dispatchbox-verify="
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "%sgEmHost%",
+      "pointsTo": "%sgEmTarget%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "s1._domainkey",
+      "pointsTo": "%sgDkim1Target%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "s2._domainkey",
+      "pointsTo": "%sgDkim2Target%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "inbound_email",
+      "type": "MX",
+      "host": "%inboundHost%",
+      "pointsTo": "mx.sendgrid.net",
+      "priority": "10",
+      "ttl": "300"
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import { useOrgPath } from '../lib/orgRouting';
 import { useLayoutMode } from '../context/LayoutModeContext';
 import { useNavArchitecture } from '../context/NavigationArchitectureContext';
 import { useOrgWorkflow } from '../lib/workflowSettings';
+import { canAccessOrgSetup } from '../lib/techProfileMode';
 import {
     LayoutDashboard,
     Calendar,
@@ -85,6 +86,13 @@ export const Sidebar: React.FC = () => {
 
     const role = (user as any)?.role;
     const techType = (user as any)?.techType;
+    const canViewOrgSetup = canAccessOrgSetup({
+        userTechType: techType,
+        orgPlan: organization?.plan,
+        orgWorkflowMode: organization?.settings?.workflowMode,
+        maxTechs: organization?.maxTechs,
+        role,
+    });
     const isSiteAdmin = user?.site_admin === true || user?.email?.toLowerCase() === 'rich@richheaton.com';
     const isImpersonating = (user as any)?.impersonatingOrgId != null;
 
@@ -344,7 +352,7 @@ export const Sidebar: React.FC = () => {
             { name: 'Reports', path: '/reports', icon: BarChart2 },
         ];
 
-        if (role === 'admin' || role === 'dispatcher') {
+        if (canViewOrgSetup) {
             items.push({ name: 'Settings', path: '/settings', icon: Settings });
         }
 
@@ -501,7 +509,7 @@ export const Sidebar: React.FC = () => {
                 {/* User profile */}
                 <div className="sidebar__user">
                     <Link
-                        to={role === 'technician' ? '/tech-profile' : '/profile'}
+                        to={orgPath(role === 'technician' ? '/tech-profile' : '/profile')}
                         className="sidebar__user-link"
                         title={effectiveCollapsed ? (user?.email || 'Profile') : undefined}
                     >

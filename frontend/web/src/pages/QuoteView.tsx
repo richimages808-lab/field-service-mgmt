@@ -12,6 +12,7 @@ import { InlineAIQuotePanel } from '../components/InlineAIQuotePanel';
 import { ScopeReviewAccordion, ScopeVersionItem } from '../components/ScopeReviewAccordion';
 import { ScopeReviewBanner } from '../components/ScopeReviewBanner';
 import { approveQuote, declineQuote, getCustomerPortalBaseUrl, proposeQuoteChanges } from '../lib/quoteService';
+import { formatSafeDateLabel } from '../lib/jobStage';
 import toast from 'react-hot-toast';
 import {
     FileText,
@@ -395,6 +396,7 @@ export const QuoteView: React.FC = () => {
 
     const [linkedJob, setLinkedJob] = useState<any>(null);
     const [schedulingPref, setSchedulingPref] = useState<'email' | 'phone' | 'text'>('email');
+    const verifiedCheckoutSessionsRef = useRef<Set<string>>(new Set());
 
     // Customer scheduling slots state
     const [slots, setSlots] = useState<{ date: string; timeWindow: 'morning' | 'afternoon' | 'evening' }[]>([
@@ -450,6 +452,23 @@ export const QuoteView: React.FC = () => {
                 setSchedulingPref(quoteData.agreement.schedulingPreference);
             }
             setLoading(false);
+
+            // Reconcile pending Stripe Checkout deposit session in background if webhook was missed
+            const pendingCheckoutSessionId = (quoteData.agreement as any)?.depositCheckoutSessionId;
+            if (
+                quoteData.agreement?.requiresDeposit &&
+                !quoteData.agreement?.depositPaid &&
+                pendingCheckoutSessionId &&
+                !verifiedCheckoutSessionsRef.current.has(pendingCheckoutSessionId)
+            ) {
+                verifiedCheckoutSessionsRef.current.add(pendingCheckoutSessionId);
+                httpsCallable(functions, 'verifyDepositCheckout')({
+                    quoteId: quoteData.id,
+                    sessionId: pendingCheckoutSessionId,
+                }).catch((verifyErr) => {
+                    console.warn('Background deposit checkout verification skipped/failed:', verifyErr);
+                });
+            }
 
             // Best-effort enrichment: load linked job and org details.
             // These reads hit auth-protected collections (jobs, organizations)
@@ -1207,9 +1226,10 @@ export const QuoteView: React.FC = () => {
                                     <div className="flex items-center gap-2 mt-2 text-blue-100">
                                         <Calendar className="w-4 h-4" />
                                         <span className="text-sm">
-                                            Submitted {quote.createdAt?.toDate
-                                                ? quote.createdAt.toDate().toLocaleDateString()
-                                                : new Date(quote.createdAt).toLocaleDateString()}
+                                            {(() => {
+                                                const submittedDate = formatSafeDateLabel(quote.createdAt || quote.updatedAt, '');
+                                                return submittedDate ? `Submitted ${submittedDate}` : 'Submitted recently';
+                                            })()}
                                         </span>
                                     </div>
                                 </div>
@@ -1347,6 +1367,11 @@ export const QuoteView: React.FC = () => {
                             {quote.agreement?.requiresDeposit && !quote.agreement?.depositPaid && (
                                 <p className="text-xs font-semibold text-amber-600 mt-1">
                                     ${effectiveDepositAmount.toFixed(2)} Deposit Required
+                                </p>
+                            )}
+                            {quote.agreement?.requiresDeposit && quote.agreement?.depositPaid && (
+                                <p className="text-xs font-semibold text-emerald-600 mt-1">
+                                    ✓ ${(quote.agreement.depositAmount ?? effectiveDepositAmount).toFixed(2)} Deposit Paid
                                 </p>
                             )}
                         </div>

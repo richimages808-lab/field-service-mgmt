@@ -28,11 +28,16 @@ async function getOrgBranding(orgId: string) {
         const orgDoc = await db.collection("organizations").doc(orgId).get();
         if (!orgDoc.exists) return null;
         const data = orgDoc.data()!;
-        // Derive the org's primary dispatch-box address from inboundEmail prefix
+        const { resolveOrgFromEmail } = await import("../customDomainHelper");
+        // Derive the org's verified custom sender or prefix@dispatch-box.com address
         const emailPrefix = data.inboundEmail?.prefix || '';
-        const orgFromEmail = emailPrefix
-            ? `${emailPrefix}@dispatch-box.com`
-            : (data.outboundEmail?.fromEmail || FROM_EMAIL);
+        const orgFromEmail = resolveOrgFromEmail({
+            emailPrefix,
+            outboundEmail: data.outboundEmail,
+            customDomainConfig: data.customDomainConfig,
+            customDomain: data.customDomain,
+            defaultFromEmail: FROM_EMAIL,
+        });
         return {
             companyName: data.branding?.companyName || data.name || APP_NAME,
             primaryColor: data.branding?.primaryColor || "#4F46E5",
@@ -552,10 +557,12 @@ export const sendCustomEmail = onCallV2(
     let fromName = companyName;
     let replyToAddress = '';
     if (orgId && fromAlias) {
-        // Explicit alias selected (e.g., "support.hitopplumbers")
-        fromEmail = `${fromAlias}@dispatch-box.com`;
+        // Explicit alias selected (supports full verified custom address or "support.prefix" DispatchBox alias)
+        fromEmail = fromAlias.includes('@') ? fromAlias : `${fromAlias}@dispatch-box.com`;
         fromName = `${companyName}`;
-        replyToAddress = fromEmail;
+        replyToAddress = emailPrefix
+            ? `${emailPrefix}@service.dispatch-box.com`
+            : fromEmail;
 
         // Parse alias label (e.g., "support.hitopplumbers" -> "support")
         const prefix = branding?.emailPrefix || '';

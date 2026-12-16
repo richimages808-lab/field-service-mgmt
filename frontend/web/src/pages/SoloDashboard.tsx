@@ -5,6 +5,8 @@ import { Job, Invoice } from '../types';
 import { useAuth } from '../auth/AuthProvider';
 import { format, differenceInDays, startOfWeek, addDays, isSameDay } from 'date-fns';
 import { Link, useNavigate } from 'react-router-dom';
+import { useOrgPath } from '../lib/orgRouting';
+import { isPendingIntakeOrQuoteJob } from '../lib/jobStage';
 import { generateJobRecommendation } from '../lib/jobIntakeAI';
 import { WeatherWidget } from '../components/WeatherWidget';
 import { CustomerMessageModal, CustomerMessage } from '../components/CustomerMessageModal';
@@ -29,6 +31,7 @@ import { OnboardingSetupGuide } from '../components/OnboardingSetupGuide';
 
 export const SoloDashboard: React.FC = () => {
     const { user, organization } = useAuth();
+    const { orgPath } = useOrgPath();
     const navigate = useNavigate();
     const dispatchMode = (organization?.settings?.dispatchMode as 'assign_only' | 'assign_and_schedule') || 'assign_and_schedule';
     const [jobs, setJobs] = useState<Job[]>([]);
@@ -136,9 +139,9 @@ export const SoloDashboard: React.FC = () => {
             const scheduled: Job[] = [];
 
             for (const job of fetchedJobs) {
-                if (job.status === 'pending') {
-                    // Initialize intake review if not exists
-                    if (!job.intakeReview) {
+                if (isPendingIntakeOrQuoteJob(job)) {
+                    // Only initialize/generate intake AI on new 'pending' jobs (not quote_pending which already have an AI quote)
+                    if (job.status === 'pending' && !job.intakeReview) {
                         job.intakeReview = {
                             status: 'new',
                             questionsForCustomer: []
@@ -171,6 +174,13 @@ export const SoloDashboard: React.FC = () => {
                     scheduled.push(job);
                 }
             }
+
+            // Sort pending newest first so recent portal quote/job requests appear at the top
+            pending.sort((a, b) => {
+                const getMs = (raw: any) =>
+                    raw?.toMillis?.() ?? (typeof raw?.seconds === 'number' ? raw.seconds * 1000 : new Date(raw || 0).getTime()) ?? 0;
+                return (getMs(b.createdAt) || 0) - (getMs(a.createdAt) || 0);
+            });
 
             // Sort scheduled jobs by date
             scheduled.sort((a, b) => {
@@ -272,11 +282,16 @@ export const SoloDashboard: React.FC = () => {
     const unreadMessages = customerMessages.filter(m => !m.read);
 
     const handleSelectJob = (job: Job) => {
-        if (job.id && job.status && job.status !== 'quote_pending' && job.status !== 'unscheduled') {
-            navigate(`/jobs/${job.id}`);
+        const linkedQuoteId = (job as any).latestQuoteId || (job as any).active_quote_id || (job as any).quoteId;
+        if (job.status === 'quote_pending' && linkedQuoteId && job.id) {
+            navigate(orgPath(`/quotes/new/${job.id}?quoteId=${linkedQuoteId}`));
             return;
         }
-        navigate('/job-intake', { state: { selectedJob: job } });
+        if (job.id && job.status && job.status !== 'quote_pending' && job.status !== 'unscheduled' && job.status !== 'pending') {
+            navigate(orgPath(`/jobs/${job.id}`));
+            return;
+        }
+        navigate(orgPath('/job-intake'), { state: { selectedJob: job } });
     };
 
     const handleSendReply = async (messageId: string, reply: string, method: 'email' | 'sms') => {
@@ -517,8 +532,16 @@ export const SoloDashboard: React.FC = () => {
                                     </div>
                                     <p className="text-xs text-gray-700 line-clamp-2">{job.request?.description || 'No description'}</p>
                                     <div className="mt-2 flex items-center justify-between text-xs">
-                                        <span className="text-gray-500 capitalize">via {job.request?.source || 'web'}</span>
-                                        <span className="text-blue-600 font-medium">Review →</span>
+                                        {job.status === 'quote_pending' ? (
+                                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                                                Quote Draft Ready
+                                            </span>
+                                        ) : (
+                                            <span className="text-gray-500 capitalize">via {job.request?.source || 'web'}</span>
+                                        )}
+                                        <span className="text-blue-600 font-medium">
+                                            {job.status === 'quote_pending' ? 'Review Quote →' : 'Review →'}
+                                        </span>
                                     </div>
                                 </div>
                             ))}

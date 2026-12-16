@@ -180,10 +180,24 @@ export const createDepositCheckout = functions.https.onCall(async (data) => {
     if (quote.agreement?.depositPaymentUrl && quote.agreement?.depositCheckoutSessionId && quote.agreement?.depositAmount === effectiveDepositAmount) {
         try {
             const existingSession = await stripe.checkout.sessions.retrieve(quote.agreement.depositCheckoutSessionId);
+            if (existingSession && (existingSession.payment_status === 'paid' || existingSession.status === 'complete')) {
+                const paidDollars = existingSession.amount_total ? (existingSession.amount_total / 100) : effectiveDepositAmount;
+                await recordDepositPaidInFirestore({
+                    quoteId,
+                    jobId: quote.job_id || quote.jobId,
+                    paymentIntentId: String(existingSession.payment_intent || existingSession.id),
+                    paymentMethod: existingSession.payment_method_types?.[0] || 'card',
+                    paidAmountDollars: paidDollars,
+                });
+                throw new functions.https.HttpsError('already-exists', 'Deposit has already been paid for this quote.');
+            }
             if (existingSession && existingSession.status === 'open') {
                 return { url: existingSession.url || quote.agreement.depositPaymentUrl, sessionId: existingSession.id };
             }
-        } catch (err) {
+        } catch (err: any) {
+            if (err instanceof functions.https.HttpsError) {
+                throw err;
+            }
             console.warn('[createDepositCheckout] Stored session check failed, creating a new session:', err);
         }
     }
@@ -239,6 +253,127 @@ export const createDepositCheckout = functions.https.onCall(async (data) => {
         return { url: session.url, sessionId: session.id };
     } catch (error: any) {
         console.error('Error creating deposit checkout session:', error);
+        throw new functions.https.HttpsError('internal', error.message);
+    }
+});
+
+/**
+ * Shared idempotent helper for recording a paid quote deposit on both quote and linked job.
+ * Used by both `stripeWebhook` and `verifyDepositCheckout`.
+ */
+export async function recordDepositPaidInFirestore(params: {
+    quoteId: string;
+    jobId?: string;
+    paymentIntentId: string;
+    paymentMethod?: string;
+    paidAmountDollars?: number;
+}): Promise<{ alreadyPaid: boolean; jobId?: string }> {
+    const db = admin.firestore();
+    const quoteRef = db.collection('quotes').doc(params.quoteId);
+    const quoteSnap = await quoteRef.get();
+    if (!quoteSnap.exists) {
+        return { alreadyPaid: false };
+    }
+    const quote = quoteSnap.data()!;
+    const targetJobId = params.jobId || quote.job_id || quote.jobId || '';
+    const effectivePaid = Number(params.paidAmountDollars || 0) > 0
+        ? Number(params.paidAmountDollars)
+        : Number(quote.agreement?.depositAmount || 0);
+
+    const alreadyRecordedQuote =
+        quote.agreement?.depositPaid === true &&
+        (!params.paymentIntentId || quote.agreement?.depositPaymentIntentId === params.paymentIntentId);
+
+    if (!quote.agreement?.depositPaid || quote.agreement?.depositPaymentIntentId !== params.paymentIntentId) {
+        const quoteUpdate: Record<string, any> = {
+            'agreement.depositPaid': true,
+            'agreement.depositPaidAt': quote.agreement?.depositPaidAt || admin.firestore.FieldValue.serverTimestamp(),
+            'agreement.depositPaymentIntentId': params.paymentIntentId || quote.agreement?.depositPaymentIntentId || 'stripe_checkout',
+            'agreement.depositPaymentMethod': params.paymentMethod || 'card',
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        if (!quote.agreement?.depositAmount && effectivePaid > 0) {
+            quoteUpdate['agreement.depositAmount'] = effectivePaid;
+        }
+        await quoteRef.update(quoteUpdate);
+    }
+
+    if (targetJobId) {
+        const jobRef = db.collection('jobs').doc(targetJobId);
+        const jobSnap = await jobRef.get();
+        if (jobSnap.exists) {
+            const jobData = jobSnap.data() || {};
+            if (jobData.deposit_paid !== true || (effectivePaid > 0 && !jobData.deposit_amount)) {
+                await jobRef.update({
+                    deposit_paid: true,
+                    deposit_paid_at: jobData.deposit_paid_at || admin.firestore.FieldValue.serverTimestamp(),
+                    deposit_payment_id: params.paymentIntentId || jobData.deposit_payment_id || 'stripe_checkout',
+                    ...(effectivePaid > 0 ? { deposit_amount: effectivePaid } : {}),
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+        }
+    }
+
+    return { alreadyPaid: alreadyRecordedQuote, jobId: targetJobId || undefined };
+}
+
+/**
+ * Verifies a completed Stripe Checkout Session for a quote deposit when the customer returns
+ * from Stripe Checkout or when the quote page reconciles a pending checkout session.
+ */
+export const verifyDepositCheckout = functions.https.onCall(async (data) => {
+    const { quoteId, sessionId } = data || {};
+    if (!quoteId) {
+        throw new functions.https.HttpsError('invalid-argument', 'quoteId is required');
+    }
+
+    const db = admin.firestore();
+    const quoteSnap = await db.collection('quotes').doc(quoteId).get();
+    if (!quoteSnap.exists) {
+        throw new functions.https.HttpsError('not-found', 'Quote not found');
+    }
+    const quote = quoteSnap.data()!;
+    const targetJobId = quote.job_id || quote.jobId || '';
+
+    if (quote.agreement?.depositPaid === true) {
+        await recordDepositPaidInFirestore({
+            quoteId,
+            jobId: targetJobId,
+            paymentIntentId: quote.agreement?.depositPaymentIntentId || 'stripe_checkout',
+            paymentMethod: quote.agreement?.depositPaymentMethod || 'card',
+            paidAmountDollars: Number(quote.agreement?.depositAmount || 0),
+        });
+        return { paid: true, alreadyPaid: true, jobId: targetJobId || undefined };
+    }
+
+    const resolvedSessionId = sessionId || quote.agreement?.depositCheckoutSessionId;
+    if (!resolvedSessionId) {
+        return { paid: false, status: 'no_session' };
+    }
+
+    try {
+        const session = await stripe.checkout.sessions.retrieve(resolvedSessionId);
+        if (session?.metadata?.quoteId && session.metadata.quoteId !== quoteId) {
+            throw new functions.https.HttpsError('permission-denied', 'Checkout session does not match this quote.');
+        }
+        if (session && (session.payment_status === 'paid' || session.status === 'complete')) {
+            const paidDollars = session.amount_total ? (session.amount_total / 100) : Number(quote.agreement?.depositAmount || 0);
+            const res = await recordDepositPaidInFirestore({
+                quoteId,
+                jobId: session.metadata?.jobId || targetJobId,
+                paymentIntentId: String(session.payment_intent || session.id),
+                paymentMethod: session.payment_method_types?.[0] || 'card',
+                paidAmountDollars: paidDollars,
+            });
+            return { paid: true, ...res };
+        }
+        return { paid: false, status: session?.payment_status || 'unpaid' };
+    } catch (error: any) {
+        if (error instanceof functions.https.HttpsError) {
+            throw error;
+        }
+        console.error('Error verifying deposit checkout session:', error);
         throw new functions.https.HttpsError('internal', error.message);
     }
 });
@@ -481,26 +616,18 @@ export const stripeWebhook = functions.https.onRequest(async (req, res) => {
         if (metadata.type === 'deposit' && metadata.quoteId) {
             const quoteId = metadata.quoteId;
             const jobId = metadata.jobId;
-            const paymentIntentId = session.payment_intent;
+            const paymentIntentId = String(session.payment_intent || session.id);
+            const paidDollars = session.amount_total ? (session.amount_total / 100) : undefined;
 
             console.log(`Deposit payment completed for quote ${quoteId}, PI: ${paymentIntentId}`);
 
-            // Update quote — mark deposit as paid
-            await admin.firestore().collection('quotes').doc(quoteId).update({
-                'agreement.depositPaid': true,
-                'agreement.depositPaidAt': admin.firestore.FieldValue.serverTimestamp(),
-                'agreement.depositPaymentIntentId': paymentIntentId,
-                'agreement.depositPaymentMethod': session.payment_method_types?.[0] || 'card',
+            await recordDepositPaidInFirestore({
+                quoteId,
+                jobId,
+                paymentIntentId,
+                paymentMethod: session.payment_method_types?.[0] || 'card',
+                paidAmountDollars: paidDollars,
             });
-
-            // Update linked job if it exists
-            if (jobId) {
-                await admin.firestore().collection('jobs').doc(jobId).update({
-                    deposit_paid: true,
-                    deposit_paid_at: admin.firestore.FieldValue.serverTimestamp(),
-                    deposit_payment_id: paymentIntentId,
-                });
-            }
 
             console.log(`Deposit marked as paid for quote ${quoteId}`);
         }

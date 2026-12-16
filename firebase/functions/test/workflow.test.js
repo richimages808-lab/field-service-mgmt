@@ -11,6 +11,7 @@ const { computePartsStatus } = require("../lib/workflow/partsReadiness");
 const { computeReadiness, jobNeedsParts } = require("../lib/workflow/jobReadiness");
 const { resolveWorkflow, resolveAutomationSettings } = require("../lib/workflow/orgWorkflow");
 const { zonedTimeToUtc, findBestAssignment, localDateKey } = require("../lib/workflow/autoSchedule");
+const { sanitizeForFirestore } = require("../lib/utils/sanitize");
 
 const TZ = "Pacific/Honolulu"; // UTC-10, no DST
 
@@ -148,4 +149,21 @@ test("automation: separates quotes, jobs, scheduling, and followUps independentl
     assert.equal(legacyPartialQuotes.quotes, "partial");
     assert.equal(legacyPartialQuotes.jobs, "partial");
     assert.equal(legacyPartialQuotes.scheduling, "manual");
+});
+
+test("sanitizeForFirestore preserves FieldValue.serverTimestamp and Date while stripping undefined", () => {
+    const sentinel = admin.firestore.FieldValue.serverTimestamp();
+    const now = new Date("2026-12-16T21:42:35.000Z");
+    const out = sanitizeForFirestore({
+        quoteNumber: "Q-2026-6131",
+        missingField: undefined,
+        createdAt: sentinel,
+        validUntil: now,
+        nested: { keep: "yes", drop: null },
+    });
+    assert.equal(out.quoteNumber, "Q-2026-6131");
+    assert.equal("missingField" in out, false);
+    assert.equal(out.createdAt, sentinel);
+    assert.equal(out.validUntil, now);
+    assert.deepEqual(out.nested, { keep: "yes" });
 });

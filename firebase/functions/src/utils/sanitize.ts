@@ -1,3 +1,9 @@
+function isPlainObject(value: unknown): value is Record<string, any> {
+    if (typeof value !== 'object' || value === null) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
 export function sanitizeForFirestore<T>(obj: T): T {
     if (obj === null || obj === undefined) {
         return obj;
@@ -9,7 +15,8 @@ export function sanitizeForFirestore<T>(obj: T): T {
             .map(item => sanitizeForFirestore(item)) as unknown as T;
     }
 
-    if (typeof obj === 'object' && !(obj instanceof Date) && typeof (obj as any).toMillis !== 'function') {
+    // Preserve Date, Firestore FieldValue transforms (serverTimestamp, arrayUnion, etc.), Timestamp, and GeoPoint
+    if (isPlainObject(obj) && typeof (obj as any).toMillis !== 'function') {
         const sanitized: any = {};
         for (const [key, value] of Object.entries(obj)) {
             if (value !== undefined && value !== null) {

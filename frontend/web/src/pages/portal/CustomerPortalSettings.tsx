@@ -8,6 +8,7 @@ import { db, auth } from '../../firebase';
 import { doc, updateDoc, Timestamp } from 'firebase/firestore';
 import { updatePassword, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import toast from 'react-hot-toast';
+import { MfaEnrollmentCard } from '../../components/auth/MfaEnrollmentCard';
 
 export const CustomerPortalSettings: React.FC = () => {
     const { customer, organization, loading: contextLoading } = usePortalContext();
@@ -395,6 +396,9 @@ export const CustomerPortalSettings: React.FC = () => {
                     </div>
                 )}
             </div>
+
+            {/* Two-Factor Authentication */}
+            <MfaEnrollmentCard subtitle="Add a 6-digit Authenticator App or SMS backup code when signing into the customer portal." />
 
             {/* Account Info */}
             <div className="bg-gray-50 rounded-xl p-6 text-sm text-gray-600">

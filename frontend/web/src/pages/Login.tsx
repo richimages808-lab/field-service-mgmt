@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../auth/AuthProvider';
 import { useNavigate, Link } from 'react-router-dom';
-import { sendPasswordResetEmail } from 'firebase/auth';
+import { sendPasswordResetEmail, getMultiFactorResolver, MultiFactorResolver } from 'firebase/auth';
 import { auth } from '../firebase';
 import techIllustration from '../assets/tech-illustration.png';
 import { SupportChatBot } from '../components/SupportChatBot';
+import { MfaChallengeModal } from '../components/auth/MfaChallengeModal';
 
 export const Login: React.FC = () => {
     const [email, setEmail] = useState('');
@@ -12,7 +13,8 @@ export const Login: React.FC = () => {
     const [error, setError] = useState('');
     const [success, setSuccess] = useState('');
     const [isResetting, setIsResetting] = useState(false);
-    const { login, user } = useAuth();
+    const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
+    const { login, completeFirebaseSession, user } = useAuth();
     const navigate = useNavigate();
 
     // Auto-redirect if logged in
@@ -29,7 +31,15 @@ export const Login: React.FC = () => {
         try {
             await login(email, password);
             navigate('/');
-        } catch (err) {
+        } catch (err: any) {
+            if (err?.code === 'auth/multi-factor-auth-required') {
+                try {
+                    setMfaResolver(getMultiFactorResolver(auth, err));
+                    return;
+                } catch (resolverErr) {
+                    console.error('Failed to initialize MFA resolver:', resolverErr);
+                }
+            }
             setError('Login failed. Check credentials.');
         }
     };
@@ -127,6 +137,17 @@ export const Login: React.FC = () => {
                     </div>
                 </div>
             </div>
+            {mfaResolver && (
+                <MfaChallengeModal
+                    resolver={mfaResolver}
+                    onSuccess={() => {
+                        completeFirebaseSession();
+                        setMfaResolver(null);
+                        navigate('/');
+                    }}
+                    onCancel={() => setMfaResolver(null)}
+                />
+            )}
             <SupportChatBot />
         </div>
     );

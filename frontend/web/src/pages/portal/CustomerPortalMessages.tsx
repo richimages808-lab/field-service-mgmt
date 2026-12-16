@@ -19,43 +19,70 @@ export const CustomerPortalMessages: React.FC = () => {
     // New message form
     const [newMessage, setNewMessage] = useState('');
     const [subject, setSubject] = useState('');
+    const [loadError, setLoadError] = useState<string | null>(null);
+
+    const fetchCustomerComms = async (customerId: string): Promise<Communication[]> => {
+        try {
+            const q = query(
+                collection(db, 'communications'),
+                where('customer_id', '==', customerId),
+                orderBy('createdAt', 'desc')
+            );
+            const snapshot = await getDocs(q);
+            return snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Communication));
+        } catch (err: any) {
+            if (err?.code === 'failed-precondition') {
+                // Composite index may still be building — fall back to unindexed query + client sort
+                const fallbackSnap = await getDocs(
+                    query(collection(db, 'communications'), where('customer_id', '==', customerId))
+                );
+                const rows = fallbackSnap.docs.map(d => ({ id: d.id, ...d.data() } as Communication));
+                return rows.sort((a: any, b: any) => {
+                    const aMs = a.createdAt?.toMillis?.() ?? new Date(a.createdAt || 0).getTime();
+                    const bMs = b.createdAt?.toMillis?.() ?? new Date(b.createdAt || 0).getTime();
+                    return bMs - aMs;
+                });
+            }
+            throw err;
+        }
+    };
 
     useEffect(() => {
-        const fetchCommunications = async () => {
+        const loadComms = async () => {
             if (!customer) {
                 setLoading(false);
                 return;
             }
 
             try {
-                const q = query(
-                    collection(db, 'communications'),
-                    where('customer_id', '==', customer.id),
-                    orderBy('createdAt', 'desc')
-                );
-                const snapshot = await getDocs(q);
-                setCommunications(
-                    snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Communication))
-                );
-            } catch (error) {
+                setLoadError(null);
+                const rows = await fetchCustomerComms(customer.id);
+                setCommunications(rows);
+            } catch (error: any) {
                 console.error('Error fetching communications:', error);
+                setLoadError(error?.message || 'Could not load your message history.');
             } finally {
                 setLoading(false);
             }
         };
 
-        fetchCommunications();
+        loadComms();
     }, [customer]);
 
     const handleSendMessage = async (e: React.FormEvent) => {
         e.preventDefault();
 
-        if (!newMessage.trim() || !customer || !organization) {
+        if (!newMessage.trim()) {
             toast.error('Please enter a message');
+            return;
+        }
+        if (!customer || !organization) {
+            toast.error('Your customer profile could not be loaded. Refresh the page or sign out and back in.');
             return;
         }
 
         setSending(true);
+        setLoadError(null);
 
         try {
             // Create new communication record
@@ -79,19 +106,15 @@ export const CustomerPortalMessages: React.FC = () => {
             setNewMessage('');
             setSubject('');
 
-            // Refresh messages
-            const q = query(
-                collection(db, 'communications'),
-                where('customer_id', '==', customer.id),
-                orderBy('createdAt', 'desc')
-            );
-            const snapshot = await getDocs(q);
-            setCommunications(
-                snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Communication))
-            );
-        } catch (error) {
+            const rows = await fetchCustomerComms(customer.id);
+            setCommunications(rows);
+        } catch (error: any) {
             console.error('Error sending message:', error);
-            toast.error('Failed to send message');
+            const msg = error?.code === 'permission-denied'
+                ? 'Permission denied while sending message. Please refresh or sign out and sign back in.'
+                : (error?.message || 'Failed to send message');
+            setLoadError(msg);
+            toast.error(msg);
         } finally {
             setSending(false);
         }
@@ -142,6 +165,12 @@ export const CustomerPortalMessages: React.FC = () => {
                 <h1 className="text-2xl font-bold text-gray-900">Messages</h1>
                 <p className="text-gray-500">View your communication history and send us a message</p>
             </div>
+
+            {(!customer || !organization || loadError) && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                    {loadError || 'Your customer profile is not linked yet. Try refreshing the page or signing out and back in through your company portal link.'}
+                </div>
+            )}
 
             {/* New Message Form */}
             <div className="bg-white rounded-xl shadow-sm border overflow-hidden">

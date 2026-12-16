@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
 import { useOrgPath } from '../lib/orgRouting';
+import { canAccessOrgSetup } from '../lib/techProfileMode';
 import { useLayoutMode, LAYOUT_PRESETS } from '../context/LayoutModeContext';
 import { useNavArchitecture, ARCHITECTURE_INFO, type NavArchitecture } from '../context/NavigationArchitectureContext';
 import {
@@ -52,6 +53,13 @@ export const TopHorizontalNav: React.FC = () => {
     const presetRef = useRef<HTMLDivElement>(null);
 
     const role = (user as any)?.role;
+    const canViewOrgSetup = canAccessOrgSetup({
+        userTechType: (user as any)?.techType,
+        orgPlan: organization?.plan,
+        orgWorkflowMode: organization?.settings?.workflowMode,
+        maxTechs: organization?.maxTechs,
+        role,
+    });
     const isSiteAdmin = user?.site_admin === true || user?.email?.toLowerCase() === 'rich@richheaton.com';
 
     // Close menus on click outside
@@ -189,7 +197,7 @@ export const TopHorizontalNav: React.FC = () => {
                 { label: 'Master Order Review', path: '/master-orders' },
             ]
         },
-        {
+        ...(canViewOrgSetup ? [{
             label: 'Settings',
             icon: <Settings className="w-4 h-4" />,
             primaryPath: '/settings',
@@ -200,7 +208,7 @@ export const TopHorizontalNav: React.FC = () => {
                 { label: 'Integrations & Payments', path: '/admin/integrations' },
                 { label: 'Add-ons & Modules', path: '/addons' },
             ]
-        },
+        }] : []),
     ];
 
     const activeSection = sections.find(s => isCurrentPathActive(s.matchPaths));
@@ -315,12 +323,14 @@ export const TopHorizontalNav: React.FC = () => {
                                 >
                                     <User className="w-3.5 h-3.5" /> Profile
                                 </Link>
-                                <Link
-                                    to={orgPath('/settings')}
-                                    className="flex items-center gap-2 px-3.5 py-2 text-xs text-slate-300 hover:text-white hover:bg-slate-800"
-                                >
-                                    <Settings className="w-3.5 h-3.5" /> Organization Settings
-                                </Link>
+                                {canViewOrgSetup && (
+                                    <Link
+                                        to={orgPath('/settings')}
+                                        className="flex items-center gap-2 px-3.5 py-2 text-xs text-slate-300 hover:text-white hover:bg-slate-800"
+                                    >
+                                        <Settings className="w-3.5 h-3.5" /> Organization Settings
+                                    </Link>
+                                )}
                                 <button
                                     onClick={logout}
                                     className="w-full flex items-center gap-2 px-3.5 py-2 text-xs text-red-400 hover:text-red-300 hover:bg-red-500/10 border-t border-slate-800 mt-1"

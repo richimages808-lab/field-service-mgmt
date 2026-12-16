@@ -2,6 +2,7 @@ import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
 import { isAutoQuoteDraftEnabled, isFullQuoteAutomationEnabled, shouldAutoSendQuote } from "../twilio/voiceConfig";
+import { resolveOrgFromEmail, resolveOrgReplyToEmail } from "../customDomainHelper";
 
 if (!admin.apps.length) {
     admin.initializeApp();
@@ -213,7 +214,14 @@ export const submitEmailIntake = functions.https.onCall(async (data) => {
         try {
             const orgDoc = await db.collection("organizations").doc(orgId).get();
             const orgData = orgDoc.exists ? orgDoc.data() : {};
-            const fromEmail = orgData?.outboundEmail?.fromEmail || "service@dispatch-box.com";
+            const fromEmail = resolveOrgFromEmail({
+                emailPrefix: orgData?.inboundEmail?.prefix,
+                outboundEmail: orgData?.outboundEmail,
+                customDomainConfig: orgData?.customDomainConfig,
+                customDomain: orgData?.customDomain,
+                defaultFromEmail: "service@dispatch-box.com",
+            });
+            const replyTo = resolveOrgReplyToEmail({ emailPrefix: orgData?.inboundEmail?.prefix });
             const fromName = orgData?.outboundEmail?.fromName || orgData?.name || "DispatchBox";
 
             if (SENDGRID_API_KEY) {
@@ -221,6 +229,7 @@ export const submitEmailIntake = functions.https.onCall(async (data) => {
                 await sgMail.send({
                     to: senderEmail,
                     from: { email: fromEmail, name: fromName },
+                    ...(replyTo ? { replyTo: { email: replyTo, name: fromName } } : {}),
                     subject: `Re: ${intake.originalSubject}`,
                     text: `Hello ${customerName},\n\nYour service request has been received and a ticket has been created. A technician will review your issue shortly.\n\nSummary: ${finalDescription}\n\nThank you for choosing ${fromName}!`
                 });

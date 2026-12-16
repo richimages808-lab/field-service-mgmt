@@ -73,6 +73,7 @@ import { ManageVendorsModal } from '../components/inventory/ManageVendorsModal';
 import { InventoryCategoriesManager } from '../components/settings/InventoryCategoriesManager';
 import { getDefaultInventorySettings } from '../utils/defaultInventoryCategories';
 import { WebsiteBuilder } from '../components/settings/WebsiteBuilder';
+import { CustomDomainConnectPanel } from '../components/settings/CustomDomainConnectPanel';
 import { EmailSignatureBuilder } from '../components/settings/EmailSignatureBuilder';
 import { FollowUpEngineSettings } from '../components';
 import { SchedulingRules } from './admin/SchedulingRules';
@@ -338,7 +339,7 @@ export const OrganizationSettings: React.FC = () => {
         fontFamily: 'Inter',
         welcomeMessage: 'Welcome to our customer portal. Sign in to view and manage your services.',
         buttonStyle: 'rounded',
-        buttonText: 'Send Magic Link',
+        buttonText: 'Email Me a Sign-In Link',
         headerSubtitle: 'Service History & Account',
         tagline: '',
         socialFacebook: '',
@@ -611,7 +612,7 @@ export const OrganizationSettings: React.FC = () => {
                     fontFamily: d.branding?.fontFamily || 'Inter',
                     welcomeMessage: d.branding?.welcomeMessage || 'Welcome to our customer portal. Sign in to view and manage your services.',
                     buttonStyle: d.branding?.buttonStyle || 'rounded',
-                    buttonText: d.branding?.buttonText || 'Send Magic Link',
+                    buttonText: (!d.branding?.buttonText || /^send\s+magic\s+link$/i.test(d.branding.buttonText.trim())) ? 'Email Me a Sign-In Link' : d.branding.buttonText,
                     headerSubtitle: d.branding?.headerSubtitle || 'Service History & Account',
                     tagline: d.branding?.tagline || '',
                     socialFacebook: d.branding?.socialLinks?.facebook || '',
@@ -2125,6 +2126,13 @@ export const OrganizationSettings: React.FC = () => {
                                     </div>
                                 )}
                             </SettingsSectionAccordion>
+
+                            <CustomDomainConnectPanel
+                                orgId={organization?.id}
+                                orgName={settings.name}
+                                emailPrefix={settings.emailPrefix}
+                                defaultOpen={false}
+                            />
                         </div>
                     )}
 

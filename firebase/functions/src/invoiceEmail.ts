@@ -2,6 +2,7 @@ import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
 import { createAccessToken } from "./accessTokens";
+import { resolveOrgCustomerBaseUrl, resolveOrgFromEmail } from "./customDomainHelper";
 import {
     renderEmailLayout,
     renderEmailButton,
@@ -65,9 +66,15 @@ export const sendInvoiceEmail = functions.https.onCall(async (data, context) => 
         const orgWebsite = orgData?.branding?.socialLinks?.website || orgData?.website || "";
 
         // 5. Build the sender address
-        // Use org-specific from address if available, otherwise fallback
-        const fromEmail = orgData?.outboundEmail?.fromAddress || "invoices@dispatch-box.com";
-        const fromName = companyName;
+        // Use org's verified custom domain or prefix@dispatch-box.com fallback
+        const fromEmail = resolveOrgFromEmail({
+            emailPrefix: orgData?.inboundEmail?.prefix,
+            outboundEmail: orgData?.outboundEmail,
+            customDomainConfig: orgData?.customDomainConfig,
+            customDomain: orgData?.customDomain,
+            defaultFromEmail: "invoices@dispatch-box.com",
+        });
+        const fromName = orgData?.outboundEmail?.fromName || companyName;
 
         // 6. Build invoice number
         const invoiceNumber = `INV-${invoiceId.slice(0, 6).toUpperCase()}`;
@@ -95,7 +102,8 @@ export const sendInvoiceEmail = functions.https.onCall(async (data, context) => 
         const projectId = process.env.GCLOUD_PROJECT || 
                           (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : '');
         const isSandbox = projectId === 'dispatch-box-sb' || (projectId && projectId.includes('-sb'));
-        const APP_BASE_URL = data.baseUrl || (isSandbox ? 'https://dispatch-box-sb.web.app' : 'https://dispatch-box.com');
+        const defaultBaseUrl = data.baseUrl || (isSandbox ? 'https://dispatch-box-sb.web.app' : 'https://dispatch-box.com');
+        const APP_BASE_URL = resolveOrgCustomerBaseUrl(orgData, defaultBaseUrl, projectId);
         let invoiceLink = '';
         let trackingCode = '';
         try {

@@ -69,6 +69,34 @@ function make(key: StageKey, label: string, nextAction: JobStage['nextAction'], 
     return { key, label, badgeClass: BADGE[key], detail, nextAction, step: STEP_INDEX[key] };
 }
 
+/** True when a job is awaiting intake review or quote approval/send before scheduling. */
+export function isPendingIntakeOrQuoteJob(job: Partial<Job>): boolean {
+    if (job.archived) return false;
+    return job.status === 'pending' || job.status === 'quote_pending';
+}
+
+/** Formats Firestore Timestamp, seconds object, ISO string, or Date cleanly; returns fallback on `{}` / invalid dates. */
+export function formatSafeDateLabel(raw: any, fallback = ''): string {
+    if (!raw) return fallback;
+    try {
+        let d: Date;
+        if (typeof raw?.toDate === 'function') {
+            d = raw.toDate();
+        } else if (typeof raw === 'object' && typeof raw.seconds === 'number') {
+            d = new Date(raw.seconds * 1000);
+        } else if (raw instanceof Date) {
+            d = raw;
+        } else if (typeof raw === 'string' || typeof raw === 'number') {
+            d = new Date(raw);
+        } else {
+            return fallback;
+        }
+        return d instanceof Date && !isNaN(d.getTime()) ? d.toLocaleDateString() : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
 /** True when an approved job is waiting to be put on the calendar. */
 export function isAwaitingSchedule(job: Partial<Job>): boolean {
     if (job.status === 'unscheduled') return true;

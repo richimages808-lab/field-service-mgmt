@@ -2,6 +2,7 @@ import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
 import { createAccessToken } from "../accessTokens";
+import { resolveOrgFromEmail, resolveOrgReplyToEmail } from "../customDomainHelper";
 import { evaluateDepositRequirement, sendDepositPaymentLink } from "../depositEvaluator";
 import {
     buildKnowledgeAndWorkflowPromptSection,
@@ -91,13 +92,15 @@ async function sendVoiceEmail(
                     const data = orgDoc.data()!;
                     fromName = data.branding?.companyName || data.name || "DispatchBox";
                     const emailPrefix = data.inboundEmail?.prefix || '';
-                    if (emailPrefix) {
-                        fromEmail = `${emailPrefix}@dispatch-box.com`;
-                        replyTo = `${emailPrefix}@service.dispatch-box.com`;
-                    } else if (data.outboundEmail?.fromEmail) {
-                        fromEmail = data.outboundEmail.fromEmail;
-                        fromName = data.outboundEmail.fromName || fromName;
-                    }
+                    fromEmail = resolveOrgFromEmail({
+                        emailPrefix,
+                        outboundEmail: data.outboundEmail,
+                        customDomainConfig: data.customDomainConfig,
+                        customDomain: data.customDomain,
+                        defaultFromEmail: FROM_EMAIL,
+                    });
+                    fromName = data.outboundEmail?.fromName || fromName;
+                    replyTo = resolveOrgReplyToEmail({ emailPrefix });
                 }
             } catch (brandingErr) {
                 console.warn("[Voice Email] Branding lookup failed:", brandingErr);
@@ -297,7 +300,7 @@ function getGeminiModel() {
 // Send Customer Portal Link via SMS (and email if available)
 // ============================================================================
 
-const APP_URL = process.env.APP_URL || ((process.env.GCLOUD_PROJECT || '').includes('-sb') ? 'https://dispatch-box-sb.web.app' : 'https://dispatch-box.com');
+const APP_URL = process.env.APP_URL || ((process.env.GCLOUD_PROJECT || '').includes('-sb') ? (process.env.SANDBOX_APP_URL || 'https://dispatch-box-sb.web.app').replace(/\/+$/, '') : 'https://dispatch-box.com');
 
 async function sendPortalLinkToCustomer(
     customerPhone: string,
@@ -833,10 +836,10 @@ export const handleVoiceGather = functions.runWith({ minInstances: 1, timeoutSec
             : await processVoiceWithAI(speechResult, callerInfo, org, turn, session.collected, transcript, sessionStatus);
 
         // Merge any newly collected fields
-        const collected = { 
-            ...(session.collected || {}), 
+        const collected = {
+            ...(session.collected || {}),
             ...(aiResponse.collectedFields || {}),
-            _correctionsCount: correctionsCount 
+            _correctionsCount: correctionsCount
         };
 
         // ━━━ Auto-fill known caller data into collected ━━━
@@ -1123,9 +1126,9 @@ export const handleVoiceGather = functions.runWith({ minInstances: 1, timeoutSec
             const msgLower = (aiResponse.message || '').toLowerCase();
             const dynamicHints = (effectiveLastAction === 'confirm_address' || effectiveLastAction === 'confirm_new_address' || /\b(is that correct|is that right|sound good|does that look|confirm|recap)\b/i.test(msgLower)) ? HINTS_YESNO
                 : /\b(name|who am i speaking|can i get your name)\b/i.test(msgLower) ? HINTS_NAME
-                : /\b(address|location|street|where.*(service|work))\b/i.test(msgLower) ? HINTS_ADDRESS
-                : /\b(call.*text.*email|reach you|contact|prefer)\b/i.test(msgLower) ? HINTS_CONTACT
-                : defaultHints;
+                    : /\b(address|location|street|where.*(service|work))\b/i.test(msgLower) ? HINTS_ADDRESS
+                        : /\b(call.*text.*email|reach you|contact|prefer)\b/i.test(msgLower) ? HINTS_CONTACT
+                            : defaultHints;
             const gatherSpeechTimeout = dynamicHints === HINTS_ADDRESS ? 2 : 1;
             const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -1652,10 +1655,10 @@ function tryQuickResponse(
         if (looksLikeName) {
             const name = lower.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
             console.log(`[Voice][Quick] Extracted name: "${name}"`);
-            
+
             let nextQuestion = "";
             let nextAction: 'continue' | 'confirm_address' = "continue";
-            
+
             if (!hasDescription) {
                 nextQuestion = "What's going on that you need help with?";
             } else if (hasAddressOnFile && !collected._addressChecked && !collected._addressValidated) {
@@ -1666,7 +1669,7 @@ function tryQuickResponse(
             } else {
                 nextQuestion = "What's the best way to reach you — call, text, or email?";
             }
-            
+
             return {
                 message: `Thanks, ${name}! ${nextQuestion}`,
                 action: nextAction,
@@ -1710,7 +1713,7 @@ function tryQuickResponse(
                     collectedFields: { contactPreference: "call" }
                 };
             }
-            
+
             if (!hasAddress) {
                 let nextQuestion = "";
                 let nextAction: 'continue' | 'confirm_address' = "continue";
@@ -1766,7 +1769,7 @@ function tryQuickResponse(
                     collectedFields: { contactPreference: "text" }
                 };
             }
-            
+
             if (!hasAddress) {
                 let nextQuestion = "";
                 let nextAction: 'continue' | 'confirm_address' = "continue";
@@ -1868,9 +1871,9 @@ async function processVoiceWithAI(
         const effectiveKnownAddress = col._addressRejected ? '' : knownAddress;
         const knownEmail = callerInfo?.email || '';
         // Determine if this is a quote request — affects which fields are required
-        const isQuoteIntent = col._quoteIntent || col.intent === 'quote_request' || /quote/i.test(col.description || '') || 
+        const isQuoteIntent = col._quoteIntent || col.intent === 'quote_request' || /quote/i.test(col.description || '') ||
             transcript.some((t: any) => /quote|estimate|price/i.test(t.text || ''));
-        const availabilityDisplay = isQuoteIntent 
+        const availabilityDisplay = isQuoteIntent
             ? (col.availability || 'N/A (not needed for quotes - DO NOT ASK)')
             : (col.availability || 'NOT YET');
         const collectedStr = [
@@ -2688,9 +2691,9 @@ function getBusinessHoursOffset(phone: string): number {
     if (!ac) return -5; // default EST
     const hst = ['808']; // Hawaii (UTC-10)
     const akst = ['907']; // Alaska (UTC-9)
-    const pst = ['206','208','209','213','253','310','323','360','408','415','425','503','509','510','530','541','559','562','619','626','650','661','707','714','760','805','818','831','858','909','916','925','949','951'];
-    const mst = ['208','303','307','385','406','435','480','505','520','575','602','623','702','719','720','775','801','928','970'];
-    const cst = ['205','210','214','217','218','224','225','228','251','254','256','262','281','308','309','312','314','316','318','319','320','334','337','361','402','405','409','414','417','430','432','469','479','501','504','507','512','515','534','539','573','580','601','605','608','612','615','618','620','630','636','651','660','682','701','708','712','713','715','731','763','773','806','815','816','830','832','847','870','901','903','913','915','918','920','931','936','940','952','956','972','979'];
+    const pst = ['206', '208', '209', '213', '253', '310', '323', '360', '408', '415', '425', '503', '509', '510', '530', '541', '559', '562', '619', '626', '650', '661', '707', '714', '760', '805', '818', '831', '858', '909', '916', '925', '949', '951'];
+    const mst = ['208', '303', '307', '385', '406', '435', '480', '505', '520', '575', '602', '623', '702', '719', '720', '775', '801', '928', '970'];
+    const cst = ['205', '210', '214', '217', '218', '224', '225', '228', '251', '254', '256', '262', '281', '308', '309', '312', '314', '316', '318', '319', '320', '334', '337', '361', '402', '405', '409', '414', '417', '430', '432', '469', '479', '501', '504', '507', '512', '515', '534', '539', '573', '580', '601', '605', '608', '612', '615', '618', '620', '630', '636', '651', '660', '682', '701', '708', '712', '713', '715', '731', '763', '773', '806', '815', '816', '830', '832', '847', '870', '901', '903', '913', '915', '918', '920', '931', '936', '940', '952', '956', '972', '979'];
     if (hst.includes(ac)) return -10;
     if (akst.includes(ac)) return -9;
     if (pst.includes(ac)) return -8;
@@ -2748,7 +2751,7 @@ export const processPendingQuoteCallbacks = functions.pubsub.schedule("every 5 m
                 }
 
                 const sessionId = `quote_cb_${cb.customerPhone}_${Date.now()}`;
-                
+
                 // Get org name
                 let orgName = "DispatchBox";
                 if (cb.orgId) {
@@ -3383,7 +3386,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // ── Human discussion ──
+            // ── Human discussion ──
         } else if (explicitHuman || speech.includes("discuss") || speech.includes("talk") || speech.includes("call me") || speech.includes("call back") || speech.includes("someone call") || speech.includes("person") || speech.includes("human") || speech.includes("speak") || speech.includes("representative")) {
             const humanSay = `Absolutely! I'll have someone from our team call you to go over the quote before we schedule anything. They'll reach out shortly. Have a great day!`;
             twiml += `<Say voice="Google.en-US-Neural2-F">${humanSay}</Say><Hangup/></Response>`;
@@ -3402,7 +3405,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // -- Text/Email --
+            // -- Text/Email --
         } else if (!explicitApprove && (wantsTextOrEmail || speech.includes("text") || speech.includes("email") || speech.includes("link") || speech.includes("message") || speech.includes("send") || speech.includes("in a meeting") || speech.includes("busy"))) {
             const emailSay = `Sure thing! I'll email you the quote right now so you can review and approve it at your convenience. Have a great day!`;
             twiml += `<Say voice="Google.en-US-Neural2-F">${emailSay}</Say><Hangup/></Response>`;
@@ -3414,7 +3417,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // -- Share Details (read quote without approving) --
+            // -- Share Details (read quote without approving) --
         } else if (!explicitApprove && (speech.includes("detail") || speech.includes("hear") || speech.includes("tell me") || speech.includes("share") || speech.includes("what is") || speech.includes("what's the") || speech.includes("how much") || speech.includes("go over") || speech.includes("read") || speech.includes("repeat") || speech.includes("break") || speech.includes("breakdown"))) {
             const quoteSpeech = buildQuoteSpeechFromCache() || "I wasn't able to pull up the details right now.";
             const shareSay = `Of course! ${quoteSpeech} Would you like to approve the quote and get scheduled, have it emailed to you, or would you prefer someone from our team call you to discuss?`;
@@ -3429,7 +3432,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // —— Approve + Schedule ——
+            // —— Approve + Schedule ——
         } else if (explicitApprove || speech.includes("approve") || speech.includes("accept") || speech.includes("yes") || speech.includes("yeah") || speech.includes("yep") || speech.includes("sure") || speech.includes("go ahead") || speech.includes("schedule") || speech.includes("okay") || speech.includes("sounds good") || speech.includes("let's do it") || speech.includes("book") || speech.includes("the quote now") || speech.includes("do it now") || speech.includes("for the quote") || speech.includes("confirm") || speech.includes("agreed") || speech.includes("i'm good") || speech.includes("ready")) {
             const total = cachedQuoteData ? (cachedQuoteData.total || 0).toFixed(2) : "unknown";
             const schedAction = `${WEBHOOK_BASE_URL}/handleQuoteSchedulingGather?session=${encodeURIComponent(sessionId as string)}&amp;turn=1`;
@@ -3530,7 +3533,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // ── Decline ── (use word-boundary regex to avoid false matches like "now" containing "no")
+            // ── Decline ── (use word-boundary regex to avoid false matches like "now" containing "no")
         } else if (explicitDecline || /\b(no)\b/i.test(speech) || speech.includes("not interested") || speech.includes("cancel") || speech.includes("never mind") || speech.includes("not right now") || speech.includes("don't want") || speech.includes("pass") || speech.includes("no thanks") || speech.includes("no thank")) {
             const declineSay = `No problem at all! If you change your mind, feel free to give us a call. Have a great day!`;
             twiml += `<Say voice="Google.en-US-Neural2-F">${declineSay}</Say><Hangup/></Response>`;
@@ -3541,7 +3544,7 @@ Write a warm, empathetic 2-sentence spoken response acknowledging the exact chan
             });
             return;
 
-        // ── Unclear ──
+            // ── Unclear ──
         } else {
             if (effectiveTurn <= 4) {
                 const unclearSay = `I'm sorry, I didn't quite catch that. You can approve the quote now to get scheduled, I can email it to you, or I can have someone call you to discuss. What would you prefer?`;
@@ -3618,8 +3621,8 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
                 return;
             }
             try {
-                const list = slots.map((s: any, i: number) => `${i+1}. ${s.dayLabel} ${s.startTime}-${s.endTime}`).join("\n");
-                const listHtml = slots.map((s: any, i: number) => `<li style="padding: 10px; margin: 5px 0; background-color: #f3f4f6; border-radius: 4px;"><strong>${i+1}.</strong> ${s.dayLabel}, ${s.date} from ${s.startTime} to ${s.endTime}</li>`).join("");
+                const list = slots.map((s: any, i: number) => `${i + 1}. ${s.dayLabel} ${s.startTime}-${s.endTime}`).join("\n");
+                const listHtml = slots.map((s: any, i: number) => `<li style="padding: 10px; margin: 5px 0; background-color: #f3f4f6; border-radius: 4px;"><strong>${i + 1}.</strong> ${s.dayLabel}, ${s.date} from ${s.startTime} to ${s.endTime}</li>`).join("");
                 const orgName = session.orgName || 'Our team';
                 const quoteUrl = `${APP_URL}/quote/${session.quoteId}`;
                 let quoteLink = quoteUrl;
@@ -3674,11 +3677,11 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
             const asksForNextWeek = /\b(next\s+week|next\s+(monday|tuesday|wednesday|thursday|friday))\b/i.test(speech);
 
             // Parse requested days from speech
-            const dayNames = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"];
+            const dayNames = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
             const requestedDays = dayNames.filter(d => speech.includes(d));
             // Also detect relative terms
             const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
-            const dayOfWeekNames = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"];
+            const dayOfWeekNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
             if (speech.includes("tomorrow")) requestedDays.push(dayOfWeekNames[tomorrow.getDay()]);
             if (speech.includes("today")) requestedDays.push(dayOfWeekNames[new Date().getDay()]);
             // Time-of-day preference
@@ -3717,10 +3720,10 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
                 matchingSlots = effectivePool.filter((s: any) => {
                     const dayMatches = allowedRequestedDays.includes(s.dayLabel?.toLowerCase());
                     if (!dayMatches) return false;
-                    
+
                     const isMorningSlot = s.spoken?.includes("morning");
                     const isAfternoonSlot = s.spoken?.includes("afternoon") || s.spoken?.includes("evening");
-                    
+
                     if (wantsMorning && wantsAfternoon) {
                         return isMorningSlot || isAfternoonSlot;
                     } else if (wantsMorning) {
@@ -3909,14 +3912,14 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
 
                 const transcript = session.transcript || [];
                 if (alternativeSlots.length > 0) {
-                    const altList = alternativeSlots.map((s: any, i: number) => `Option ${i+1}, ${s.spoken}`).join(". ");
+                    const altList = alternativeSlots.map((s: any, i: number) => `Option ${i + 1}, ${s.spoken}`).join(". ");
                     const altSay = `I understand you'd prefer ${preferredTime}. Here are our ${preferredTime} options: ${altList}. Which one works best?`;
                     transcript.push(`Customer: ${rawSpeech}`, `AI: ${altSay}`);
                     await sessionDoc.ref.update({ availableSlots: alternativeSlots, pendingSlot: admin.firestore.FieldValue.delete(), transcript });
                     twiml += `<Gather input="speech" action="${nextAction}" timeout="12" speechTimeout="auto" language="en-US"><Say voice="Google.en-US-Neural2-F">${escapeXml(altSay)}</Say></Gather>`;
                     twiml += `<Say voice="Google.en-US-Neural2-F">No worries, I'll send you the available times. Have a great day!</Say><Hangup/></Response>`;
                 } else {
-                    const slotList = slots.map((s: any, i: number) => `Option ${i+1}, ${s.spoken}`).join(". ");
+                    const slotList = slots.map((s: any, i: number) => `Option ${i + 1}, ${s.spoken}`).join(". ");
                     const noAltSay = `I'm sorry, we don't have any ${preferredTime} appointments available right now. Here are our current openings: ${slotList}. Would any of these work, or should I send you the options to review?`;
                     transcript.push(`Customer: ${rawSpeech}`, `AI: ${noAltSay}`);
                     await sessionDoc.ref.update({ pendingSlot: admin.firestore.FieldValue.delete(), transcript });
@@ -3925,7 +3928,7 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
                 }
                 res.set("Content-Type", "text/xml"); res.status(200).send(twiml); return;
             } else if (isDeny) {
-                const slotList = slots.map((s: any, i: number) => `Option ${i+1}, ${s.spoken}`).join(". ");
+                const slotList = slots.map((s: any, i: number) => `Option ${i + 1}, ${s.spoken}`).join(". ");
                 const denySay = `No problem! Let me re-read the options. ${slotList}. Which one works best, or would you prefer a different day?`;
                 const transcript = session.transcript || [];
                 transcript.push(`Customer: ${rawSpeech}`, `AI: ${denySay}`);
@@ -3946,7 +3949,7 @@ export const handleQuoteSchedulingGather = functions.https.onRequest(async (req,
         // ===== TURN 2+: Customer picks from presented slots or switches day =====
         let chosen: any = null;
         const isRejection = /\b(neither|none|not those|nope|no|don't work|doesn't work|won't work|none of)\b/i.test(speech);
-        const dayNames = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"];
+        const dayNames = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
         const mentionedDays = dayNames.filter(d => speech.includes(d));
         const currentDays = slots.map((s: any) => s.dayLabel?.toLowerCase()).filter(Boolean);
 

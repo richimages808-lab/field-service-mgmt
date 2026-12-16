@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -21,6 +21,7 @@ interface QuoteData {
     org_id: string;
     job_id: string;
     customer_id: string;
+    accessToken?: string;
     scopeOfWork: string;
     total: number;
     status: string;
@@ -63,8 +64,12 @@ export const DepositPayment: React.FC = () => {
     const [error, setError] = useState('');
 
     const status = searchParams.get('status'); // 'success' or 'cancelled'
+    const sessionIdParam = searchParams.get('session_id');
     const autoPay = searchParams.get('autoPay') === 'true';
     const [autoPayAttempted, setAutoPayAttempted] = useState(false);
+    const [verifyingPayment, setVerifyingPayment] = useState(false);
+    const [verifiedPaid, setVerifiedPaid] = useState(false);
+    const verifyAttemptedRef = useRef<string | null>(null);
 
     // Load quote + org data
     useEffect(() => {
@@ -120,7 +125,45 @@ export const DepositPayment: React.FC = () => {
         'This deposit is non-refundable if services are cancelled within 24 hours of the scheduled appointment. Deposit amount will be deducted from your final invoice.';
     const isPaidEstimate = quote?.depositCondition === 'paid_estimate';
     const depositLabel = isPaidEstimate ? 'Paid Estimate Fee' : 'Deposit';
-    const isDepositPaid = quote?.agreement?.depositPaid;
+    const isDepositPaid = quote?.agreement?.depositPaid || verifiedPaid;
+
+    const verifyCheckoutSession = useCallback(async (targetSessionId?: string) => {
+        if (!quoteId || isDepositPaid) return;
+        const resolvedSessionId = targetSessionId || sessionIdParam || quote?.agreement?.depositCheckoutSessionId;
+        if (!resolvedSessionId) return;
+
+        setVerifyingPayment(true);
+        setError('');
+        try {
+            const functions = getFunctions();
+            const verifyDepositCheckoutFn = httpsCallable(functions, 'verifyDepositCheckout');
+            const res = await verifyDepositCheckoutFn({ quoteId, sessionId: resolvedSessionId });
+            const resData = res.data as { paid?: boolean; status?: string };
+            if (resData?.paid) {
+                setVerifiedPaid(true);
+            } else if (status === 'success') {
+                setError(`Payment confirmation is still pending (Stripe status: ${resData?.status || 'unpaid'}). Please click below to re-check or retry.`);
+            }
+        } catch (err: any) {
+            console.error('Error verifying deposit checkout:', err);
+            if (status === 'success') {
+                setError(err?.message || 'Could not confirm payment status with Stripe. Please click Retry Check.');
+            }
+        } finally {
+            setVerifyingPayment(false);
+        }
+    }, [quoteId, isDepositPaid, sessionIdParam, quote?.agreement?.depositCheckoutSessionId, status]);
+
+    // Verify completed Stripe checkout session when returning with ?status=success or on load with an existing checkout session
+    useEffect(() => {
+        if (!quoteId || isDepositPaid || status === 'cancelled') return;
+        const candidateSessionId = sessionIdParam || quote?.agreement?.depositCheckoutSessionId;
+        if (!candidateSessionId) return;
+        if (verifyAttemptedRef.current === candidateSessionId) return;
+
+        verifyAttemptedRef.current = candidateSessionId;
+        verifyCheckoutSession(candidateSessionId);
+    }, [quoteId, isDepositPaid, status, sessionIdParam, quote?.agreement?.depositCheckoutSessionId, verifyCheckoutSession]);
 
     const rawDepositAmount = quote?.agreement?.depositAmount || 0;
     const effectiveDepositAmount = isPaidEstimate
@@ -168,18 +211,21 @@ export const DepositPayment: React.FC = () => {
 
     // Auto-trigger payment checkout redirect if coming from quote approval
     useEffect(() => {
-        if (autoPay && quote && !loading && !paying && !isDepositPaid && !error && !autoPayAttempted) {
+        const hasPendingReturnCheck = status === 'success' || verifyingPayment || !!sessionIdParam;
+        if (autoPay && quote && !loading && !paying && !hasPendingReturnCheck && !isDepositPaid && !error && !autoPayAttempted) {
             setAutoPayAttempted(true);
             handlePay();
         }
-    }, [autoPay, quote, loading, paying, isDepositPaid, error, autoPayAttempted, handlePay]);
+    }, [autoPay, quote, loading, paying, verifyingPayment, sessionIdParam, status, isDepositPaid, error, autoPayAttempted, handlePay]);
 
-    if (loading) {
+    if (loading || (status === 'success' && verifyingPayment && !isDepositPaid)) {
         return (
             <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50 flex items-center justify-center">
                 <div className="text-center">
                     <Loader2 className="w-10 h-10 text-blue-600 animate-spin mx-auto mb-4" />
-                    <p className="text-gray-500">Loading payment details...</p>
+                    <p className="text-gray-500">
+                        {verifyingPayment ? 'Confirming your payment with Stripe...' : 'Loading payment details...'}
+                    </p>
                 </div>
             </div>
         );
@@ -197,8 +243,9 @@ export const DepositPayment: React.FC = () => {
         );
     }
 
-    // Success state (from Stripe redirect OR real-time update)
-    if (status === 'success' || isDepositPaid) {
+    // Confirmed paid state (verified with Stripe or reflected in Firestore)
+    if (isDepositPaid) {
+        const returnToQuoteHref = quote?.accessToken ? `/t/${quote.accessToken}` : `/quote/${quoteId}?mode=customer`;
         return (
             <div className="min-h-screen bg-gradient-to-br from-green-50 to-emerald-50 flex items-center justify-center p-4">
                 <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-8 text-center">
@@ -225,9 +272,18 @@ export const DepositPayment: React.FC = () => {
                             <span className="font-medium">${Math.max(0, (quote?.total || 0) - effectiveDepositAmount).toFixed(2)}</span>
                         </div>
                     </div>
-                    <p className="text-xs text-gray-400 mt-6">
-                        A confirmation has been sent to your contact information on file. You can close this page.
-                    </p>
+                    <div className="mt-6 space-y-3">
+                        <a
+                            href={returnToQuoteHref}
+                            className="inline-flex items-center justify-center gap-2 w-full py-3 px-4 rounded-xl font-semibold text-white hover:opacity-90 transition"
+                            style={{ backgroundColor: primaryColor }}
+                        >
+                            Return to Quote
+                        </a>
+                        <p className="text-xs text-gray-400">
+                            A confirmation has been recorded on your quote. You can close this page or return to your quote above.
+                        </p>
+                    </div>
                 </div>
             </div>
         );
@@ -330,11 +386,16 @@ export const DepositPayment: React.FC = () => {
                         {/* Pay Button */}
                         <button
                             onClick={handlePay}
-                            disabled={paying}
+                            disabled={paying || verifyingPayment}
                             className="w-full py-4 text-white rounded-xl font-semibold text-lg flex items-center justify-center gap-2 hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed shadow-lg"
                             style={{ backgroundColor: primaryColor }}
                         >
-                            {paying ? (
+                            {verifyingPayment ? (
+                                <>
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                    Confirming payment...
+                                </>
+                            ) : paying ? (
                                 <>
                                     <Loader2 className="w-5 h-5 animate-spin" />
                                     Redirecting to secure checkout...
@@ -346,6 +407,19 @@ export const DepositPayment: React.FC = () => {
                                 </>
                             )}
                         </button>
+
+                        {quote?.agreement?.depositCheckoutSessionId && !isDepositPaid && (
+                            <div className="mt-3 text-center">
+                                <button
+                                    type="button"
+                                    disabled={verifyingPayment}
+                                    onClick={() => verifyCheckoutSession(quote.agreement.depositCheckoutSessionId)}
+                                    className="text-xs font-medium text-blue-600 hover:underline disabled:opacity-50"
+                                >
+                                    {verifyingPayment ? 'Checking Stripe payment status...' : 'Already completed checkout? Re-check payment status'}
+                                </button>
+                            </div>
+                        )}
 
                         {/* Security notice */}
                         <div className="flex items-center justify-center gap-2 mt-4 text-xs text-gray-400">

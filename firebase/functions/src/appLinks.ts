@@ -6,15 +6,16 @@ import * as admin from "firebase-admin";
 import { createAccessToken } from "./accessTokens";
 
 const PROD_BASE_URL = "https://dispatch-box.com";
+const SANDBOX_DEFAULT_URL = "https://dispatch-box-sb.web.app";
 
-/** Sandbox project → sandbox site; otherwise production (or APP_BASE_URL env). */
+/** Sandbox project → SANDBOX_APP_URL or sandbox site; otherwise production (or APP_BASE_URL env). */
 export function getCustomerBaseUrl(): string {
     const projectId = process.env.GCLOUD_PROJECT ||
         (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : "");
     if (projectId === "dispatch-box-sb" || (projectId && projectId.includes("-sb"))) {
-        return "https://dispatch-box-sb.web.app";
+        return (process.env.SANDBOX_APP_URL || SANDBOX_DEFAULT_URL).replace(/\/+$/, "");
     }
-    return process.env.APP_BASE_URL || PROD_BASE_URL;
+    return (process.env.APP_BASE_URL || PROD_BASE_URL).replace(/\/+$/, "");
 }
 
 export const getAppBaseUrl = getCustomerBaseUrl;

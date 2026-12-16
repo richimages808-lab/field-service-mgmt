@@ -2291,3 +2291,115 @@ export const submitPortalScheduledBooking = functions.https.onCall(async (data) 
         throw new functions.https.HttpsError('internal', `Scheduling failed: ${error.message}`);
     }
 });
+
+/**
+ * Ensures an authenticated customer portal user (via Email Link or Password sign-up)
+ * has a matching `users/{uid}` and `customers` record scoped strictly to `role: 'customer'`.
+ */
+export const ensureCustomerPortalSession = functions.https.onCall(async (data, context) => {
+    if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
+    }
+
+    const uid = context.auth.uid;
+    const rawEmail = context.auth.token?.email || '';
+    const emailLower = rawEmail.trim().toLowerCase();
+    const displayName = (data?.name || context.auth.token?.name || emailLower.split('@')[0] || 'Customer').trim();
+
+    const userRef = db.collection('users').doc(uid);
+    const existingUser = await userRef.get();
+    if (existingUser.exists) {
+        const uData = existingUser.data() || {};
+        if (
+            uData.role === 'customer' &&
+            uData.org_id &&
+            uData.customer_id &&
+            context.auth.token?.customer_id !== uData.customer_id
+        ) {
+            await admin.auth().setCustomUserClaims(uid, {
+                role: 'customer',
+                org_id: uData.org_id,
+                customer_id: uData.customer_id,
+            });
+        }
+        return {
+            linked: true,
+            role: uData.role || 'customer',
+            orgId: uData.org_id || null,
+            customerId: uData.customer_id || null,
+        };
+    }
+
+    // Resolve organization from orgId or slug
+    let resolvedOrgId: string | null = typeof data?.orgId === 'string' && data.orgId.trim() ? data.orgId.trim() : null;
+    const slug = typeof data?.slug === 'string' ? data.slug.trim() : '';
+
+    if (!resolvedOrgId && slug) {
+        let orgSnap = await db.collection('organizations').where('slug', '==', slug).limit(1).get();
+        if (orgSnap.empty) {
+            orgSnap = await db.collection('organizations').where('portalConfig.slug', '==', slug).limit(1).get();
+        }
+        if (!orgSnap.empty) {
+            resolvedOrgId = orgSnap.docs[0].id;
+        }
+    }
+
+    if (!resolvedOrgId) {
+        throw new functions.https.HttpsError('invalid-argument', 'Organization could not be determined for this portal.');
+    }
+
+    // Match existing customer record in this org by email, or create a new customer record
+    let customerId: string | null = null;
+    if (emailLower) {
+        const candidates = rawEmail && rawEmail !== emailLower ? [emailLower, rawEmail] : [emailLower];
+        for (const candidateEmail of candidates) {
+            const custSnap = await db
+                .collection('customers')
+                .where('org_id', '==', resolvedOrgId)
+                .where('email', '==', candidateEmail)
+                .limit(1)
+                .get();
+            if (!custSnap.empty) {
+                customerId = custSnap.docs[0].id;
+                break;
+            }
+        }
+    }
+
+    if (!customerId) {
+        const newCustRef = db.collection('customers').doc();
+        await newCustRef.set({
+            org_id: resolvedOrgId,
+            name: displayName,
+            email: emailLower || rawEmail,
+            phone: '',
+            source: 'customer_portal',
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        customerId = newCustRef.id;
+    }
+
+    await userRef.set({
+        email: emailLower || rawEmail,
+        name: displayName,
+        role: 'customer',
+        org_id: resolvedOrgId,
+        customer_id: customerId,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    await admin.auth().setCustomUserClaims(uid, {
+        role: 'customer',
+        org_id: resolvedOrgId,
+        customer_id: customerId,
+    });
+
+    return {
+        linked: true,
+        role: 'customer',
+        orgId: resolvedOrgId,
+        customerId,
+    };
+});

@@ -5,6 +5,7 @@ import { collection, query, where, getDocs } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import toast from 'react-hot-toast';
+import { resolveCustomDomainTenant } from '../../lib/customDomainHelper';
 import { Mail, Phone, Clock, CreditCard, ChevronRight, CheckCircle2, Star, ChevronDown, Globe, Facebook, Instagram, MapPin, Award, ArrowRight, Send, Shield, Zap, Calendar, AlertTriangle, DollarSign, Search, ClipboardList, Camera, X, Upload, ImageIcon } from 'lucide-react';
 
 /* ═══════════════════════════════════════════════════
@@ -195,7 +196,10 @@ const US_STATES = [
     { code: 'VI', name: 'US Virgin Islands' }
 ];
 
-export const PublicPortalLayout: React.FC = () => {
+export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId?: string }> = ({
+    overrideSlug,
+    overrideOrgId,
+}) => {
     const { portalSlug } = useParams<{ portalSlug: string }>();
     const [searchParams] = useSearchParams();
     const invoiceId = searchParams.get('invoice');
@@ -287,31 +291,63 @@ export const PublicPortalLayout: React.FC = () => {
 
     useEffect(() => {
         const fetchOrg = async () => {
-            if (!portalSlug) return;
             try {
-                // Try unified slug first, then fall back to portalConfig.slug
-                let querySnapshot = await getDocs(
-                    query(collection(db, 'organizations'), where('slug', '==', portalSlug))
-                );
+                let effectiveSlug = portalSlug || overrideSlug || '';
+                let customTenantFallback: Awaited<ReturnType<typeof resolveCustomDomainTenant>> = null;
 
-                if (querySnapshot.empty) {
-                    querySnapshot = await getDocs(
-                        query(collection(db, 'organizations'),
-                            where('portalConfig.isActive', '==', true),
-                            where('portalConfig.slug', '==', portalSlug)
-                        )
-                    );
+                if (!effectiveSlug) {
+                    customTenantFallback = await resolveCustomDomainTenant(db);
+                    effectiveSlug = customTenantFallback?.slug || '';
                 }
 
-                if (querySnapshot.empty) {
+                if (!effectiveSlug && !customTenantFallback && !overrideOrgId) {
+                    setNotFound(true);
+                    return;
+                }
+
+                let loadedData: any = null;
+
+                if (effectiveSlug) {
+                    // Try unified slug first, then fall back to portalConfig.slug
+                    let querySnapshot = await getDocs(
+                        query(collection(db, 'organizations'), where('slug', '==', effectiveSlug))
+                    );
+
+                    if (querySnapshot.empty) {
+                        querySnapshot = await getDocs(
+                            query(
+                                collection(db, 'organizations'),
+                                where('portalConfig.isActive', '==', true),
+                                where('portalConfig.slug', '==', effectiveSlug)
+                            )
+                        );
+                    }
+
+                    if (!querySnapshot.empty) {
+                        const docSnap = querySnapshot.docs[0];
+                        loadedData = { id: docSnap.id, ...docSnap.data() };
+                    }
+                }
+
+                if (!loadedData && customTenantFallback) {
+                    loadedData = {
+                        id: customTenantFallback.orgId,
+                        slug: customTenantFallback.slug,
+                        name: customTenantFallback.name,
+                        branding: customTenantFallback.branding || {},
+                        portalConfig: customTenantFallback.portalConfig || { isActive: true, slug: customTenantFallback.slug },
+                    };
+                }
+
+                if (!loadedData) {
                     setNotFound(true);
                 } else {
-                    const data = querySnapshot.docs[0].data();
-                    setOrgData(data);
-                    const orgState = data?.businessDetails?.state || 
-                                     data?.address?.state || 
-                                     data?.serviceLocations?.[0]?.state || 
-                                     (portalSlug?.toLowerCase().includes('island-flow') ? 'HI' : '');
+                    setOrgData(loadedData);
+                    const orgState =
+                        loadedData?.businessDetails?.state ||
+                        loadedData?.address?.state ||
+                        loadedData?.serviceLocations?.[0]?.state ||
+                        (effectiveSlug?.toLowerCase().includes('island-flow') ? 'HI' : '');
                     if (orgState) {
                         setBookingForm(prev => {
                             if (!prev.state) {
@@ -337,8 +373,8 @@ export const PublicPortalLayout: React.FC = () => {
                 setLoading(false);
             }
         };
-        fetchOrg();
-    }, [portalSlug]);
+        void fetchOrg();
+    }, [portalSlug, overrideSlug, overrideOrgId]);
 
     const scrollToForm = () => {
         formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -634,10 +670,9 @@ export const PublicPortalLayout: React.FC = () => {
                 <div className="flex items-center gap-1 mb-2">
                     {['info', 'date', 'prereqs', 'confirm'].map((step, i) => (
                         <React.Fragment key={step}>
-                            <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-all ${
-                                scheduleStep === step ? 'text-white shadow-md' : 
-                                ['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) > i ? 'text-white opacity-70' : 'bg-gray-200 text-gray-500'
-                            }`} style={['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) >= i ? { backgroundColor: themeColor } : undefined}>
+                            <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-all ${scheduleStep === step ? 'text-white shadow-md' :
+                                    ['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) > i ? 'text-white opacity-70' : 'bg-gray-200 text-gray-500'
+                                }`} style={['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) >= i ? { backgroundColor: themeColor } : undefined}>
                                 {['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) > i ? '✓' : i + 1}
                             </div>
                             {i < 3 && <div className={`flex-1 h-0.5 ${['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) > i ? '' : 'bg-gray-200'}`} style={['info', 'date', 'prereqs', 'confirm'].indexOf(scheduleStep) > i ? { backgroundColor: themeColor } : undefined} />}
@@ -756,13 +791,12 @@ export const PublicPortalLayout: React.FC = () => {
                                 {availabilitySlots.map(slot => (
                                     <button key={slot.id} disabled={!slot.available}
                                         onClick={() => setSelectedSlot(slot.id)}
-                                        className={`w-full flex items-center justify-between p-3 rounded-lg border-2 text-left text-sm transition-all ${
-                                            selectedSlot === slot.id
+                                        className={`w-full flex items-center justify-between p-3 rounded-lg border-2 text-left text-sm transition-all ${selectedSlot === slot.id
                                                 ? 'border-current shadow-md'
                                                 : slot.available
                                                     ? 'border-gray-200 hover:border-gray-300'
                                                     : 'border-gray-100 bg-gray-50 opacity-60 cursor-not-allowed'
-                                        }`}
+                                            }`}
                                         style={selectedSlot === slot.id ? { borderColor: themeColor, backgroundColor: `${themeColor}08` } : undefined}>
                                         <div className="flex items-center gap-2">
                                             <Clock className="w-4 h-4 text-gray-400" />

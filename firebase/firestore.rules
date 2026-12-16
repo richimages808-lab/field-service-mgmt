@@ -19,8 +19,14 @@ service cloud.firestore {
     }
     
     function getCustomerId() {
-      // For customer portal users
-      return request.auth.token.customer_id;
+      // For customer portal users: check custom claim first, then fall back to users/{uid}
+      return request.auth != null ? (
+        request.auth.token.customer_id != null && request.auth.token.customer_id != '' ? string(request.auth.token.customer_id) : (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('customer_id', '') != '' ?
+            string(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('customer_id', '')) : null
+        )
+      ) : null;
     }
     
     function getUserProfile() {
@@ -52,7 +58,7 @@ service cloud.firestore {
     }
     
     function isCustomer() {
-      return getRole() == 'customer' || getUserRole() == 'customer';
+      return isSignedIn() && (getRole() == 'customer' || getUserRole() == 'customer');
     }
 
     function isOwner() {
@@ -249,7 +255,7 @@ service cloud.firestore {
       // Staff can read customers in their org
       // Customers can read their own record
       allow read: if (isSignedIn() && isStaff() && docBelongsToUserOrg()) ||
-                     (isCustomer() && getCustomerId() == customerId);
+                     (isCustomer() && getCustomerId() != null && getCustomerId() == customerId);
       
       // Staff can create customers in their org
       allow create: if isSignedIn() && isStaff() && newDocHasUserOrg() && hasPermission('canAddCustomers');
@@ -257,7 +263,7 @@ service cloud.firestore {
       // Staff can update customers in their org
       // Customers can update their own preferences (limited fields)
       allow update: if (isSignedIn() && isStaff() && docBelongsToUserOrg()) ||
-                      (isCustomer() && getCustomerId() == customerId);
+                      (isCustomer() && getCustomerId() != null && getCustomerId() == customerId);
       
       // Only admins can delete customers (GDPR deletion goes through backend)
       allow delete: if isSignedIn() && isAdmin() && docBelongsToUserOrg();
@@ -394,7 +400,9 @@ service cloud.firestore {
       // Customers can create inbound messages only
       allow create: if (isSignedIn() && isStaff() && newDocHasUserOrg()) ||
                        (isCustomer() && 
+                        getCustomerId() != null &&
                         request.resource.data.customer_id == getCustomerId() &&
+                        belongsToOrg(request.resource.data.org_id) &&
                         request.resource.data.direction == 'inbound');
       
       // Staff can update communications (mark as read, etc.)
@@ -978,6 +986,26 @@ service cloud.firestore {
     match /platform/{docId} {
       allow read: if true;
       allow write: if isSiteAdmin();
+    }
+
+    // =============================================================================
+    // CUSTOM DOMAIN ROUTING & VERIFICATION LOOKUPS
+    // =============================================================================
+    match /custom_domain_hosts/{hostname} {
+      // Unauthenticated visitors landing on a customer's custom domain resolve
+      // their tenant portal slug and non-sensitive branding from this doc.
+      // Writes are strictly server-only via Admin SDK in Cloud Functions.
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /org_custom_domains/{orgId} {
+      allow read: if isSignedIn() && (
+        belongsToOrg(orgId) ||
+        belongsToOrg(resource.data.orgId) ||
+        isSiteAdmin()
+      );
+      allow write: if false;
     }
   }
 }

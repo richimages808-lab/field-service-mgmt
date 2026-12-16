@@ -7,6 +7,8 @@ import { CustomerPortalLogin } from '../../pages/portal/CustomerPortalLogin';
 import { useAuth } from '../../auth/AuthProvider';
 import { SectionEditor } from './SectionEditor';
 import { SettingsSectionAccordion, SettingsSelectRow } from './SettingsDropdownUI';
+import { CustomDomainConnectPanel } from './CustomDomainConnectPanel';
+import { buildFallbackDispatchBoxPortalUrl, buildPortalUrlFromOrg, extractCustomDomainString } from '../../lib/customDomainHelper';
 import { v4 as uuidv4 } from 'uuid';
 import toast from 'react-hot-toast';
 
@@ -303,16 +305,37 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                         .replace(/^-|-$/g, '');
 
                     const liveEmailPrefix = settings.emailPrefix || liveSlug;
-                    const portalUrl = organization?.customDomain
-                        ? `https://${organization.customDomain}`
-                        : `${window.location.origin}/portal/login${liveSlug ? `?org=${liveSlug}` : ''}`;
+                    const configuredDomain = extractCustomDomainString(organization?.customDomain);
+                    const domainConfig = organization?.customDomainConfig;
+                    const isDomainActive = Boolean(
+                        configuredDomain && domainConfig?.websiteVerified === true && domainConfig?.paused !== true
+                    );
+                    const portalUrl = buildPortalUrlFromOrg(
+                        {
+                            customDomain: organization?.customDomain,
+                            customDomainConfig: domainConfig,
+                            slug: organization?.slug || liveSlug,
+                            name: settings.name || organization?.name,
+                        },
+                        window.location.origin
+                    );
+                    const fallbackPortalUrl = buildFallbackDispatchBoxPortalUrl(
+                        { slug: organization?.slug || liveSlug, name: settings.name || organization?.name },
+                        window.location.origin
+                    );
                     const serviceEmail = liveEmailPrefix ? `${liveEmailPrefix}@dispatch-box.com` : '';
 
                     return (
                         <SettingsSectionAccordion
                             title="1. Share Portal & Service Links"
                             subtitle="Copy customer login URL and service email for your site or business cards"
-                            summary={liveSlug ? `/portal/login?org=${liveSlug}` : 'Portal Link'}
+                            summary={
+                                isDomainActive && configuredDomain
+                                    ? configuredDomain
+                                    : liveSlug
+                                    ? `/portal/login?org=${liveSlug}`
+                                    : 'Portal Link'
+                            }
                             icon={<Share2 className="w-5 h-5" />}
                             iconBgClassName="bg-indigo-100 text-indigo-600"
                             defaultOpen={true}
@@ -323,6 +346,22 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                                 icon={<Globe className="w-4 h-4" />}
                                 isLink
                             />
+                            {configuredDomain && domainConfig?.paused === true && (
+                                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                    Custom domain (<strong>{configuredDomain}</strong>) is <strong>paused</strong>. All customer links and emails have reverted safely to DispatchBox defaults until you resume below.
+                                </div>
+                            )}
+                            {configuredDomain && domainConfig?.paused !== true && domainConfig?.websiteVerified !== true && (
+                                <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                                    <strong>{configuredDomain}</strong> is still waiting for DNS/SSL verification, so DispatchBox keeps your live Customer Portal URL on its default working address until verification finishes.
+                                </div>
+                            )}
+                            {isDomainActive && (
+                                <p className="text-[11px] text-slate-500">
+                                    Always-working backup URL:{' '}
+                                    <span className="font-mono text-slate-700">{fallbackPortalUrl}</span> (pause or revert anytime in the Custom Domain panel below).
+                                </p>
+                            )}
                             {serviceEmail && (
                                 <CopyableField
                                     label="Service Email"
@@ -336,6 +375,13 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                         </SettingsSectionAccordion>
                     );
                 })()}
+
+                <CustomDomainConnectPanel
+                    orgId={orgId}
+                    orgName={settings.name || organization?.name}
+                    emailPrefix={settings.emailPrefix || organization?.inboundEmail?.prefix}
+                    defaultOpen={Boolean(extractCustomDomainString(organization?.customDomain))}
+                />
 
                 {/* 1. Imagery */}
                 <SettingsSectionAccordion
@@ -486,12 +532,12 @@ export const WebsiteBuilder: React.FC<WebsiteBuilderProps> = ({ settings, onChan
                     />
 
                     <div>
-                        <label className="block text-xs font-semibold text-gray-700 mb-1">Button Text</label>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Sign-In Button Label</label>
                         <input
                             type="text"
                             value={settings.buttonText || ''}
                             onChange={(e) => onChange('buttonText', e.target.value)}
-                            placeholder="Send Magic Link"
+                            placeholder="Email Me a Sign-In Link"
                             className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm"
                         />
                     </div>

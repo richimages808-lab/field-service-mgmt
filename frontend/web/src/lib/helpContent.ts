@@ -852,7 +852,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 title: 'Dispatch Quote via Multi-Channel Delivery Modal',
                 description: 'From any saved quote, click "Send Quote to Customer" or "Resend / Delivery Options" in the Quote Delivery & Customer Dispatch banner. Choose any combination of Email, SMS Text, or AI Voice Call, and click "Send Quote to Customer".',
                 screenshotUrl: '/help-screenshots/invoicing/quote-detail.png',
-                tip: 'In the Sandbox environment, quote notification links automatically resolve against https://dispatch-box-sb.web.app with live cross-environment token fallback.'
+                tip: 'In the Sandbox environment, quote notification links resolve against https://sb.dispatch-box.com (or https://dispatch-box-sb.web.app) with live cross-environment token fallback.'
             },
             {
                 stepNumber: 2,
@@ -1047,9 +1047,9 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 1,
                 title: 'Open the Onboarding Setup Checklist from Anywhere',
-                description: 'Access the comprehensive setup checklist at any time by clicking the "Setup Checklist" pill button in the top navigation bar, choosing "Setup Checklist" from the profile dropdown menu, clicking "Open Checklist" from the dashboard progress card, or navigating to Organization Settings > Setup Checklist. The modal overlay allows you to view and configure missing requirements without leaving your active job or quote screen.',
+                description: 'Admins, Dispatchers, and Solo Operators can access the setup checklist at any time by clicking the "Setup Checklist" pill button in the top navigation bar, choosing "Setup Checklist" from the profile dropdown menu, clicking "Open Checklist" from the dashboard progress card, or navigating to Organization Settings > Setup Checklist. Corporate employee technicians do not see the Setup Checklist or Organization Settings.',
                 screenshotUrl: '/help-screenshots/getting-started/dashboard-overview.png',
-                tip: 'The checklist displays live completion status and badges for all 10 core configuration areas so you always know what remains to be set up.'
+                tip: 'The checklist displays live completion status and badges for all 10 core configuration areas so owners and dispatchers always know what remains to be set up.'
             },
             {
                 stepNumber: 2,
@@ -1499,10 +1499,10 @@ export const HELP_ARTICLES: HelpArticle[] = [
             },
             {
                 stepNumber: 3,
-                title: 'Deposit Safeguards Enforced on Calendar & Jobs List',
-                description: 'If a quote requires an upfront deposit that is still unpaid, the job is highlighted with a prominent "Deposit Due" badge on the Calendar Board and Jobs List. Dispatchers receive a confirmation warning before scheduling unfunded work.',
+                title: 'Deposit Safeguards & Instant Stripe Payment Verification',
+                description: 'If a quote requires an upfront deposit that is still unpaid, the job is highlighted with a prominent "Deposit Due" badge on the Calendar Board and Jobs List, and technicians see "Deposit Payment Required" on the quote. Upon returning from Stripe Checkout (or opening a quote with a pending checkout session), DispatchBox automatically verifies the session directly with Stripe and records "Deposit Paid" on both the quote and linked job.',
                 screenshotUrl: '/help-screenshots/invoicing/deposit-safeguard.png',
-                tip: 'Once the customer pays the deposit via Stripe, the badge automatically turns into a green "Deposit Paid" indicator.'
+                tip: 'Once the customer pays the deposit via Stripe, the quote banner turns green ("Deposit Paid"), the Activity History logs the payment, the linked job updates automatically, and you can also click "Re-check payment status" on the payment page anytime.'
             },
             {
                 stepNumber: 4,
@@ -1511,7 +1511,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 screenshotUrl: '/help-screenshots/invoicing/quote-review-alert.png'
             }
         ],
-        lastUpdated: '2026-08-31',
+        lastUpdated: '2026-12-16',
         keywords: ['quote approval', 'deposit', 'auto scheduling', 'calendar', 'tech matching', 'change request', 'needs review', 'quote terms', 'overrun protection']
     },
     {
@@ -6422,7 +6422,7 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
             {
                 stepNumber: 1,
                 title: 'Select Your Quotes Automation Level',
-                description: 'Open Settings → Workflow & Automation ("4. Automation Levels by Area" dropdown) or Communications Hub → Overview to pick Quotes Automation: Fully Manual (team writes every quote), Partially Automated (AI builds Draft quotes held as "Under Technician Review" until approved and sent, showing only a high-level scope summary to customers), or Fully Automated (in-scope quotes mark Sent and go straight to customers).',
+                description: 'Open Settings → Workflow & Automation ("4. Automation Levels by Area" dropdown) or Communications Hub → Overview to pick Quotes Automation: Fully Manual (team writes every quote), Partially Automated (AI builds Draft quotes held as "Under Technician Review" until approved and sent — surfaced with a "Quote Draft Ready" badge in Pending Job Requests on your Dashboard / Job Requests queue and in Quotes Pending Tech Review on the Dispatcher Dashboard, showing only a high-level scope summary to customers), or Fully Automated (in-scope quotes mark Sent and go straight to customers).',
                 screenshotUrl: '/help-screenshots/invoicing/quotes-list.png',
                 tip: 'Out-of-scope requests are always held for dispatcher review even when Quotes Automation is Fully Automated.'
             },
@@ -6440,7 +6440,7 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
                 tip: 'All automation dropdowns stay live-synced across Workflow & Automation, Scheduling Rules, Follow-up Engine, and Communications Hub.'
             }
         ],
-        lastUpdated: '2026-12-08',
+        lastUpdated: '2026-12-16',
         keywords: ['quote review', 'under technician review', 'dispatcher review', 'full automation', 'partially automated', 'fully manual', 'scheduling automation', 'jobs automation', 'follow-ups', 'quotes automation', 'auto-quote', 'draft quote']
     },
     {
@@ -6532,6 +6532,124 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
         ],
         lastUpdated: '2026-12-08',
         keywords: ['legal', 'terms', 'conditions', 'france', 'country', 'international', 'jurisdiction', 'custom country', 'caveats', 'multi-region', 'query implications', 'legal review', 'disclaimer', 'export word', 'export pdf', 'docx', 'version history', 'generate legal terms']
+    },
+    {
+        id: 'custom-domain-and-branded-email',
+        title: 'How to Connect Your Own Website Domain & Branded Email',
+        category: 'addons',
+        content: 'Follow this step-by-step guide to host your customer portal at your own web address (like portal.yourcompany.com) and send quotes/invoices from your domain without changing your main website or breaking Gmail/Microsoft 365.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Enter Your Portal Web Address & Branded Email',
+                description: 'Go to Settings → Branding & Website (or Settings → Email Settings) and expand "Custom Website Domain & Branded Email". In field 1, enter a sub-address such as portal.yourcompany.com or book.yourcompany.com (leaving www.yourcompany.com untouched). In field 2, enter the address customers should see on quotes/invoices, such as service@yourcompany.com.',
+                screenshotUrl: '/help-screenshots/account/custom-domain-setup.png',
+                tip: 'Leave option 3 on "Keep My Existing Gmail / Outlook / Microsoft 365 Inbox + Send Branded Quotes" so none of your current inbox email settings change.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Generate Your Copy-Paste DNS Checklist',
+                description: 'Click "Step 2: Generate My DNS Setup Instructions". DispatchBox creates three clear groups of records for you: Part A (1 CNAME to point your portal link), Part B (1 TXT record to prove ownership), and Part C (3 email CNAME records so @yourcompany.com quotes never go to spam).',
+                screenshotUrl: '/help-screenshots/account/custom-domain-setup.png'
+            },
+            {
+                stepNumber: 3,
+                title: 'Apply Your DNS Records (Auto-Apply, 1-Click Import, Host Login, or Manual)',
+                description: 'Under Step 3 in the Custom Domain panel, choose any of four methods: (1) Auto-Apply (Token) for Cloudflare using a one-time single-domain DNS:Edit token (sets Proxy OFF automatically and never stores your token), (2) 1-Click Import File (.txt) to upload all rows at once via Cloudflare DNS Import, Route 53, or DigitalOcean, (3) Host Login (Domain Connect OAuth) where enabled by your registrar, or (4) Manual Copy-Paste into GoDaddy, Namecheap, Wix, or Squarespace using only the left Short Host box.',
+                screenshotUrl: '/help-screenshots/account/addons-page.png',
+                tip: 'Never duplicate your domain name (for example portal.acmehvac.com.acmehvac.com) when copying manually, and in Cloudflare ensure CNAME Proxy status stays "DNS only" (gray cloud).'
+            },
+            {
+                stepNumber: 4,
+                title: 'Wait 5–30 Minutes, Click "Step 4: Verify DNS Now", and Link Your Website',
+                description: 'After saving or auto-applying your DNS rows, wait 5–30 minutes for DNS updates to spread, then click "Verify DNS Now" until all three status indicators turn green. Copy your https://portal.yourcompany.com link and add a "Customer Portal" or "Book Service" button to your main website menu.',
+                screenshotUrl: '/help-screenshots/account/custom-domain-setup.png'
+            },
+            {
+                stepNumber: 5,
+                title: 'Pause, Revert to Default, or Disconnect Anytime',
+                description: 'Until DNS verifies, Share Portal & Service Links safely keeps your working default DispatchBox URL active. If a custom domain ever has DNS or SSL trouble later, click "Pause & Revert to DispatchBox" at the top of the panel to fall back immediately without losing your records, or click "Disconnect & Remove" (with optional Cloudflare DNS cleanup) to undo completely.',
+                screenshotUrl: '/help-screenshots/account/custom-domain-setup.png'
+            }
+        ],
+        lastUpdated: '2026-12-15',
+        keywords: ['custom domain', 'website', 'cname', 'cloudflare', 'godaddy', 'namecheap', 'wix', 'squarespace', 'branded email', 'dkim', 'sendgrid', 'portal url', 'gmail', 'microsoft 365', 'mx records', 'dns', 'short host', 'zone file', 'domain connect', 'api token', 'pause', 'revert', 'rollback', 'disconnect']
+    },
+    {
+        id: 'solo-technician-profile-layout',
+        title: 'Solo Operator Profile & Account Menu',
+        category: 'account',
+        content: 'Solo operators share the exact same 8-tab technician profile and top-right navigation menu as corporate/dispatcher accounts, with team-only and employer payroll settings visibly greyed out.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Open Your Profile or Company Settings From the Top-Right Menu',
+                description: 'Click your user badge in the top-right bar to open Your Profile, Setup Checklist, Organization Settings, and Add-ons & Services—matching the full dispatcher menu layout. (Corporate employee technicians see only Your Profile and Sign out.)',
+                screenshotUrl: '/help-screenshots/account/profile.png'
+            },
+            {
+                stepNumber: 2,
+                title: 'Synced Business Settings & Greyed Team Controls',
+                description: 'All 8 tabs (Personal, Scheduling, Tools, Certifications, Payments, Rate Card, Communications, Service Areas) stay visible in the exact same layout as corporate technician profiles. Shared business details configured in Organization Settings—Phone, Home Address, Trade Specialties, Operating Hours, Base Hourly & Travel Rates (Callout Fee), and Service Areas / Travel Radius—are filled in automatically with direct links to edit them in Organization Settings. Team-only controls (Warehouse tool assignments, Payroll Pay Schedule, Employee Hourly/Overtime wages, Team 1099 W-9, Dispatcher Job Assignments, and Archive Tech) stay visibly greyed out.',
+                screenshotUrl: '/help-screenshots/account/org-settings.png',
+                tip: 'Set your base rates, business phone, headquarters location, and service areas once in Organization Settings—your Solo Profile stays automatically synced.'
+            }
+        ],
+        lastUpdated: '2026-12-15',
+        keywords: ['solo profile', 'technician profile', 'solo operator', 'tools tab', 'payments', 'payroll', 'greyed out', 'rate card', 'organization settings']
+    },
+    {
+        id: 'customer-portal-sign-in-and-guest-booking',
+        title: 'Customer Portal Sign-In, Password Sign-Up & Guest Service Requests',
+        category: 'customers',
+        content: 'Customers can sign into the Customer Portal using an email sign-in link or a password account, or submit a service request right away as a guest without signing in.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Sign In via Email Link, Password, or Create a Portal Account',
+                description: 'On the Customer Portal login page (/portal/login?org=your-company), enter your email address and click "Email Me a Sign-In Link" for passwordless sign-in, or click "Sign in with password or create an account" to sign in, reset a password, or create a brand-new portal account with your email and password.',
+                screenshotUrl: '/help-screenshots/customers/customer-directory.png',
+                tip: 'Requires Email link (passwordless sign-in) enabled under Firebase Authentication → Sign-in method → Email/Password for the one-click email link option; password sign-up/sign-in works anytime.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Submit a Request Without Signing In (Guest Access)',
+                description: 'New or guest visitors do not need an account to request service—click "Submit a Request Without Signing In" on the login card or visit your public portal URL (/p/your-company) directly.',
+                screenshotUrl: '/help-screenshots/account/custom-domain-setup.png'
+            }
+        ],
+        lastUpdated: '2026-12-14',
+        keywords: ['customer portal', 'sign in', 'sign-in link', 'password', 'create account', 'guest', 'submit request without signing in', 'portal login']
+    },
+    {
+        id: 'two-factor-authentication-mfa',
+        title: 'Two-Factor Authentication (2FA / MFA Setup)',
+        category: 'account',
+        content: 'Protect staff, technician, and customer portal accounts with a 6-digit code from an Authenticator App or optional SMS backup every time you sign in.',
+        steps: [
+            {
+                stepNumber: 1,
+                title: 'Open Account Security Settings',
+                description: 'For technicians and dispatchers, open Your Profile from the top-right user menu and scroll to Two-Factor Authentication (2FA) at the bottom of the Personal section. For customers, open Customer Portal Settings and look beneath the Password section.',
+                screenshotUrl: '/help-screenshots/account/profile.png',
+                tip: 'Make sure your email address is verified first—if prompted, click "Send Verification Email" and confirm the link in your inbox before scanning the QR code.'
+            },
+            {
+                stepNumber: 2,
+                title: 'Link an Authenticator App or Optional SMS Backup',
+                description: 'Click "Set Up Authenticator App", scan the local QR code (or copy the manual setup key) with Google Authenticator, Apple Passwords, Authy, or 1Password, enter the 6-digit code shown in your app, and click "Verify & Enable 2FA". Optionally click "Add SMS Backup" to link a mobile phone number.',
+                screenshotUrl: '/help-screenshots/account/mfa-setup.png',
+                tip: 'Authenticator Apps (TOTP) work instantly offline and do not depend on mobile carrier SMS delivery.'
+            },
+            {
+                stepNumber: 3,
+                title: 'Complete Sign-In With Your 6-Digit Code',
+                description: 'On future sign-ins—whether using a password on the staff login page, a password on the Customer Portal, or an email sign-in link—you will see the Two-Factor Authentication prompt asking for your 6-digit code before entering your workspace.',
+                screenshotUrl: '/help-screenshots/account/mfa-challenge.png'
+            }
+        ],
+        lastUpdated: '2026-12-14',
+        keywords: ['2fa', 'mfa', 'two-factor', 'multi-factor', 'authenticator', 'google authenticator', 'totp', 'qr code', 'sms backup', 'security']
     }
 ];
 

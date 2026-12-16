@@ -809,20 +809,26 @@ export function resolveOutboundSmsSender(params: {
 const CANONICAL_PROD_APP_URL = 'https://dispatch-box.com';
 const SANDBOX_APP_URL = 'https://dispatch-box-sb.web.app';
 const PROD_FIREBASE_HOST_RE = /^https:\/\/maintenancemanager-c5533\.(web\.app|firebaseapp\.com)\/?$/i;
+const SANDBOX_FIREBASE_HOST_RE = /^https:\/\/dispatch-box-sb\.(web\.app|firebaseapp\.com)\/?$/i;
 
 /**
  * Resolve customer-facing base URL, normalizing production Firebase Hosting origins
- * (.web.app / .firebaseapp.com) to dispatch-box.com so SMS & email links match our registered brand.
+ * (.web.app / .firebaseapp.com) to dispatch-box.com (and sandbox hosting origins to
+ * SANDBOX_APP_URL when configured) so SMS & email links match a carrier-trusted brand domain.
  */
 export function normalizeCustomerBaseUrl(overrideUrl?: string, isSandbox: boolean = false): string {
+    const sandboxBase = (process.env.SANDBOX_APP_URL || SANDBOX_APP_URL).replace(/\/+$/, '');
     if (overrideUrl && typeof overrideUrl === 'string' && overrideUrl.startsWith('http')) {
         const clean = overrideUrl.replace(/\/+$/, '');
         if (!isSandbox && PROD_FIREBASE_HOST_RE.test(clean)) {
             return CANONICAL_PROD_APP_URL;
         }
+        if (isSandbox && process.env.SANDBOX_APP_URL && SANDBOX_FIREBASE_HOST_RE.test(clean)) {
+            return sandboxBase;
+        }
         return clean;
     }
-    return isSandbox ? SANDBOX_APP_URL : CANONICAL_PROD_APP_URL;
+    return isSandbox ? sandboxBase : CANONICAL_PROD_APP_URL;
 }
 
 /**
@@ -842,7 +848,7 @@ export function buildQuoteSmsBody(params: {
         typeof params.total === 'number' && Number.isFinite(params.total)
             ? ` for $${params.total.toFixed(2)}`
             : '';
-    return `${brand}: Your ${actionLabel}${quoteRef}${amountSuffix} is ready for review! View and approve it here: ${params.quoteUrl}  Reply STOP to opt out.`;
+    return `${brand}: Your ${actionLabel}${quoteRef}${amountSuffix} is ready for review! View and approve it here: ${params.quoteUrl} Reply STOP to opt out.`;
 }
 
 /**

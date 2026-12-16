@@ -20,6 +20,14 @@ export interface Organization {
     trialEndsAt?: Date;
     maxTechs?: number;
     customDomain?: string;
+    customDomainConfig?: {
+        hostname?: string;
+        status?: string;
+        websiteVerified?: boolean;
+        emailVerified?: boolean;
+        paused?: boolean;
+        projectId?: string;
+    };
     inboundEmail?: {
         prefix?: string;
         customDomains?: string[];
@@ -55,6 +63,7 @@ interface AuthContextType {
     organization: Organization | null;
     djangoToken: string | null;
     login: (email: string, pass: string) => Promise<void>;
+    completeFirebaseSession: () => void;
     logout: () => Promise<void>;
     loading: boolean;
     impersonatingOrgId: string | null;
@@ -216,6 +225,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                                             trialEndsAt: orgData.trialEndsAt?.toDate(),
                                             maxTechs: orgData.maxTechs,
                                             customDomain: orgData.customDomain,
+                                            customDomainConfig: orgData.customDomainConfig,
                                             inboundEmail: orgData.inboundEmail,
                                             outboundEmail: orgData.outboundEmail,
                                             communicationServices: orgData.communicationServices,
@@ -310,6 +320,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     };
 
+    const completeFirebaseSession = () => {
+        localStorage.setItem('djangoToken', 'firebase-auth-token');
+        setDjangoToken('firebase-auth-token');
+    };
+
     const logout = async () => {
         localStorage.removeItem('demoEmail'); // Clear demo persistence
         await firebaseSignOut(auth);
@@ -318,7 +333,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     return (
-        <AuthContext.Provider value={{ user, organization, djangoToken, login, logout, loading, impersonatingOrgId, impersonatingOrgName, impersonate, stopImpersonating }}>
+        <AuthContext.Provider value={{ user, organization, djangoToken, login, completeFirebaseSession, logout, loading, impersonatingOrgId, impersonatingOrgName, impersonate, stopImpersonating }}>
             {!loading && children}
         </AuthContext.Provider>
     );

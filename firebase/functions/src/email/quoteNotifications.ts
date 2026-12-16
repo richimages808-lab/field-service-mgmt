@@ -2,6 +2,7 @@ import * as functions from "firebase-functions";
 import * as admin from "firebase-admin";
 import * as sgMail from "@sendgrid/mail";
 import { createAccessToken } from "../accessTokens";
+import { resolveOrgCustomerBaseUrl, resolveOrgFromEmail } from "../customDomainHelper";
 import { autoCreateJobAndQuote } from "../portal";
 import { getFlashModel } from "../ai/aiConfig";
 import { handleQuoteApproved } from "../workflow/quoteApproval";
@@ -43,13 +44,13 @@ const APP_BASE_URL = "https://dispatch-box.com";
  */
 export function getAppBaseUrl(overrideUrl?: string): string {
     const projectId = process.env.GCLOUD_PROJECT ||
-                      (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : "");
+        (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : "");
     const isSandbox = projectId === "dispatch-box-sb" || Boolean(projectId && projectId.includes("-sb"));
     if (overrideUrl && typeof overrideUrl === "string" && overrideUrl.startsWith("http")) {
         return normalizeCustomerBaseUrl(overrideUrl, isSandbox);
     }
     if (isSandbox) {
-        return "https://dispatch-box-sb.web.app";
+        return (process.env.SANDBOX_APP_URL || "https://dispatch-box-sb.web.app").replace(/\/+$/, "");
     }
     return process.env.APP_BASE_URL || APP_BASE_URL;
 }
@@ -204,11 +205,17 @@ async function getOrgBranding(orgId: string) {
         const orgDoc = await db.collection("organizations").doc(orgId).get();
         if (!orgDoc.exists) return null;
         const data = orgDoc.data()!;
-        // Derive the org's primary dispatch-box address from inboundEmail prefix
         const emailPrefix = data.inboundEmail?.prefix || '';
-        const orgFromEmail = emailPrefix
-            ? `${emailPrefix}@dispatch-box.com`
-            : (data.outboundEmail?.fromEmail || FROM_EMAIL);
+        const orgFromEmail = resolveOrgFromEmail({
+            emailPrefix,
+            outboundEmail: data.outboundEmail,
+            customDomainConfig: data.customDomainConfig,
+            customDomain: data.customDomain,
+            defaultFromEmail: FROM_EMAIL,
+        });
+        const projectId =
+            process.env.GCLOUD_PROJECT ||
+            (process.env.FIREBASE_CONFIG ? JSON.parse(process.env.FIREBASE_CONFIG).projectId : "");
         return {
             companyName: data.branding?.companyName || data.name || "DispatchBox",
             primaryColor: data.branding?.primaryColor || "#2563eb",
@@ -219,6 +226,7 @@ async function getOrgBranding(orgId: string) {
             phone: data.phone || data.contactPhone || data.branding?.phone || "",
             address: data.address || data.branding?.address || "",
             website: data.branding?.socialLinks?.website || data.website || "",
+            customerBaseUrl: resolveOrgCustomerBaseUrl(data, getAppBaseUrl(), projectId),
         };
     } catch {
         return null;
@@ -265,23 +273,23 @@ export async function handleQuoteCustomerResponse(params: {
     subject?: string;
 }): Promise<{ success: boolean; intent: string; message: string }> {
     const { quoteId, customerEmailOrPhone, senderName, messageText, channel, orgId, subject } = params;
-    
+
     console.log(`[QuoteCustomerResponse] Handling response for quote ${quoteId} via ${channel} from ${customerEmailOrPhone} (${senderName})`);
-    
+
     const quoteRef = db.collection("quotes").doc(quoteId);
     const quoteSnap = await quoteRef.get();
-    
+
     if (!quoteSnap.exists) {
         console.error(`[QuoteCustomerResponse] Quote ${quoteId} not found`);
         return { success: false, intent: "UNKNOWN", message: "Quote not found" };
     }
-    
+
     const quote = quoteSnap.data()!;
-    
+
     // 1. Classify customer response using Gemini 3.8 Flash
     const { getSyncFlashModel } = require("../ai/aiConfig");
     const model = getSyncFlashModel('gemini-3.8-flash');
-    
+
     const prompt = `You are an AI assistant for a Field Service Management system.
 Analyze the following message from a customer responding to a service quote:
 Message: "${messageText}"
@@ -303,13 +311,13 @@ Respond strictly in JSON format (do not include markdown code block formatting l
 
     let intent = "OTHER_MESSAGE";
     let cleanSummary = messageText;
-    
+
     try {
         const result = await model.generateContent(prompt);
         const text = result.response.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
         const jsonString = text.replace(/```json/g, "").replace(/```/g, "").trim();
         const parsed = JSON.parse(jsonString);
-        
+
         intent = parsed.intent || "OTHER_MESSAGE";
         cleanSummary = parsed.cleanSummary || messageText;
         console.log(`[QuoteCustomerResponse] Classified intent: ${intent}, Summary: "${cleanSummary}"`);
@@ -325,10 +333,10 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             intent = "DECLINE";
         }
     }
-    
+
     const existingNotes = quote.customerNotes || [];
     const timestamp = new Date().toISOString();
-    
+
     // Add communication entry to communications stream (to be shown in timeline)
     try {
         await db.collection("communications").add({
@@ -352,9 +360,9 @@ Respond strictly in JSON format (do not include markdown code block formatting l
     } catch (commsErr) {
         console.error("[QuoteCustomerResponse] Failed to log communication:", commsErr);
     }
-    
+
     let replyMessage = "";
-    
+
     if (intent === "APPROVE") {
         const approveNote = {
             text: cleanSummary,
@@ -369,14 +377,14 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             author: "system" as const,
             type: "status_change" as const,
         };
-        
+
         await quoteRef.update({
             status: "approved",
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
             customerNotes: [...existingNotes, approveNote, statusNote],
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
         });
-        
+
         if (quote.job_id) {
             await db.collection("jobs").doc(quote.job_id).update({
                 status: "pending", // Reset to pending to schedule
@@ -385,9 +393,9 @@ Respond strictly in JSON format (do not include markdown code block formatting l
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
             });
         }
-        
-        replyMessage = `Thank you! Quote #${quote.quoteNumber || quoteId.substring(0,6)} has been approved. We will contact you shortly to schedule your service.`;
-        
+
+        replyMessage = `Thank you! Quote #${quote.quoteNumber || quoteId.substring(0, 6)} has been approved. We will contact you shortly to schedule your service.`;
+
     } else if (intent === "CHANGE_REQUEST") {
         const changeNote = {
             text: cleanSummary,
@@ -403,16 +411,16 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             type: "status_change" as const,
             waitingFor: "tech" as const,
         };
-        
+
         // This update triggers the onQuoteStatusChange trigger, which runs Gemini revision
         await quoteRef.update({
             status: "tech_review",
             customerNotes: [...existingNotes, changeNote, statusNote],
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
         });
-        
+
         replyMessage = `We've received your change request: "${cleanSummary}". The technician is reviewing the quote and will send an updated version shortly.`;
-        
+
     } else if (intent === "DECLINE") {
         const declineNote = {
             text: cleanSummary,
@@ -427,16 +435,16 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             author: "system" as const,
             type: "status_change" as const,
         };
-        
+
         await quoteRef.update({
             status: "declined",
             declinedAt: admin.firestore.FieldValue.serverTimestamp(),
             customerNotes: [...existingNotes, declineNote, statusNote],
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
         });
-        
-        replyMessage = `We understand. Quote #${quote.quoteNumber || quoteId.substring(0,6)} has been marked as declined. Let us know if you need anything else.`;
-        
+
+        replyMessage = `We understand. Quote #${quote.quoteNumber || quoteId.substring(0, 6)} has been marked as declined. Let us know if you need anything else.`;
+
     } else {
         const otherNote = {
             text: cleanSummary,
@@ -445,12 +453,12 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             type: "message" as const,
             source: channel
         };
-        
+
         await quoteRef.update({
             customerNotes: [...existingNotes, otherNote],
             updatedAt: admin.firestore.FieldValue.serverTimestamp()
         });
-        
+
         replyMessage = `Thank you for your message. We've recorded it and will get back to you shortly.`;
     }
 
@@ -471,7 +479,7 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             const fromEmail = branding?.fromEmail || FROM_EMAIL;
             const fromName = branding?.fromName || "DispatchBox";
             const replyTo = branding?.emailPrefix ? `${branding.emailPrefix}+Q-${quoteId}@service.dispatch-box.com` : undefined;
-            
+
             await sendEmailWithLog(
                 customerEmailOrPhone,
                 subject?.startsWith("Re:") ? subject : `Re: ${subject || `Quote Response`}`,
@@ -485,7 +493,7 @@ Respond strictly in JSON format (do not include markdown code block formatting l
             console.warn("[QuoteCustomerResponse] Failed to send email reply:", emailErr);
         }
     }
-    
+
     return { success: true, intent, message: replyMessage };
 }
 
@@ -559,13 +567,13 @@ ${JSON.stringify(after.lineItems, null, 2)}
             // Recalculate totals based on the revised line items
             const nonOptional = parsed.lineItems.filter((i: any) => !i.isOptional);
             const subtotal = parsed.lineItems.reduce((sum: number, i: any) => sum + (Number(i.total) || 0), 0);
-            
+
             // Calculate tax
             const taxRate = after.taxRate || 0;
             const displayTax = after.displayTax !== false;
             const taxableAmount = nonOptional.filter((i: any) => i.taxable).reduce((sum: number, i: any) => sum + (Number(i.total) || 0), 0);
             const taxAmount = displayTax ? Math.round(taxableAmount * (taxRate / 100) * 100) / 100 : 0;
-            
+
             // Calculate discount
             let discountAmount = 0;
             if (after.discountValue > 0) {
@@ -800,8 +808,8 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
     const fromEmail = branding?.fromEmail || FROM_EMAIL;
     const fromName = branding?.fromName || "DispatchBox";
 
-    // Resolve base URL dynamically (respecting sandbox environment or client-provided origin)
-    const appBaseUrl = getAppBaseUrl(clientBaseUrl);
+    // Resolve base URL dynamically (verified custom domain first, then sandbox/client origin)
+    const appBaseUrl = branding?.customerBaseUrl || getAppBaseUrl(clientBaseUrl);
 
     // Generate access token for frictionless quote access
     let quoteLink = `${appBaseUrl}/quote/${quoteId}`;
@@ -916,7 +924,7 @@ export async function dispatchAutoApprovedQuote(params: {
     const logoUrl = branding?.logoUrl || "";
     const fromEmail = branding?.fromEmail || FROM_EMAIL;
     const fromName = branding?.fromName || companyName;
-    const appBaseUrl = getAppBaseUrl();
+    const appBaseUrl = branding?.customerBaseUrl || getAppBaseUrl();
 
     let quoteUrl = `${appBaseUrl}/quote/${quoteId}`;
     let trackingCode = "";
@@ -1315,9 +1323,9 @@ export const onNewTicketCreated = functions.runWith({ timeoutSeconds: 300, memor
         const companyName = branding?.companyName || "DispatchBox";
         const source = ticket.source || "UNKNOWN";
         const sourceLabel = source === "EMAIL" ? "📧 Email" :
-                           source === "PHONE" ? "📞 Phone Call" :
-                           source === "PORTAL" ? "🌐 Portal" :
-                           source === "AI_CALL" ? "🤖 AI Voice" : `📋 ${source}`;
+            source === "PHONE" ? "📞 Phone Call" :
+                source === "PORTAL" ? "🌐 Portal" :
+                    source === "AI_CALL" ? "🤖 AI Voice" : `📋 ${source}`;
 
         // ── 1. Notify the tech/owner ──
         const techEmail = await getOrgOwnerEmail(orgId);
@@ -1377,7 +1385,7 @@ export const onNewTicketCreated = functions.runWith({ timeoutSeconds: 300, memor
                     expiresInDays: 90,
                 });
                 trackingCode = token;
-                trackingUrl = `${getAppBaseUrl()}/t/${token}`;
+                trackingUrl = `${branding?.customerBaseUrl || getAppBaseUrl()}/t/${token}`;
                 console.log(`[TicketNotify] Generated token ${token} for ticket ${snap.id}`);
             } catch (tokenErr) {
                 console.warn('[TicketNotify] Token generation failed:', (tokenErr as Error).message);
@@ -1631,7 +1639,7 @@ export async function sendScheduleSelectionEmail(opts: {
     const fromEmail = branding?.fromEmail || FROM_EMAIL;
     const fromName = branding?.fromName || "DispatchBox";
 
-    const appBaseUrl = getAppBaseUrl();
+    const appBaseUrl = branding?.customerBaseUrl || getAppBaseUrl();
     let quoteLink = `${appBaseUrl}/quote/${quoteId}`;
     try {
         const token = await createAccessToken({

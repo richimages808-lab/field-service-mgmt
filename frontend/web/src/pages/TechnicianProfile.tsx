@@ -4,12 +4,13 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { doc, updateDoc, onSnapshot, Timestamp, query, collection, where } from 'firebase/firestore';
+import { doc, updateDoc, onSnapshot, Timestamp, query, collection, where, deleteField } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage, functions } from '../firebase';
 import { httpsCallable } from 'firebase/functions';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
+import { useOrgPath } from '../lib/orgRouting';
 import {
     UserProfile,
     Certification,
@@ -24,11 +25,13 @@ import {
     AIIdentifiedTool
 } from '../types';
 import { identifyMaterials, uploadPhotos } from '../lib/aiMaterialsService';
+import { getTechProfileFeatureLocks, resolveSoloOrgSyncedProfile } from '../lib/techProfileMode';
 import { MaterialsReviewModal } from '../components/MaterialsReviewModal';
+import { MfaEnrollmentCard } from '../components/auth/MfaEnrollmentCard';
 import {
     User, Mail, Phone, MapPin, Save, Wrench, Briefcase, X, Camera,
     Calendar, Clock, DollarSign, Bell, Shield, Car, AlertTriangle,
-    Plus, Trash2, Upload, CheckCircle, AlertCircle, Archive, RotateCcw
+    Plus, Trash2, Upload, CheckCircle, AlertCircle, Archive, RotateCcw, Settings
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
@@ -76,11 +79,24 @@ const DEFAULT_COMMUNICATION_PREFS: TechCommunicationPrefs = {
     quietHoursEnd: '07:00'
 };
 
+const OrgSyncedTag: React.FC<{ to: string; label?: string }> = ({ to, label = 'Edit in Organization Settings' }) => (
+    <span className="inline-flex items-center gap-1.5 flex-wrap">
+        <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+            Filled from Organization Settings
+        </span>
+        <Link to={to} className="text-[11px] font-medium text-indigo-600 hover:underline inline-flex items-center gap-0.5">
+            <Settings className="w-3 h-3" /> {label}
+        </Link>
+    </span>
+);
+
 export const TechnicianProfile: React.FC = () => {
     console.log('[TechnicianProfile] Component rendering...');
-    const { user } = useAuth();
+    const { user, organization } = useAuth();
+    const { orgPath } = useOrgPath();
     console.log('[TechnicianProfile] User from auth:', user?.uid, user?.email);
     const [profile, setProfile] = useState<UserProfile | null>(null);
+    const [orgDocData, setOrgDocData] = useState<any>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     
@@ -152,7 +168,73 @@ export const TechnicianProfile: React.FC = () => {
     const [selectedCompanyToolId, setSelectedCompanyToolId] = useState('');
 
     const targetUserId = queryParams.get('techId') || queryParams.get('userId') || user?.uid;
+    const resolvedOrgId = profile?.org_id || user?.org_id || organization?.id;
     const isArchived = profile?.archived === true || profile?.status === 'archived';
+    const featureLocks = useMemo(
+        () =>
+            getTechProfileFeatureLocks({
+                profileTechType: profile?.techType,
+                userTechType: user?.techType,
+                orgPlan: orgDocData?.plan || organization?.plan,
+                orgWorkflowMode: orgDocData?.settings?.workflowMode || organization?.settings?.workflowMode,
+                maxTechs: orgDocData?.maxTechs ?? organization?.maxTechs,
+                role: profile?.role || user?.role,
+                isSelf: user?.uid === targetUserId,
+            }),
+        [
+            profile?.techType,
+            profile?.role,
+            user?.techType,
+            user?.role,
+            user?.uid,
+            targetUserId,
+            orgDocData?.plan,
+            orgDocData?.settings?.workflowMode,
+            orgDocData?.maxTechs,
+            organization?.plan,
+            organization?.settings?.workflowMode,
+            organization?.maxTechs,
+        ]
+    );
+
+    const orgSynced = useMemo(
+        () =>
+            resolveSoloOrgSyncedProfile(orgDocData || organization, {
+                phone,
+                homeAddress,
+                skills,
+                calloutFee: paymentInfo.calloutFee,
+                standardHourlyRate: rateCard.standardHourlyRate,
+                travelRate: rateCard.travel?.amount,
+                maxTravelDistance,
+            }),
+        [
+            orgDocData,
+            organization,
+            phone,
+            homeAddress,
+            skills,
+            paymentInfo.calloutFee,
+            rateCard.standardHourlyRate,
+            rateCard.travel?.amount,
+            maxTravelDistance,
+        ]
+    );
+
+    // Subscribe to organization settings so solo profile stays live-synced without duplicates
+    useEffect(() => {
+        if (!resolvedOrgId) return;
+        const unsubscribe = onSnapshot(
+            doc(db, 'organizations', resolvedOrgId),
+            (snap) => {
+                setOrgDocData(snap.exists() ? snap.data() : null);
+            },
+            (err) => {
+                console.warn('[TechnicianProfile] Could not load org settings:', err);
+            }
+        );
+        return () => unsubscribe();
+    }, [resolvedOrgId]);
 
     // Subscribe to target user profile
     useEffect(() => {
@@ -202,6 +284,10 @@ export const TechnicianProfile: React.FC = () => {
                 setStripeChargesEnabled(data.stripeChargesEnabled || false);
             }
             setLoading(false);
+        }, (err) => {
+            console.error('[TechnicianProfile] Failed to load profile:', err);
+            toast.error('Could not load technician profile details');
+            setLoading(false);
         });
 
         return () => unsubscribe();
@@ -214,6 +300,8 @@ export const TechnicianProfile: React.FC = () => {
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const list = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() } as ToolItem));
             setCompanyTools(list);
+        }, (err) => {
+            console.warn('[TechnicianProfile] Could not load company tools:', err);
         });
         return () => unsubscribe();
     }, [profile?.org_id]);
@@ -309,13 +397,13 @@ export const TechnicianProfile: React.FC = () => {
         const queryParams = new URLSearchParams(location.search);
         if (queryParams.get('stripe_return') === 'true') {
             toast.success('Successfully returned from Stripe setup!');
-            // Clean up the URL
-            navigate('/tech-profile?tab=payments', { replace: true });
+            // Clean up the URL while preserving /:orgSlug prefix
+            navigate(`${location.pathname}?tab=payments`, { replace: true });
         } else if (queryParams.get('stripe_refresh') === 'true') {
             toast.error('Stripe setup was interrupted. Please try again.');
-            navigate('/tech-profile?tab=payments', { replace: true });
+            navigate(`${location.pathname}?tab=payments`, { replace: true });
         }
-    }, [location.search, navigate]);
+    }, [location.pathname, location.search, navigate]);
 
     const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -344,14 +432,34 @@ export const TechnicianProfile: React.FC = () => {
         setSaving(true);
 
         try {
+            const effectivePhone = featureLocks.isSolo ? orgSynced.phone : phone;
+            const effectiveHomeAddress = featureLocks.isSolo ? orgSynced.homeAddress : homeAddress;
+            const effectiveSkills = featureLocks.isSolo ? orgSynced.skills : skills;
+            const effectivePaymentInfo: TechnicianPaymentInfo = {
+                ...(paymentInfo as TechnicianPaymentInfo),
+                ...(featureLocks.isSolo ? { calloutFee: orgSynced.calloutFee } : {}),
+            };
+            const effectiveRateCard: RateCardMatrix = {
+                ...rateCard,
+                ...(featureLocks.isSolo
+                    ? {
+                          standardHourlyRate: orgSynced.standardHourlyRate,
+                          travel: orgSynced.travelRate
+                              ? { isActive: true, type: 'flat', amount: orgSynced.travelRate }
+                              : rateCard.travel,
+                      }
+                    : {}),
+            };
+            const effectiveMaxDistance = featureLocks.isSolo ? orgSynced.maxTravelDistance : maxTravelDistance;
+
             const updateData: Partial<UserProfile> = {
                 name,
-                phone,
+                phone: effectivePhone,
                 bio,
                 yearsExperience,
-                homeLocation: { address: homeAddress },
-                address: homeAddress,
-                specialties: skills,
+                homeLocation: { address: effectiveHomeAddress },
+                address: effectiveHomeAddress,
+                specialties: effectiveSkills,
                 emergencyContact,
                 vehicleInfo,
                 weeklyAvailability,
@@ -359,15 +467,35 @@ export const TechnicianProfile: React.FC = () => {
                 certifications,
                 licenseNumber,
                 licenseState,
-                paymentInfo: paymentInfo as TechnicianPaymentInfo,
-                rateCard,
+                paymentInfo: effectivePaymentInfo,
+                rateCard: effectiveRateCard,
                 communicationPrefs,
-                serviceAreas,
-                maxTravelDistance,
+                serviceAreas: featureLocks.isSolo
+                    ? orgSynced.serviceAreas.map(({ id, city, state, zipCode, priority }) => ({
+                          id,
+                          city,
+                          state,
+                          zipCode,
+                          priority,
+                      }))
+                    : serviceAreas,
+                maxTravelDistance: effectiveMaxDistance,
                 updatedAt: Timestamp.now()
             };
 
             await updateDoc(doc(db, 'users', targetUserId || user!.uid), updateData);
+
+            // Sync solo-unique After Hours / Custom Rate Tiers back to organization rateCard
+            if (featureLocks.isSolo && resolvedOrgId) {
+                await updateDoc(doc(db, 'organizations', resolvedOrgId), {
+                    'rateCard.afterHours': rateCard.afterHours || deleteField(),
+                    'rateCard.customRates': rateCard.customRates || [],
+                    updatedAt: Timestamp.now(),
+                }).catch((err) => {
+                    console.warn('[TechnicianProfile] Non-fatal org rateCard tier sync warning:', err);
+                });
+            }
+
             toast.success('Profile saved successfully!');
         } catch (error) {
             console.error('Error saving profile:', error);
@@ -543,11 +671,13 @@ export const TechnicianProfile: React.FC = () => {
                             </div>
 
                             <div className="flex-1">
-                                <h1 className="text-2xl font-bold text-white">{profile.name}</h1>
+                                <h1 className="text-2xl font-bold text-white">{profile.name || user?.displayName || user?.email?.split('@')[0] || 'Technician'}</h1>
                                 <div className="flex items-center gap-4 mt-2 text-white/80 text-sm">
-                                    <span className="flex items-center gap-1">
-                                        <Mail className="w-4 h-4" /> {profile.email}
-                                    </span>
+                                    {(profile.email || user?.email) && (
+                                        <span className="flex items-center gap-1">
+                                            <Mail className="w-4 h-4" /> {profile.email || user?.email}
+                                        </span>
+                                    )}
                                     {phone && (
                                         <span className="flex items-center gap-1">
                                             <Phone className="w-4 h-4" /> {phone}
@@ -555,11 +685,12 @@ export const TechnicianProfile: React.FC = () => {
                                     )}
                                 </div>
                                 <div className="flex gap-2 mt-3">
-                                    <span className={`px-3 py-1 rounded-full text-xs font-medium ${profile.techType === 'solopreneur'
-                                        ? 'bg-amber-200 text-amber-800'
-                                        : 'bg-green-200 text-green-800'
+                                    <span className={`px-3 py-1 rounded-full text-xs font-medium ${
+                                        featureLocks.isSolo || profile.techType === 'solopreneur'
+                                            ? 'bg-amber-200 text-amber-800'
+                                            : 'bg-green-200 text-green-800'
                                         }`}>
-                                        {profile.techType === 'solopreneur' ? 'Contractor' : 'Employee'}
+                                        {featureLocks.badgeLabel}
                                     </span>
                                     {isArchived ? (
                                         <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1">
@@ -579,7 +710,16 @@ export const TechnicianProfile: React.FC = () => {
                             </div>
 
                             <div className="flex items-center gap-3">
-                                {isArchived ? (
+                                {featureLocks.archiveTechAction.disabled ? (
+                                    <button
+                                        type="button"
+                                        disabled
+                                        className="px-4 py-3 bg-slate-100/80 text-slate-400 border border-slate-200/80 font-semibold rounded-lg flex items-center gap-2 opacity-60 cursor-not-allowed"
+                                        title={featureLocks.archiveTechAction.reason}
+                                    >
+                                        <Archive className="w-4 h-4" /> Archive Tech
+                                    </button>
+                                ) : isArchived ? (
                                     <button
                                         onClick={handleRestore}
                                         className="px-4 py-3 bg-emerald-50 text-emerald-800 border border-emerald-300 font-semibold rounded-lg hover:bg-emerald-100 flex items-center gap-2 transition"
@@ -611,7 +751,7 @@ export const TechnicianProfile: React.FC = () => {
                     {/* Tab Navigation */}
                     <div className="border-b">
                         <div className="flex overflow-x-auto">
-                            {TABS.filter(tab => !(tab.id === 'tools' && profile.techType === 'solopreneur')).map((tab) => (
+                            {TABS.map((tab) => (
                                 <button
                                     key={tab.id}
                                     onClick={() => setActiveTab(tab.id)}
@@ -648,13 +788,17 @@ export const TechnicianProfile: React.FC = () => {
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-sm font-medium text-gray-700 mb-1">Phone</label>
+                                    <label className="block text-sm font-medium text-gray-700 mb-1 flex items-center justify-between gap-2 flex-wrap">
+                                        <span>Phone</span>
+                                        {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=profile')} />}
+                                    </label>
                                     <input
                                         type="tel"
-                                        value={phone}
+                                        value={featureLocks.isSolo ? orgSynced.phone : phone}
                                         onChange={(e) => setPhone(e.target.value)}
-                                        className="w-full border border-gray-300 rounded-lg p-3 focus:ring-2 focus:ring-blue-500"
-                                        placeholder="808-555-0123"
+                                        disabled={featureLocks.isSolo}
+                                        className="w-full border border-gray-300 rounded-lg p-3 focus:ring-2 focus:ring-blue-50 disabled:bg-slate-50 disabled:text-slate-600 disabled:cursor-not-allowed"
+                                        placeholder={featureLocks.isSolo ? 'Set Business Phone in Organization Settings → Profile' : '808-555-0123'}
                                     />
                                 </div>
                             </div>
@@ -682,45 +826,74 @@ export const TechnicianProfile: React.FC = () => {
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-sm font-medium text-gray-700 mb-1">Home Address</label>
+                                    <label className="block text-sm font-medium text-gray-700 mb-1 flex items-center justify-between gap-2 flex-wrap">
+                                        <span>Home Address</span>
+                                        {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=profile&highlight=address')} label="Edit in Service Locations" />}
+                                    </label>
                                     <input
                                         type="text"
-                                        value={homeAddress}
+                                        value={featureLocks.isSolo ? orgSynced.homeAddress : homeAddress}
                                         onChange={(e) => setHomeAddress(e.target.value)}
-                                        className="w-full border border-gray-300 rounded-lg p-3 focus:ring-2 focus:ring-blue-500"
-                                        placeholder="123 Main St, Honolulu, HI"
+                                        disabled={featureLocks.isSolo}
+                                        className="w-full border border-gray-300 rounded-lg p-3 focus:ring-2 focus:ring-blue-500 disabled:bg-slate-50 disabled:text-slate-600 disabled:cursor-not-allowed"
+                                        placeholder={featureLocks.isSolo ? 'Set Primary Dispatch Base in Organization Settings → Profile' : '123 Main St, Honolulu, HI'}
                                     />
                                 </div>
                             </div>
 
                             {/* Skills */}
                             <div>
-                                <label className="block text-sm font-medium text-gray-700 mb-2">
-                                    <Briefcase className="inline w-4 h-4 mr-1" /> Skills & Specialties
+                                <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center justify-between gap-2 flex-wrap">
+                                    <span><Briefcase className="inline w-4 h-4 mr-1" /> Skills &amp; Specialties</span>
+                                    {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=profile')} label="Manage Trade & Services" />}
                                 </label>
-                                <div className="flex flex-wrap gap-2 mb-2">
-                                    {skills.map((skill) => (
-                                        <span key={skill} className="inline-flex items-center px-3 py-1 rounded-full text-sm bg-blue-100 text-blue-800">
-                                            {skill}
-                                            <button onClick={() => setSkills(skills.filter(s => s !== skill))} className="ml-2">
-                                                <X className="w-3 h-3" />
+                                {featureLocks.isSolo ? (
+                                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                                        {orgSynced.skills.length > 0 ? (
+                                            <div className="flex flex-wrap gap-2">
+                                                {orgSynced.skills.map((skill) => (
+                                                    <span key={skill} className="inline-flex items-center px-3 py-1 rounded-full text-sm bg-blue-100 text-blue-800">
+                                                        {skill}
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            <p className="text-xs text-slate-500">
+                                                No trade capabilities configured yet.{' '}
+                                                <Link to={orgPath('/settings?tab=profile')} className="text-indigo-600 font-semibold hover:underline">
+                                                    Select your trade and services in Organization Settings → Profile
+                                                </Link>
+                                                .
+                                            </p>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <>
+                                        <div className="flex flex-wrap gap-2 mb-2">
+                                            {skills.map((skill) => (
+                                                <span key={skill} className="inline-flex items-center px-3 py-1 rounded-full text-sm bg-blue-100 text-blue-800">
+                                                    {skill}
+                                                    <button onClick={() => setSkills(skills.filter(s => s !== skill))} className="ml-2">
+                                                        <X className="w-3 h-3" />
+                                                    </button>
+                                                </span>
+                                            ))}
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <input
+                                                type="text"
+                                                value={skillInput}
+                                                onChange={(e) => setSkillInput(e.target.value)}
+                                                onKeyPress={(e) => e.key === 'Enter' && (e.preventDefault(), addSkill())}
+                                                className="flex-1 border border-gray-300 rounded-lg p-2"
+                                                placeholder="Add skill..."
+                                            />
+                                            <button onClick={addSkill} className="px-4 py-2 bg-blue-600 text-white rounded-lg">
+                                                <Plus className="w-5 h-5" />
                                             </button>
-                                        </span>
-                                    ))}
-                                </div>
-                                <div className="flex gap-2">
-                                    <input
-                                        type="text"
-                                        value={skillInput}
-                                        onChange={(e) => setSkillInput(e.target.value)}
-                                        onKeyPress={(e) => e.key === 'Enter' && (e.preventDefault(), addSkill())}
-                                        className="flex-1 border border-gray-300 rounded-lg p-2"
-                                        placeholder="Add skill..."
-                                    />
-                                    <button onClick={addSkill} className="px-4 py-2 bg-blue-600 text-white rounded-lg">
-                                        <Plus className="w-5 h-5" />
-                                    </button>
-                                </div>
+                                        </div>
+                                    </>
+                                )}
                             </div>
 
                             {/* Emergency Contact */}
@@ -796,6 +969,11 @@ export const TechnicianProfile: React.FC = () => {
                                     />
                                 </div>
                             </div>
+
+                            {/* Account Security / Two-Factor Authentication */}
+                            <div className="border-t pt-6">
+                                <MfaEnrollmentCard subtitle="Protect your technician account with a 6-digit Authenticator App or SMS verification code when signing in." />
+                            </div>
                         </div>
                     )}
 
@@ -805,6 +983,18 @@ export const TechnicianProfile: React.FC = () => {
                             <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
                                 <Calendar className="w-5 h-5" /> Weekly Availability
                             </h2>
+
+                            {featureLocks.isSolo && (
+                                <div className="p-3.5 rounded-lg border border-indigo-200 bg-indigo-50/70 text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-2">
+                                    <span>
+                                        Company operating hours (<strong>{orgSynced.operatingStartTime} – {orgSynced.operatingEndTime}</strong>
+                                        {orgSynced.timezone ? `, ${orgSynced.timezone}` : ''}) are filled from <strong>Organization Settings → Scheduling Rules</strong>. Toggle open/off days or day notes below.
+                                    </span>
+                                    <Link to={orgPath('/settings?tab=scheduling&highlight=operatingHours')} className="font-semibold text-indigo-700 hover:underline inline-flex items-center gap-1">
+                                        <Settings className="w-3.5 h-3.5" /> Edit Operating Hours
+                                    </Link>
+                                </div>
+                            )}
 
                             <div className="space-y-4">
                                 {DAYS_OF_WEEK.map((day) => (
@@ -856,21 +1046,36 @@ export const TechnicianProfile: React.FC = () => {
                     )}
 
                     {/* Tools Tab */}
-                    {activeTab === 'tools' && profile.techType !== 'solopreneur' && (
+                    {activeTab === 'tools' && (
                         <div className="space-y-8">
                             
                             {/* Section 1: Assigned Company Tools & Truck Kit */}
-                            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
-                                <div className="flex items-center justify-between">
+                            <div
+                                className={`border rounded-xl p-5 space-y-4 ${
+                                    featureLocks.companyWarehouseTools.disabled
+                                        ? 'bg-slate-100/80 border-slate-200 opacity-60'
+                                        : 'bg-slate-50 border-slate-200'
+                                }`}
+                                title={featureLocks.companyWarehouseTools.disabled ? featureLocks.companyWarehouseTools.reason : undefined}
+                            >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h3 className="text-md font-bold text-slate-900 flex items-center gap-2">
                                             <Wrench className="w-5 h-5 text-indigo-600" />
                                             Assigned Company Equipment & Truck Kit ({assignedCompanyTools.length})
                                         </h3>
-                                        <p className="text-xs text-slate-500 mt-0.5">Tools and tracked equipment allocated from the company warehouse.</p>
+                                        <p className="text-xs text-slate-500 mt-0.5">
+                                            {featureLocks.companyWarehouseTools.disabled
+                                                ? featureLocks.companyWarehouseTools.reason
+                                                : 'Tools and tracked equipment allocated from the company warehouse.'}
+                                        </p>
                                     </div>
-                                    <span className="text-xs px-2.5 py-1 rounded bg-indigo-100 text-indigo-800 font-semibold">
-                                        Synced with Inventory
+                                    <span className={`text-xs px-2.5 py-1 rounded font-semibold ${
+                                        featureLocks.companyWarehouseTools.disabled
+                                            ? 'bg-slate-200 text-slate-600'
+                                            : 'bg-indigo-100 text-indigo-800'
+                                    }`}>
+                                        {featureLocks.companyWarehouseTools.disabled ? 'Team / Warehouse Only' : 'Synced with Inventory'}
                                     </span>
                                 </div>
 
@@ -879,7 +1084,8 @@ export const TechnicianProfile: React.FC = () => {
                                     <select
                                         value={selectedCompanyToolId}
                                         onChange={(e) => setSelectedCompanyToolId(e.target.value)}
-                                        className="flex-1 border border-slate-300 rounded-lg p-2.5 text-xs bg-white focus:ring-blue-500 focus:border-blue-500"
+                                        disabled={featureLocks.companyWarehouseTools.disabled}
+                                        className="flex-1 border border-slate-300 rounded-lg p-2.5 text-xs bg-white focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                                     >
                                         <option value="">-- Select a tool from company warehouse to assign --</option>
                                         {availableCompanyTools.map(t => (
@@ -891,8 +1097,8 @@ export const TechnicianProfile: React.FC = () => {
                                     <button
                                         type="button"
                                         onClick={handleAssignCompanyTool}
-                                        disabled={!selectedCompanyToolId}
-                                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
+                                        disabled={featureLocks.companyWarehouseTools.disabled || !selectedCompanyToolId}
+                                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-sm"
                                     >
                                         <Plus className="w-4 h-4" /> Assign to Technician
                                     </button>
@@ -1133,6 +1339,12 @@ export const TechnicianProfile: React.FC = () => {
                                 <DollarSign className="w-5 h-5" /> Payment Information
                             </h2>
 
+                            {featureLocks.isSolo && (
+                                <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-600">
+                                    <strong>Solo Operator View:</strong> Employer payroll schedules, internal employee wages, and team 1099 W-9 fields are shown below greyed out for consistency. Your customer billing rates live in the <strong>Rate Card</strong> tab and <strong>Settings → Financial</strong>.
+                                </div>
+                            )}
+
                             <div className="grid md:grid-cols-2 gap-6">
                                 <div>
                                     <label className="block text-sm font-medium text-gray-700 mb-1">Payment Method</label>
@@ -1148,12 +1360,23 @@ export const TechnicianProfile: React.FC = () => {
                                         <option value="zelle">Zelle</option>
                                     </select>
                                 </div>
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700 mb-1">Pay Schedule</label>
+                                <div
+                                    className={featureLocks.employerPaySchedule.disabled ? 'opacity-55' : ''}
+                                    title={featureLocks.employerPaySchedule.disabled ? featureLocks.employerPaySchedule.reason : undefined}
+                                >
+                                    <label className="block text-sm font-medium text-gray-700 mb-1 flex items-center gap-2">
+                                        Pay Schedule
+                                        {featureLocks.employerPaySchedule.disabled && (
+                                            <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-600">
+                                                Team Payroll Only
+                                            </span>
+                                        )}
+                                    </label>
                                     <select
                                         value={paymentInfo.preferredPaySchedule}
                                         onChange={(e) => setPaymentInfo({ ...paymentInfo, preferredPaySchedule: e.target.value as TechnicianPaymentInfo['preferredPaySchedule'] })}
-                                        className="w-full border border-gray-300 rounded-lg p-3"
+                                        disabled={featureLocks.employerPaySchedule.disabled}
+                                        className="w-full border border-gray-300 rounded-lg p-3 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                                     >
                                         <option value="weekly">Weekly</option>
                                         <option value="biweekly">Bi-Weekly</option>
@@ -1218,41 +1441,60 @@ export const TechnicianProfile: React.FC = () => {
 
                             {/* Rates */}
                             <div className="border-t pt-6">
-                                <h3 className="font-medium text-gray-900 mb-4">Rates</h3>
+                                <h3 className="font-medium text-gray-900 mb-4 flex items-center gap-2">
+                                    Rates
+                                    {featureLocks.employeeWageRates.disabled && (
+                                        <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-600">
+                                            Hourly/Overtime Wage Rates are Team Payroll Only
+                                        </span>
+                                    )}
+                                </h3>
                                 <div className="grid md:grid-cols-3 gap-4">
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1">Hourly Rate</label>
+                                    <div
+                                        className={featureLocks.employeeWageRates.disabled ? 'opacity-55' : ''}
+                                        title={featureLocks.employeeWageRates.disabled ? featureLocks.employeeWageRates.reason : undefined}
+                                    >
+                                        <label className="block text-sm font-medium text-gray-700 mb-1">Hourly Rate (Payroll)</label>
                                         <div className="relative">
                                             <span className="absolute left-3 top-3 text-gray-500">$</span>
                                             <input
                                                 type="number"
                                                 value={paymentInfo.hourlyRate || ''}
                                                 onChange={(e) => setPaymentInfo({ ...paymentInfo, hourlyRate: parseFloat(e.target.value) })}
-                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8"
+                                                disabled={featureLocks.employeeWageRates.disabled}
+                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                                             />
                                         </div>
                                     </div>
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1">Overtime Rate</label>
+                                    <div
+                                        className={featureLocks.employeeWageRates.disabled ? 'opacity-55' : ''}
+                                        title={featureLocks.employeeWageRates.disabled ? featureLocks.employeeWageRates.reason : undefined}
+                                    >
+                                        <label className="block text-sm font-medium text-gray-700 mb-1">Overtime Rate (Payroll)</label>
                                         <div className="relative">
                                             <span className="absolute left-3 top-3 text-gray-500">$</span>
                                             <input
                                                 type="number"
                                                 value={paymentInfo.overtimeRate || ''}
                                                 onChange={(e) => setPaymentInfo({ ...paymentInfo, overtimeRate: parseFloat(e.target.value) })}
-                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8"
+                                                disabled={featureLocks.employeeWageRates.disabled}
+                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                                             />
                                         </div>
                                     </div>
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1">Callout Fee</label>
+                                        <label className="block text-sm font-medium text-gray-700 mb-1 flex items-center justify-between gap-2 flex-wrap">
+                                            <span>Callout Fee</span>
+                                            {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=financial&highlight=driveTimeCharge')} label="Edit in Rates & Taxes" />}
+                                        </label>
                                         <div className="relative">
                                             <span className="absolute left-3 top-3 text-gray-500">$</span>
                                             <input
                                                 type="number"
-                                                value={paymentInfo.calloutFee || ''}
+                                                value={featureLocks.isSolo ? orgSynced.calloutFee : (paymentInfo.calloutFee || '')}
                                                 onChange={(e) => setPaymentInfo({ ...paymentInfo, calloutFee: parseFloat(e.target.value) })}
-                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8"
+                                                disabled={featureLocks.isSolo}
+                                                className="w-full border border-gray-300 rounded-lg p-3 pl-8 disabled:bg-slate-50 disabled:text-slate-600 disabled:cursor-not-allowed"
                                             />
                                         </div>
                                     </div>
@@ -1305,19 +1547,32 @@ export const TechnicianProfile: React.FC = () => {
                             </div>
 
                             {/* W-9 Status */}
-                            <div className="flex items-center gap-4 p-4 bg-gray-50 rounded-lg">
-                                <label className="flex items-center gap-3">
-                                    <input
-                                        type="checkbox"
-                                        checked={paymentInfo.w9OnFile}
-                                        onChange={(e) => setPaymentInfo({ ...paymentInfo, w9OnFile: e.target.checked })}
-                                        className="w-5 h-5 rounded text-blue-600"
-                                    />
-                                    <span className="font-medium">W-9 on file</span>
-                                </label>
-                                {!paymentInfo.w9OnFile && (
-                                    <span className="text-sm text-orange-600 flex items-center gap-1">
-                                        <AlertCircle className="w-4 h-4" /> Required for payments
+                            <div
+                                className={`flex flex-wrap items-center justify-between gap-4 p-4 rounded-lg ${
+                                    featureLocks.contractorW9.disabled ? 'bg-slate-100 opacity-55' : 'bg-gray-50'
+                                }`}
+                                title={featureLocks.contractorW9.disabled ? featureLocks.contractorW9.reason : undefined}
+                            >
+                                <div className="flex items-center gap-4">
+                                    <label className="flex items-center gap-3">
+                                        <input
+                                            type="checkbox"
+                                            checked={paymentInfo.w9OnFile}
+                                            onChange={(e) => setPaymentInfo({ ...paymentInfo, w9OnFile: e.target.checked })}
+                                            disabled={featureLocks.contractorW9.disabled}
+                                            className="w-5 h-5 rounded text-blue-600 disabled:cursor-not-allowed"
+                                        />
+                                        <span className="font-medium">W-9 on file</span>
+                                    </label>
+                                    {!paymentInfo.w9OnFile && !featureLocks.contractorW9.disabled && (
+                                        <span className="text-sm text-orange-600 flex items-center gap-1">
+                                            <AlertCircle className="w-4 h-4" /> Required for payments
+                                        </span>
+                                    )}
+                                </div>
+                                {featureLocks.contractorW9.disabled && (
+                                    <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-slate-200 text-slate-600">
+                                        Team Subcontractor Only
                                     </span>
                                 )}
                             </div>
@@ -1356,20 +1611,37 @@ export const TechnicianProfile: React.FC = () => {
                                     { key: 'emergencyAlerts', label: 'Emergency Alerts' },
                                     { key: 'dailySummary', label: 'Daily Summary' },
                                     { key: 'weeklyReport', label: 'Weekly Report' },
-                                ].map(({ key, label }) => (
-                                    <label key={key} className="flex items-center gap-3 p-3 border rounded-lg">
-                                        <input
-                                            type="checkbox"
-                                            checked={communicationPrefs[key as keyof TechCommunicationPrefs] as boolean}
-                                            onChange={(e) => setCommunicationPrefs({
-                                                ...communicationPrefs,
-                                                [key]: e.target.checked
-                                            })}
-                                            className="w-5 h-5 rounded text-blue-600"
-                                        />
-                                        <span>{label}</span>
-                                    </label>
-                                ))}
+                                ].map(({ key, label }) => {
+                                    const isLocked = key === 'jobAssignments' && featureLocks.dispatcherJobAssignments.disabled;
+                                    return (
+                                        <label
+                                            key={key}
+                                            className={`flex items-center justify-between gap-3 p-3 border rounded-lg ${
+                                                isLocked ? 'bg-slate-100 opacity-55 cursor-not-allowed' : ''
+                                            }`}
+                                            title={isLocked ? featureLocks.dispatcherJobAssignments.reason : undefined}
+                                        >
+                                            <div className="flex items-center gap-3">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={communicationPrefs[key as keyof TechCommunicationPrefs] as boolean}
+                                                    onChange={(e) => setCommunicationPrefs({
+                                                        ...communicationPrefs,
+                                                        [key]: e.target.checked
+                                                    })}
+                                                    disabled={isLocked}
+                                                    className="w-5 h-5 rounded text-blue-600 disabled:cursor-not-allowed"
+                                                />
+                                                <span>{label}</span>
+                                            </div>
+                                            {isLocked && (
+                                                <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-600">
+                                                    Dispatcher / Team Only
+                                                </span>
+                                            )}
+                                        </label>
+                                    );
+                                })}
                             </div>
 
                             {/* Quiet Hours */}
@@ -1408,9 +1680,12 @@ export const TechnicianProfile: React.FC = () => {
                     {/* Service Areas Tab */}
                     {activeTab === 'service-areas' && (
                         <div className="space-y-6">
-                            <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-                                <MapPin className="w-5 h-5" /> Service Areas
-                            </h2>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
+                                    <MapPin className="w-5 h-5" /> Service Areas
+                                </h2>
+                                {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=profile&highlight=address')} label="Edit Service Locations & Radius" />}
+                            </div>
 
                             <div>
                                 <label className="block text-sm font-medium text-gray-700 mb-1">Max Travel Distance</label>
@@ -1419,79 +1694,113 @@ export const TechnicianProfile: React.FC = () => {
                                         type="range"
                                         min={5}
                                         max={100}
-                                        value={maxTravelDistance}
+                                        value={featureLocks.isSolo ? orgSynced.maxTravelDistance : maxTravelDistance}
                                         onChange={(e) => setMaxTravelDistance(parseInt(e.target.value))}
-                                        className="flex-1"
+                                        disabled={featureLocks.isSolo}
+                                        className="flex-1 disabled:opacity-60 disabled:cursor-not-allowed"
                                     />
-                                    <span className="text-lg font-semibold w-20 text-right">{maxTravelDistance} mi</span>
+                                    <span className="text-lg font-semibold w-20 text-right">
+                                        {featureLocks.isSolo ? orgSynced.maxTravelDistance : maxTravelDistance} mi
+                                    </span>
                                 </div>
                             </div>
 
-                            {/* Add Area */}
-                            <div className="flex gap-3 p-4 bg-gray-50 rounded-lg">
-                                <input
-                                    type="text"
-                                    value={newArea.zipCode}
-                                    onChange={(e) => setNewArea({ ...newArea, zipCode: e.target.value })}
-                                    placeholder="ZIP Code"
-                                    className="w-32 border border-gray-300 rounded-lg p-2"
-                                />
-                                <input
-                                    type="text"
-                                    value={newArea.city}
-                                    onChange={(e) => setNewArea({ ...newArea, city: e.target.value })}
-                                    placeholder="City"
-                                    className="flex-1 border border-gray-300 rounded-lg p-2"
-                                />
-                                <input
-                                    type="text"
-                                    value={newArea.state}
-                                    onChange={(e) => setNewArea({ ...newArea, state: e.target.value })}
-                                    placeholder="State"
-                                    className="w-20 border border-gray-300 rounded-lg p-2"
-                                />
-                                <select
-                                    value={newArea.priority}
-                                    onChange={(e) => setNewArea({ ...newArea, priority: e.target.value as ServiceArea['priority'] })}
-                                    className="border border-gray-300 rounded-lg p-2"
-                                >
-                                    <option value="primary">Primary</option>
-                                    <option value="secondary">Secondary</option>
-                                    <option value="emergency_only">Emergency Only</option>
-                                </select>
-                                <button onClick={addServiceArea} className="px-4 py-2 bg-blue-600 text-white rounded-lg">
-                                    <Plus className="w-5 h-5" />
-                                </button>
-                            </div>
-
-                            {/* Areas List */}
-                            <div className="space-y-2">
-                                {serviceAreas.map((area) => (
-                                    <div key={area.id} className="flex items-center justify-between p-3 border rounded-lg">
-                                        <div>
-                                            <span className="font-medium">{area.city}, {area.state}</span>
-                                            <span className="text-gray-500 ml-2">{area.zipCode}</span>
-                                        </div>
-                                        <div className="flex items-center gap-3">
-                                            <span className={`px-2 py-1 rounded text-sm ${area.priority === 'primary' ? 'bg-green-100 text-green-700' :
-                                                area.priority === 'secondary' ? 'bg-blue-100 text-blue-700' :
-                                                    'bg-orange-100 text-orange-700'
-                                                }`}>
-                                                {area.priority.replace('_', ' ')}
-                                            </span>
-                                            <button
-                                                onClick={() => setServiceAreas(serviceAreas.filter(a => a.id !== area.id))}
-                                                className="text-red-500 hover:text-red-700"
-                                            >
-                                                <Trash2 className="w-4 h-4" />
-                                            </button>
-                                        </div>
+                            {featureLocks.isSolo ? (
+                                <>
+                                    <div className="space-y-2">
+                                        {orgSynced.serviceAreas.map((area) => (
+                                            <div key={area.id} className="flex items-center justify-between p-3 border rounded-lg bg-slate-50/70">
+                                                <div>
+                                                    <span className="font-medium">
+                                                        {[area.city, area.state].filter(Boolean).join(', ')}
+                                                    </span>
+                                                    {area.zipCode && <span className="text-gray-500 ml-2">{area.zipCode}</span>}
+                                                </div>
+                                                <span className="px-2 py-1 rounded text-xs bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">
+                                                    Organization Coverage
+                                                </span>
+                                            </div>
+                                        ))}
                                     </div>
-                                ))}
-                            </div>
+                                    {orgSynced.serviceAreas.length === 0 && (
+                                        <p className="text-gray-500 text-center py-6 text-sm">
+                                            No service areas configured yet.{' '}
+                                            <Link to={orgPath('/settings?tab=profile&highlight=address')} className="text-indigo-600 font-semibold hover:underline">
+                                                Add service cities &amp; radius in Organization Settings → Profile
+                                            </Link>
+                                            .
+                                        </p>
+                                    )}
+                                </>
+                            ) : (
+                                <>
+                                    {/* Add Area */}
+                                    <div className="flex gap-3 p-4 bg-gray-50 rounded-lg">
+                                        <input
+                                            type="text"
+                                            value={newArea.zipCode}
+                                            onChange={(e) => setNewArea({ ...newArea, zipCode: e.target.value })}
+                                            placeholder="ZIP Code"
+                                            className="w-32 border border-gray-300 rounded-lg p-2"
+                                        />
+                                        <input
+                                            type="text"
+                                            value={newArea.city}
+                                            onChange={(e) => setNewArea({ ...newArea, city: e.target.value })}
+                                            placeholder="City"
+                                            className="flex-1 border border-gray-300 rounded-lg p-2"
+                                        />
+                                        <input
+                                            type="text"
+                                            value={newArea.state}
+                                            onChange={(e) => setNewArea({ ...newArea, state: e.target.value })}
+                                            placeholder="State"
+                                            className="w-20 border border-gray-300 rounded-lg p-2"
+                                        />
+                                        <select
+                                            value={newArea.priority}
+                                            onChange={(e) => setNewArea({ ...newArea, priority: e.target.value as ServiceArea['priority'] })}
+                                            className="border border-gray-300 rounded-lg p-2"
+                                        >
+                                            <option value="primary">Primary</option>
+                                            <option value="secondary">Secondary</option>
+                                            <option value="emergency_only">Emergency Only</option>
+                                        </select>
+                                        <button onClick={addServiceArea} className="px-4 py-2 bg-blue-600 text-white rounded-lg">
+                                            <Plus className="w-5 h-5" />
+                                        </button>
+                                    </div>
 
-                            {serviceAreas.length === 0 && (
-                                <p className="text-gray-500 text-center py-8">No service areas defined. Add your first service area above.</p>
+                                    {/* Areas List */}
+                                    <div className="space-y-2">
+                                        {serviceAreas.map((area) => (
+                                            <div key={area.id} className="flex items-center justify-between p-3 border rounded-lg">
+                                                <div>
+                                                    <span className="font-medium">{area.city}, {area.state}</span>
+                                                    <span className="text-gray-500 ml-2">{area.zipCode}</span>
+                                                </div>
+                                                <div className="flex items-center gap-3">
+                                                    <span className={`px-2 py-1 rounded text-sm ${area.priority === 'primary' ? 'bg-green-100 text-green-700' :
+                                                        area.priority === 'secondary' ? 'bg-blue-100 text-blue-700' :
+                                                            'bg-orange-100 text-orange-700'
+                                                        }`}>
+                                                        {area.priority.replace('_', ' ')}
+                                                    </span>
+                                                    <button
+                                                        onClick={() => setServiceAreas(serviceAreas.filter(a => a.id !== area.id))}
+                                                        className="text-red-500 hover:text-red-700"
+                                                    >
+                                                        <Trash2 className="w-4 h-4" />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {serviceAreas.length === 0 && (
+                                        <p className="text-gray-500 text-center py-8">No service areas defined. Add your first service area above.</p>
+                                    )}
+                                </>
                             )}
                         </div>
                     )}
@@ -1499,20 +1808,29 @@ export const TechnicianProfile: React.FC = () => {
                     {/* Rate Card Tab */}
                     {activeTab === 'rate-card' && (
                         <div className="space-y-6">
-                            <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-                                <DollarSign className="w-5 h-5" /> Rate Card Matrix
-                            </h2>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
+                                    <DollarSign className="w-5 h-5" /> Rate Card Matrix
+                                </h2>
+                                {featureLocks.isSolo && (
+                                    <OrgSyncedTag to={orgPath('/settings?tab=financial&highlight=baseHourlyRate')} label="Edit Base Rates & Travel in Rates & Taxes" />
+                                )}
+                            </div>
 
                             {/* Standard Rate */}
                             <div className="p-4 bg-gray-50 rounded-lg">
-                                <h3 className="font-medium text-gray-900 mb-4">Standard Hourly Rate</h3>
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                                    <h3 className="font-medium text-gray-900">Standard Hourly Rate</h3>
+                                    {featureLocks.isSolo && <OrgSyncedTag to={orgPath('/settings?tab=financial&highlight=baseHourlyRate')} />}
+                                </div>
                                 <div className="max-w-xs relative">
                                     <span className="absolute left-3 top-3 text-gray-500">$</span>
                                     <input
                                         type="number"
-                                        value={rateCard.standardHourlyRate || ''}
+                                        value={featureLocks.isSolo ? orgSynced.standardHourlyRate : (rateCard.standardHourlyRate || '')}
                                         onChange={(e) => setRateCard({ ...rateCard, standardHourlyRate: parseFloat(e.target.value) || 0 })}
-                                        className="w-full border border-gray-300 rounded-lg p-3 pl-8"
+                                        disabled={featureLocks.isSolo}
+                                        className="w-full border border-gray-300 rounded-lg p-3 pl-8 disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
                                     />
                                 </div>
                             </div>
@@ -1596,53 +1914,72 @@ export const TechnicianProfile: React.FC = () => {
 
                             {/* Travel */}
                             <div className="p-4 bg-gray-50 rounded-lg border">
-                                <div className="flex items-center justify-between mb-4">
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                                     <h3 className="font-medium text-gray-900">Travel Rate</h3>
-                                    <label className="flex items-center gap-2">
-                                        <input
-                                            type="checkbox"
-                                            checked={!!rateCard.travel?.isActive}
-                                            onChange={(e) => setRateCard({
-                                                ...rateCard,
-                                                travel: e.target.checked 
-                                                    ? { isActive: true, amount: 0, type: 'flat' }
-                                                    : undefined
-                                            })}
-                                            className="w-5 h-5 rounded text-blue-600"
-                                        />
-                                        <span className="text-sm font-medium">Enable</span>
-                                    </label>
+                                    {featureLocks.isSolo ? (
+                                        <OrgSyncedTag to={orgPath('/settings?tab=financial&highlight=driveTimeCharge')} label="Edit Travel Fee in Rates & Taxes" />
+                                    ) : (
+                                        <label className="flex items-center gap-2">
+                                            <input
+                                                type="checkbox"
+                                                checked={!!rateCard.travel?.isActive}
+                                                onChange={(e) => setRateCard({
+                                                    ...rateCard,
+                                                    travel: e.target.checked 
+                                                        ? { isActive: true, amount: 0, type: 'flat' }
+                                                        : undefined
+                                                })}
+                                                className="w-5 h-5 rounded text-blue-600"
+                                            />
+                                            <span className="text-sm font-medium">Enable</span>
+                                        </label>
+                                    )}
                                 </div>
 
-                                {rateCard.travel?.isActive && (
-                                    <div className="grid md:grid-cols-2 gap-4 mt-4 max-w-lg">
-                                        <div>
-                                            <label className="block text-sm text-gray-700 mb-1">Type</label>
-                                            <select
-                                                value={rateCard.travel.type}
-                                                onChange={(e) => setRateCard({
-                                                    ...rateCard,
-                                                    travel: { ...rateCard.travel!, type: e.target.value as any }
-                                                })}
-                                                className="w-full border rounded-lg p-2"
-                                            >
-                                                <option value="flat">Per Mile / KM Rate</option>
-                                                <option value="hourly">Flat Travel Fee</option>
-                                            </select>
-                                        </div>
-                                        <div>
-                                            <label className="block text-sm text-gray-700 mb-1">Amount ($)</label>
-                                            <input
-                                                type="number"
-                                                value={rateCard.travel.amount || ''}
-                                                onChange={(e) => setRateCard({
-                                                    ...rateCard,
-                                                    travel: { ...rateCard.travel!, amount: parseFloat(e.target.value) || 0 }
-                                                })}
-                                                className="w-full border rounded-lg p-2"
-                                            />
-                                        </div>
+                                {featureLocks.isSolo ? (
+                                    <div className="max-w-xs relative">
+                                        <span className="absolute left-3 top-2.5 text-gray-500">$</span>
+                                        <input
+                                            type="number"
+                                            value={orgSynced.travelRate}
+                                            disabled
+                                            className="w-full border border-gray-300 rounded-lg p-2.5 pl-8 bg-slate-100 text-slate-600 cursor-not-allowed"
+                                        />
+                                        <p className="text-xs text-slate-500 mt-1">
+                                            Synced from Drive Time Cost / Travel Fee in Organization Settings → Rates, Taxes &amp; Deposits.
+                                        </p>
                                     </div>
+                                ) : (
+                                    rateCard.travel?.isActive && (
+                                        <div className="grid md:grid-cols-2 gap-4 mt-4 max-w-lg">
+                                            <div>
+                                                <label className="block text-sm text-gray-700 mb-1">Type</label>
+                                                <select
+                                                    value={rateCard.travel.type}
+                                                    onChange={(e) => setRateCard({
+                                                        ...rateCard,
+                                                        travel: { ...rateCard.travel!, type: e.target.value as any }
+                                                    })}
+                                                    className="w-full border rounded-lg p-2"
+                                                >
+                                                    <option value="flat">Per Mile / KM Rate</option>
+                                                    <option value="hourly">Flat Travel Fee</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="block text-sm text-gray-700 mb-1">Amount ($)</label>
+                                                <input
+                                                    type="number"
+                                                    value={rateCard.travel.amount || ''}
+                                                    onChange={(e) => setRateCard({
+                                                        ...rateCard,
+                                                        travel: { ...rateCard.travel!, amount: parseFloat(e.target.value) || 0 }
+                                                    })}
+                                                    className="w-full border rounded-lg p-2"
+                                                />
+                                            </div>
+                                        </div>
+                                    )
                                 )}
                             </div>
 

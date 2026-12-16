@@ -4,6 +4,7 @@ const twilio = require("twilio");
 import { getFlashModel, getLatestFlashModelName } from "../ai/aiConfig";
 import { logGeminiUsage } from "../billing";
 import { createAccessToken } from "../accessTokens";
+import { resolveOrgCustomerBaseUrl } from "../customDomainHelper";
 import {
     getApprovedA2pSmsNumber,
     resolveOutboundSmsSender,
@@ -22,7 +23,7 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 const GCLOUD_PROJECT_ID = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "maintenancemanager-c5533";
 const IS_SANDBOX_PROJECT = GCLOUD_PROJECT_ID.includes("-sb");
-const APP_URL = process.env.APP_URL || (IS_SANDBOX_PROJECT ? "https://dispatch-box-sb.web.app" : "https://dispatch-box.com");
+const APP_URL = process.env.APP_URL || (IS_SANDBOX_PROJECT ? (process.env.SANDBOX_APP_URL || "https://dispatch-box-sb.web.app") : "https://dispatch-box.com");
 const WEBHOOK_BASE_URL = `https://us-central1-${GCLOUD_PROJECT_ID}.cloudfunctions.net`;
 
 // Initialize Twilio
@@ -818,10 +819,12 @@ export const handleSMSStatusCallback = functions.https.onRequest(async (req, res
     try {
         const msgSnap = await db.collection("sms_messages").where("sid", "==", MessageSid).limit(1).get();
         let linkedQuoteId: string | null = null;
+        let msgBody = "";
         if (!msgSnap.empty) {
             const msgDoc = msgSnap.docs[0];
             const currentStatus = String(msgDoc.data().status || "").toLowerCase();
             linkedQuoteId = msgDoc.data().quoteId || null;
+            msgBody = String(msgDoc.data().body || "");
             // Ignore late/out-of-order Twilio status webhooks (e.g., cold-started 'queued' finishing after 'delivered')
             if ((SMS_STATUS_RANK[rawStatus] || 0) >= (SMS_STATUS_RANK[currentStatus] || 0)) {
                 await msgDoc.ref.update({
@@ -843,9 +846,12 @@ export const handleSMSStatusCallback = functions.https.onRequest(async (req, res
                 const updatedLog = deliveryLog.map((entry: any) => {
                     if (entry?.sid === MessageSid) {
                         matched = true;
-                        const failureDetail = ErrorCode
-                            ? `Twilio error ${ErrorCode}: ${ErrorMessage || "Carrier rejected message"}`
-                            : (ErrorMessage || entry.details);
+                        const isCarrierWebAppFilter = String(ErrorCode || "") === "30007" && msgBody.includes(".web.app");
+                        const failureDetail = isCarrierWebAppFilter
+                            ? `Twilio error 30007: Carrier rejected .web.app URL (${ErrorMessage || "Carrier violation"}). Production sends via dispatch-box.com cleanly; for Sandbox SMS, connect a custom subdomain (e.g. sb.dispatch-box.com) or verify your portal domain.`
+                            : ErrorCode
+                                ? `Twilio error ${ErrorCode}: ${ErrorMessage || "Carrier rejected message"}`
+                                : (ErrorMessage || entry.details);
                         return {
                             ...entry,
                             status: mappedQuoteStatus,
@@ -935,7 +941,8 @@ export const sendDirectSMS = functions.https.onCall(async (data, context) => {
                 });
             }
 
-            const baseOrigin = normalizeCustomerBaseUrl(baseUrl || APP_URL, IS_SANDBOX_PROJECT);
+            const defaultBaseOrigin = normalizeCustomerBaseUrl(baseUrl || APP_URL, IS_SANDBOX_PROJECT);
+            const baseOrigin = resolveOrgCustomerBaseUrl(orgData, defaultBaseOrigin, GCLOUD_PROJECT_ID);
             resolvedQuoteUrl = `${baseOrigin}/t/${resolvedToken}`;
             finalBody = buildQuoteSmsBody({
                 orgName,

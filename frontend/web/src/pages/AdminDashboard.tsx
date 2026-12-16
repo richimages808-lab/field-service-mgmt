@@ -122,7 +122,7 @@ export const AdminDashboard: React.FC = () => {
         const q = query(
             quotesRef,
             where('org_id', '==', orgId),
-            where('status', '==', 'tech_review')
+            where('status', 'in', ['tech_review', 'draft'])
         );
 
         const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -907,7 +907,11 @@ export const AdminDashboard: React.FC = () => {
                 requestorPhone: q.customer?.phone,
                 requestorEmail: q.customer?.email,
                 address: q.customer?.address,
-                description: latestNote?.text || 'Change request submitted.',
+                description:
+                    latestNote?.text ||
+                    (q.status === 'draft'
+                        ? (q.customerScopeSummary || 'Customer quote request prepared by AI — ready for review & approval.')
+                        : 'Change request submitted.'),
                 photoUrls: [] as string[],
                 createdAt: q.updatedAt?.toDate?.() || q.createdAt?.toDate?.() || new Date(),
                 urgency: 'medium',

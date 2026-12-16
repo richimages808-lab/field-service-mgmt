@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, onSnapshot, doc, updateDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Job } from '../types';
 import { useAuth } from '../auth/AuthProvider';
@@ -21,12 +21,11 @@ export const PendingJobsQueue: React.FC<PendingJobsQueueProps> = ({ onSelectJob 
 
         console.log('[PendingJobsQueue] Starting to fetch jobs for org:', user.org_id);
 
-        // Query for jobs that need review (status: pending)
+        // Query for jobs awaiting intake review or quote review/approval
         const q = query(
             collection(db, 'jobs'),
             where('org_id', '==', user.org_id),
-            where('status', '==', 'pending'),
-            orderBy('createdAt', 'desc')
+            where('status', 'in', ['pending', 'quote_pending'])
         );
 
         const unsubscribe = onSnapshot(q, async (snapshot) => {
@@ -37,8 +36,8 @@ export const PendingJobsQueue: React.FC<PendingJobsQueueProps> = ({ onSelectJob 
                 const jobData = { id: docSnap.id, ...docSnap.data() } as Job;
                 console.log('[PendingJobsQueue] Processing job:', jobData.id, jobData.customer?.name);
 
-                // Initialize intake review if not exists
-                if (!jobData.intakeReview) {
+                // Initialize intake review only for raw 'pending' jobs (not quote_pending with an AI quote)
+                if (jobData.status === 'pending' && !jobData.intakeReview) {
                     jobData.intakeReview = {
                         status: 'new',
                         questionsForCustomer: []
@@ -72,6 +71,11 @@ export const PendingJobsQueue: React.FC<PendingJobsQueueProps> = ({ onSelectJob 
                 jobs.push(jobData);
             }
 
+            jobs.sort((a: any, b: any) => {
+                const getMs = (raw: any) =>
+                    raw?.toMillis?.() ?? (typeof raw?.seconds === 'number' ? raw.seconds * 1000 : new Date(raw || 0).getTime()) ?? 0;
+                return (getMs(b.createdAt) || 0) - (getMs(a.createdAt) || 0);
+            });
             console.log('[PendingJobsQueue] Setting pending jobs:', jobs.length);
             setPendingJobs(jobs);
             setLoading(false);
@@ -214,7 +218,12 @@ export const PendingJobsQueue: React.FC<PendingJobsQueueProps> = ({ onSelectJob 
                                         </p>
                                     </div>
                                 </div>
-                                <div className="flex items-center gap-2 mt-2">
+                                <div className="flex flex-wrap items-center gap-2 mt-2">
+                                    {job.status === 'quote_pending' && (
+                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">
+                                            Quote Draft Ready
+                                        </span>
+                                    )}
                                     {getStatusBadge(job.intakeReview?.status || 'new')}
                                     {job.intakeReview?.aiRecommendation &&
                                         getPriorityBadge(job.intakeReview.aiRecommendation.priority)

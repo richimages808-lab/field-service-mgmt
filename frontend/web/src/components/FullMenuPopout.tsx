@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
 import { useOrgPath } from '../lib/orgRouting';
+import { canAccessOrgSetup } from '../lib/techProfileMode';
 import { usePlanFeatures } from '../hooks/usePlanFeatures';
 import { useLayoutMode, LAYOUT_PRESETS, LayoutMode } from '../context/LayoutModeContext';
 import {
@@ -77,6 +78,13 @@ export const FullMenuPopout: React.FC<FullMenuPopoutProps> = ({ isOpen, onClose 
     const searchInputRef = useRef<HTMLInputElement>(null);
 
     const role = (user as any)?.role || 'technician';
+    const canViewOrgSetup = canAccessOrgSetup({
+        userTechType: (user as any)?.techType,
+        orgPlan: organization?.plan,
+        orgWorkflowMode: organization?.settings?.workflowMode,
+        maxTechs: organization?.maxTechs,
+        role,
+    });
     const isSiteAdmin = user?.site_admin === true || user?.email?.toLowerCase() === 'rich@richheaton.com';
 
     // Focus search input when popout opens & lock body scroll
@@ -301,29 +309,31 @@ export const FullMenuPopout: React.FC<FullMenuPopoutProps> = ({ isOpen, onClose 
                     path: '/reports',
                     icon: BarChart2
                 },
-                {
-                    id: 'setup-checklist',
-                    title: 'Setup Checklist',
-                    description: 'Complete 10 core business settings & feature checks',
-                    path: '/settings?tab=onboarding',
-                    icon: Sparkles,
-                    badge: 'Setup'
-                },
-                {
-                    id: 'layout-setup',
-                    title: 'Navigation & Layout Style',
-                    description: 'Customize workspace navigation mode & workflow layout',
-                    path: '/settings?tab=layout',
-                    icon: LayoutGrid,
-                    badge: 'New'
-                },
-                {
-                    id: 'org-settings',
-                    title: 'Organization Settings',
-                    description: 'Company profile, branding, scheduling rules & modules',
-                    path: '/settings',
-                    icon: Settings
-                }
+                ...(canViewOrgSetup ? [
+                    {
+                        id: 'setup-checklist',
+                        title: 'Setup Checklist',
+                        description: 'Complete 10 core business settings & feature checks',
+                        path: '/settings?tab=onboarding',
+                        icon: Sparkles,
+                        badge: 'Setup'
+                    },
+                    {
+                        id: 'layout-setup',
+                        title: 'Navigation & Layout Style',
+                        description: 'Customize workspace navigation mode & workflow layout',
+                        path: '/settings?tab=layout',
+                        icon: LayoutGrid,
+                        badge: 'New'
+                    },
+                    {
+                        id: 'org-settings',
+                        title: 'Organization Settings',
+                        description: 'Company profile, branding, scheduling rules & modules',
+                        path: '/settings',
+                        icon: Settings
+                    }
+                ] : [])
             ]
         }
     ];

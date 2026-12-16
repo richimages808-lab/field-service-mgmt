@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
+import { extractCustomDomainString } from '../lib/customDomainHelper';
 import {
     Globe, Mail, MessageSquare, Mic, ArrowRight, Check, X,
     Loader2, ExternalLink, Settings, Zap, Shield, Crown
@@ -132,10 +133,14 @@ export const AddOns: React.FC = () => {
                     const hasActiveEmail = !!data.emailEnabled || !!emailPrefix || !!data.outboundEmail?.fromEmail;
                     const hasActiveAiPhone = !!data.aiPhoneEnabled || !!data.vapiAssistantId || (!!data.callbackMode && data.callbackMode !== 'none') || hasActiveSms;
 
+                    const resolvedCustomDomain =
+                        extractCustomDomainString(data.customDomain) ||
+                        extractCustomDomainString(data.domainConfig?.domain);
+
                     setAddonStatus({
                         domain: {
-                            enabled: !!data.customDomain || !!data.domainConfig?.domain,
-                            domain: data.customDomain || data.domainConfig?.domain,
+                            enabled: !!resolvedCustomDomain,
+                            domain: resolvedCustomDomain || undefined,
                         },
                         email: {
                             enabled: hasActiveEmail,

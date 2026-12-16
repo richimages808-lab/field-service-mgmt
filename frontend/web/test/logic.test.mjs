@@ -21,12 +21,15 @@ function load(name) {
 }
 
 const { buildInvoice, normalizeTaxRate, actualLaborMinutes } = load('invoiceBuilder');
-const { getJobStage, isAwaitingSchedule } = load('jobStage');
+const { getJobStage, isAwaitingSchedule, isPendingIntakeOrQuoteJob, formatSafeDateLabel } = load('jobStage');
 const { isTermsAgreementRequired, isQuotePendingTechReview, formatCustomerScopeOfWork, getConfiguredRegions, appendRegionVersionSnapshot } = load('quoteTerms');
 const { buildLegalDocxBytes, buildLegalDocumentFilename, sanitizePdfText, buildLegalDocumentMailtoUrl } = load('legalDocExport');
 const { resolveAutomationSettings, buildAutomationUpdatePayload } = load('automationModes');
 const { resolveOrgHourlyRate, resolveOrgMaterialMarkup, resolveOrgTravelFee, getTradeAutoFillPresets } = load('rateResolution');
 const { formatServiceEmailAddress, extractAliasLabel, formatAliasEmailAddress, buildStoredAliasEntry } = load('emailAddressUtils');
+const { normalizeHostnameInput, extractApexDomain, isValidHostnameInput, extractCustomDomainString, isPlatformHost, buildPortalUrlFromOrg, REGISTRAR_TIPS, resolvePortalLoginButtonText, formatPortalAuthError, buildBindZoneFile } = load('customDomainHelper');
+const { isSoloTechnicianAccount, canAccessOrgSetup, getTechProfileFeatureLocks, resolveSoloOrgSyncedProfile } = load('techProfileMode');
+const { normalizeTotpCode, isValidTotpCode, normalizeMfaDisplayName, normalizePhoneE164, isValidPhoneE164, getPreferredMfaHintIndex, formatMfaHintLabel, formatMfaError } = load('mfaHelper');
 
 // ── invoiceBuilder ─────────────────────────────────────────
 test('fixed: quote lines, skip unselected optional + company expense, discount, tax, deposit', () => {
@@ -271,4 +274,211 @@ test('legalDocExport & quoteTerms: exports valid .docx ZIP, sanitizes French PDF
 
     const mailto = buildLegalDocumentMailtoUrl(payload, 'counsel@example.com');
     assert.match(mailto, /^mailto:counsel%40example\.com\?subject=/);
+});
+
+// ── customDomainHelper ─────────────────────────────────────
+test('customDomainHelper: distinguishes platform hosts vs customer portal domains and normalizes portal URLs', () => {
+    assert.equal(normalizeHostnameInput('https://Portal.IslandFlow.com/'), 'portal.islandflow.com');
+    assert.equal(extractApexDomain('portal.islandflow.com'), 'islandflow.com');
+    assert.equal(isValidHostnameInput('portal.islandflow.com'), true);
+    assert.equal(isValidHostnameInput('not-a-domain'), false);
+
+    assert.equal(isPlatformHost('dispatch-box.com'), true);
+    assert.equal(isPlatformHost('sb.dispatch-box.com'), true);
+    assert.equal(isPlatformHost('dispatch-box-sb.web.app'), true);
+    assert.equal(isPlatformHost('localhost'), true);
+    assert.equal(isPlatformHost('portal.islandflow.com'), false);
+    assert.equal(isPlatformHost('islandflow.com'), false);
+
+    assert.equal(extractCustomDomainString({ domain: 'portal.islandflow.com' }), 'portal.islandflow.com');
+    // Unverified or paused custom domain safely keeps default DispatchBox URL
+    assert.equal(
+        buildPortalUrlFromOrg({ customDomain: 'portal.islandflow.com', slug: 'island-flow' }, 'https://dispatch-box.com'),
+        'https://dispatch-box.com/portal/login?org=island-flow'
+    );
+    assert.equal(
+        buildPortalUrlFromOrg(
+            { customDomain: 'portal.islandflow.com', customDomainConfig: { websiteVerified: true, paused: true }, slug: 'island-flow' },
+            'https://dispatch-box.com'
+        ),
+        'https://dispatch-box.com/portal/login?org=island-flow'
+    );
+    assert.equal(
+        buildPortalUrlFromOrg(
+            { customDomain: 'portal.islandflow.com', customDomainConfig: { websiteVerified: true, paused: false }, slug: 'island-flow' },
+            'https://dispatch-box.com'
+        ),
+        'https://portal.islandflow.com'
+    );
+    assert.ok(REGISTRAR_TIPS.some((r) => r.id === 'godaddy' && r.whereToClick.includes('DNS')));
+    assert.ok(REGISTRAR_TIPS.some((r) => r.id === 'cloudflare' && /DNS only/i.test(r.note)));
+    assert.ok(REGISTRAR_TIPS.some((r) => r.id === 'wix'));
+
+    assert.equal(resolvePortalLoginButtonText(undefined), 'Email Me a Sign-In Link');
+    assert.equal(resolvePortalLoginButtonText('Send Magic Link'), 'Email Me a Sign-In Link');
+    assert.equal(resolvePortalLoginButtonText('Sign In With Email'), 'Sign In With Email');
+
+    const opErr = formatPortalAuthError('auth/operation-not-allowed');
+    assert.equal(opErr.shouldSwitchToPassword, true);
+    assert.match(opErr.userMessage, /password account/i);
+
+    const zoneText = buildBindZoneFile('corp-pm.com', [
+        { type: 'CNAME', host: 'portal.corp-pm.com', shortHost: 'portal', value: 'dispatch-box-sb.web.app', purpose: 'Portal', category: 'website', required: true },
+        { type: 'TXT', host: '_dispatchbox.corp-pm.com', shortHost: '_dispatchbox', value: 'dispatchbox-verify=123', purpose: 'Verify', category: 'verification', required: true },
+        { type: 'MX', host: 'inbound.corp-pm.com', shortHost: 'inbound', value: 'mx.sendgrid.net', priority: 10, purpose: 'Inbound', category: 'inbound_email', required: false },
+    ]);
+    assert.match(zoneText, /^\$ORIGIN corp-pm\.com\./m);
+    assert.match(zoneText, /portal\t300\tIN\tCNAME\tdispatch-box-sb\.web\.app\. ; cf_tags=cf-proxied:false/);
+    assert.match(zoneText, /_dispatchbox\t300\tIN\tTXT\t"dispatchbox-verify=123"/);
+    assert.match(zoneText, /inbound\t300\tIN\tMX\t10\tmx\.sendgrid\.net\./);
+});
+
+// ── techProfileMode ────────────────────────────────────────
+test('techProfileMode: detects solo accounts and locks only team/employer features while keeping full layout', () => {
+    assert.equal(
+        isSoloTechnicianAccount({ userTechType: 'solopreneur', profileTechType: 'corporate', role: 'technician' }),
+        true
+    );
+    assert.equal(
+        isSoloTechnicianAccount({ orgPlan: 'individual', role: 'technician' }),
+        true
+    );
+    assert.equal(
+        isSoloTechnicianAccount({ profileTechType: 'corporate', orgPlan: 'small_business', role: 'technician' }),
+        false
+    );
+
+    const soloLocks = getTechProfileFeatureLocks({
+        userTechType: 'solopreneur',
+        profileTechType: 'corporate',
+        role: 'technician',
+        isSelf: true,
+    });
+    assert.equal(soloLocks.isSolo, true);
+    assert.equal(soloLocks.badgeLabel, 'Solo Operator');
+    assert.equal(soloLocks.companyWarehouseTools.disabled, true);
+    assert.equal(soloLocks.employerPaySchedule.disabled, true);
+    assert.equal(soloLocks.employeeWageRates.disabled, true);
+    assert.equal(soloLocks.contractorW9.disabled, true);
+    assert.equal(soloLocks.dispatcherJobAssignments.disabled, true);
+    assert.equal(soloLocks.archiveTechAction.disabled, true);
+
+    const corpDispatcherView = getTechProfileFeatureLocks({
+        profileTechType: 'corporate',
+        orgPlan: 'small_business',
+        role: 'technician',
+        isSelf: false,
+    });
+    assert.equal(corpDispatcherView.isSolo, false);
+    assert.equal(corpDispatcherView.badgeLabel, 'Employee');
+    assert.equal(corpDispatcherView.companyWarehouseTools.disabled, false);
+    assert.equal(corpDispatcherView.employerPaySchedule.disabled, false);
+    assert.equal(corpDispatcherView.employeeWageRates.disabled, false);
+    assert.equal(corpDispatcherView.contractorW9.disabled, false);
+    assert.equal(corpDispatcherView.dispatcherJobAssignments.disabled, false);
+    assert.equal(corpDispatcherView.archiveTechAction.disabled, false);
+
+    assert.equal(canAccessOrgSetup({ role: 'admin', orgPlan: 'small_business' }), true);
+    assert.equal(canAccessOrgSetup({ role: 'dispatcher', orgPlan: 'enterprise' }), true);
+    assert.equal(canAccessOrgSetup({ role: 'technician', userTechType: 'solopreneur', orgPlan: 'individual' }), true);
+    assert.equal(canAccessOrgSetup({ role: 'technician', userTechType: 'corporate', orgPlan: 'small_business' }), false);
+
+    const synced = resolveSoloOrgSyncedProfile({
+        settings: {
+            phone: '(808) 555-9999',
+            businessType: 'Electrical',
+            servicesOffered: [
+                { name: 'Panel Upgrade', active: true },
+                { name: 'Old Disabled Item', active: false },
+            ],
+            primaryServiceLocation: {
+                street: '500 Ala Moana Blvd',
+                city: 'Honolulu',
+                state: 'HI',
+                zip: '96813',
+                radiusMiles: 45,
+            },
+            serviceAreas: ['Honolulu', 'Kailua'],
+            operatingHoursStart: 7,
+            operatingHoursEnd: 18,
+            timezone: 'Pacific/Honolulu',
+        },
+        rateCard: {
+            baseHourlyRate: 145,
+            driveTimeCharge: 55,
+        },
+    });
+    assert.equal(synced.phone, '(808) 555-9999');
+    assert.equal(synced.homeAddress, '500 Ala Moana Blvd, Honolulu, HI 96813');
+    assert.deepEqual(synced.skills, ['Panel Upgrade']);
+    assert.equal(synced.calloutFee, 55);
+    assert.equal(synced.standardHourlyRate, 145);
+    assert.equal(synced.travelRate, 55);
+    assert.equal(synced.maxTravelDistance, 45);
+    assert.equal(synced.serviceAreas.length, 2);
+    assert.equal(synced.serviceAreas[0].city, 'Honolulu');
+    assert.equal(synced.operatingStartTime, '07:00');
+    assert.equal(synced.operatingEndTime, '18:00');
+});
+
+// ── mfaHelper ──────────────────────────────────────────────
+test('mfaHelper: normalizes and validates 6-digit TOTP codes and labels', () => {
+    assert.equal(normalizeTotpCode(' 123-456 '), '123456');
+    assert.equal(normalizeTotpCode('98ab7654321'), '987654');
+    assert.equal(isValidTotpCode('123 456'), true);
+    assert.equal(isValidTotpCode('12345'), false);
+
+    assert.equal(normalizeMfaDisplayName('   '), 'Authenticator App');
+    assert.equal(normalizeMfaDisplayName('  Work   iPhone  '), 'Work iPhone');
+});
+
+test('mfaHelper: normalizes US and international E.164 phone numbers', () => {
+    assert.equal(normalizePhoneE164('(808) 555-0123'), '+18085550123');
+    assert.equal(normalizePhoneE164('1-808-555-0123'), '+18085550123');
+    assert.equal(normalizePhoneE164('+44 20 7946 0958'), '+442079460958');
+    assert.equal(isValidPhoneE164('(808) 555-0123'), true);
+    assert.equal(isValidPhoneE164('12345'), false);
+});
+
+test('mfaHelper: prefers TOTP hint over SMS and formats hint labels + errors', () => {
+    assert.equal(getPreferredMfaHintIndex([]), -1);
+    assert.equal(
+        getPreferredMfaHintIndex([
+            { factorId: 'phone' },
+            { factorId: 'totp' },
+        ]),
+        1
+    );
+    assert.equal(getPreferredMfaHintIndex([{ factorId: 'phone' }]), 0);
+
+    assert.equal(
+        formatMfaHintLabel({ factorId: 'totp', displayName: 'iPhone Passwords' }),
+        'iPhone Passwords (Authenticator App)'
+    );
+    assert.equal(
+        formatMfaHintLabel({ factorId: 'phone', phoneNumber: '+18085550123' }),
+        'SMS (+18085550123)'
+    );
+
+    const reauthErr = formatMfaError('auth/requires-recent-login');
+    assert.equal(reauthErr.requiresReauth, true);
+    assert.equal(reauthErr.requiresEmailVerification, false);
+
+    const verifyEmailErr = formatMfaError('auth/unverified-email');
+    assert.equal(verifyEmailErr.requiresEmailVerification, true);
+    assert.equal(verifyEmailErr.requiresReauth, false);
+
+    const badOtpErr = formatMfaError('auth/invalid-verification-code');
+    assert.equal(badOtpErr.codeInvalid, true);
+});
+
+test('jobStage: treats quote_pending as pending intake/quote request and formats invalid/empty date safely', () => {
+    assert.equal(isPendingIntakeOrQuoteJob({ status: 'pending' }), true);
+    assert.equal(isPendingIntakeOrQuoteJob({ status: 'quote_pending' }), true);
+    assert.equal(isPendingIntakeOrQuoteJob({ status: 'quote_pending', archived: true }), false);
+    assert.equal(isPendingIntakeOrQuoteJob({ status: 'scheduled' }), false);
+
+    assert.equal(formatSafeDateLabel({}, ''), '');
+    assert.equal(formatSafeDateLabel(undefined, 'Unknown'), 'Unknown');
+    assert.equal(formatSafeDateLabel({ seconds: 1797457600 }, ''), new Date(1797457600 * 1000).toLocaleDateString());
 });

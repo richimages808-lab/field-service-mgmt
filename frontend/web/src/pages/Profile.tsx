@@ -4,6 +4,7 @@ import { db } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
 import { UserProfile } from '../types';
 import { User, Mail, Phone, MapPin, Save, Wrench, Briefcase, X } from 'lucide-react';
+import { MfaEnrollmentCard } from '../components/auth/MfaEnrollmentCard';
 
 export const Profile: React.FC = () => {
     const { user } = useAuth();
@@ -295,6 +296,10 @@ export const Profile: React.FC = () => {
                             </button>
                         </div>
                     </form>
+                </div>
+
+                <div className="mt-6">
+                    <MfaEnrollmentCard subtitle="Require a 6-digit Authenticator App or SMS verification code when signing into your staff account." />
                 </div>
             </div>
         </div>

@@ -7,82 +7,146 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import {
     signInWithEmailAndPassword,
+    createUserWithEmailAndPassword,
+    sendPasswordResetEmail,
     isSignInWithEmailLink,
     signInWithEmailLink,
-    sendSignInLinkToEmail
+    sendSignInLinkToEmail,
+    getMultiFactorResolver,
+    MultiFactorResolver
 } from 'firebase/auth';
-import { auth, db } from '../../firebase';
-import { doc, getDoc } from 'firebase/firestore';
+import { MfaChallengeModal } from '../../components/auth/MfaChallengeModal';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions } from '../../firebase';
 import { Organization } from '../../types';
+import {
+    formatPortalAuthError,
+    isPlatformHost,
+    resolveCustomDomainTenant,
+    resolvePortalLoginButtonText
+} from '../../lib/customDomainHelper';
 import toast from 'react-hot-toast';
 import { Globe, Facebook, Instagram } from 'lucide-react';
 
 interface Props {
     previewOverride?: any;
+    overrideSlug?: string;
 }
 
-export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
+export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride, overrideSlug }) => {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
-    const orgSlug = searchParams.get('org');
+    const orgSlug = searchParams.get('org') || overrideSlug || null;
+    const [resolvedSlug, setResolvedSlug] = useState<string | null>(orgSlug);
 
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
+    const [fullName, setFullName] = useState('');
     const [loading, setLoading] = useState(false);
     const [organization, setOrganization] = useState<Organization | null>(null);
     const [showPasswordField, setShowPasswordField] = useState(false);
-    const [magicLinkSent, setMagicLinkSent] = useState(false);
+    const [isSignUpMode, setIsSignUpMode] = useState(false);
+    const [authNotice, setAuthNotice] = useState<string | null>(null);
+    const [signInLinkSent, setSignInLinkSent] = useState(false);
+    const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
+    const [pendingEmailLinkFinish, setPendingEmailLinkFinish] = useState(false);
 
-    // Handle magic link sign-in
+    const ensurePortalSession = async (nameOverride?: string) => {
+        try {
+            const ensureFn = httpsCallable<any, any>(functions, 'ensureCustomerPortalSession');
+            await ensureFn({
+                orgId: organization?.id || null,
+                slug: resolvedSlug || orgSlug || null,
+                name: nameOverride || undefined,
+            });
+            await auth.currentUser?.getIdToken(true);
+        } catch (err) {
+            console.warn('[CustomerPortalLogin] Session link check:', err);
+        }
+    };
+
+    // Handle email sign-in link completion
     useEffect(() => {
         if (isSignInWithEmailLink(auth, window.location.href)) {
             let storedEmail = window.localStorage.getItem('portalSignInEmail');
 
             if (!storedEmail) {
-                storedEmail = window.prompt('Please enter your email for confirmation');
+                storedEmail = window.prompt('Please enter your email address to confirm sign-in');
             }
 
             if (storedEmail) {
                 setLoading(true);
                 signInWithEmailLink(auth, storedEmail, window.location.href)
-                    .then(() => {
+                    .then(async () => {
                         window.localStorage.removeItem('portalSignInEmail');
+                        await ensurePortalSession();
                         toast.success('Successfully signed in!');
                         navigate('/portal');
                     })
                     .catch((error) => {
-                        toast.error('Failed to sign in with link');
+                        if (error?.code === 'auth/multi-factor-auth-required') {
+                            try {
+                                setPendingEmailLinkFinish(true);
+                                setMfaResolver(getMultiFactorResolver(auth, error));
+                                return;
+                            } catch (resolverErr) {
+                                console.error('[CustomerPortalLogin] MFA resolver error:', resolverErr);
+                            }
+                        }
+                        const summary = formatPortalAuthError(error?.code, error?.message);
+                        setAuthNotice(summary.userMessage);
+                        toast.error(summary.userMessage);
                         console.error(error);
                     })
                     .finally(() => setLoading(false));
             }
         }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [navigate]);
 
-    // Load organization branding if org slug provided
+    // Load organization branding via ?org=slug OR custom domain hostname
     useEffect(() => {
         const loadOrg = async () => {
-            if (!orgSlug) return;
-
             try {
-                // Query Firestore for the organization by slug
-                const { collection, query, where, getDocs } = await import('firebase/firestore');
-                const orgsRef = collection(db, 'organizations');
-                const q = query(orgsRef, where('slug', '==', orgSlug));
-                const snapshot = await getDocs(q);
+                let effectiveSlug = orgSlug;
+                let fallbackTenant: Awaited<ReturnType<typeof resolveCustomDomainTenant>> = null;
 
-                if (!snapshot.empty) {
-                    const orgDoc = snapshot.docs[0];
-                    setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
-                } else {
-                    console.warn(`No organization found for slug: ${orgSlug}`);
+                if (!effectiveSlug && !isPlatformHost()) {
+                    fallbackTenant = await resolveCustomDomainTenant(db);
+                    effectiveSlug = fallbackTenant?.slug || null;
+                }
+
+                if (effectiveSlug) {
+                    setResolvedSlug(effectiveSlug);
+                }
+
+                if (effectiveSlug) {
+                    const { collection, query, where, getDocs } = await import('firebase/firestore');
+                    const orgsRef = collection(db, 'organizations');
+                    const q = query(orgsRef, where('slug', '==', effectiveSlug));
+                    const snapshot = await getDocs(q);
+
+                    if (!snapshot.empty) {
+                        const orgDoc = snapshot.docs[0];
+                        setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
+                        return;
+                    }
+                }
+
+                if (fallbackTenant) {
+                    setOrganization({
+                        id: fallbackTenant.orgId,
+                        name: fallbackTenant.name,
+                        slug: fallbackTenant.slug,
+                        branding: fallbackTenant.branding,
+                    } as Organization);
                 }
             } catch (error) {
-                console.error('Error loading organization by slug:', error);
+                console.error('Error loading organization for portal login:', error);
             }
         };
 
-        loadOrg();
+        void loadOrg();
     }, [orgSlug]);
 
     const displayOrg = previewOverride || organization;
@@ -99,49 +163,93 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
         }
     }, [displayOrg?.branding?.fontFamily]);
 
-    const handleMagicLinkRequest = async (e: React.FormEvent) => {
+    const handleSignInLinkRequest = async (e: React.FormEvent) => {
         e.preventDefault();
+        setAuthNotice(null);
 
         if (!email) {
-            toast.error('Please enter your email');
+            toast.error('Please enter your email address');
             return;
         }
 
         setLoading(true);
 
         try {
+            const targetSlug = resolvedSlug || orgSlug;
             const actionCodeSettings = {
-                url: `${window.location.origin}/portal/login${orgSlug ? `?org=${orgSlug}` : ''}`,
+                url: `${window.location.origin}/portal/login${targetSlug ? `?org=${targetSlug}` : ''}`,
                 handleCodeInApp: true
             };
 
             await sendSignInLinkToEmail(auth, email, actionCodeSettings);
             window.localStorage.setItem('portalSignInEmail', email);
-            setMagicLinkSent(true);
-            toast.success('Check your email for the sign-in link!');
+            setSignInLinkSent(true);
+            toast.success('Check your email for your sign-in link!');
         } catch (error: any) {
-            toast.error(error.message || 'Failed to send sign-in link');
+            const summary = formatPortalAuthError(error?.code, error?.message);
+            setAuthNotice(summary.userMessage);
+            if (summary.shouldSwitchToPassword) {
+                setShowPasswordField(true);
+                setIsSignUpMode(true);
+            }
+            toast.error(summary.userMessage);
         } finally {
             setLoading(false);
         }
     };
 
-    const handlePasswordLogin = async (e: React.FormEvent) => {
+    const handlePasswordAuth = async (e: React.FormEvent) => {
         e.preventDefault();
+        setAuthNotice(null);
 
         if (!email || !password) {
-            toast.error('Please enter email and password');
+            toast.error('Please enter your email and password');
             return;
         }
 
         setLoading(true);
 
         try {
-            await signInWithEmailAndPassword(auth, email, password);
-            toast.success('Successfully signed in!');
+            if (isSignUpMode) {
+                await createUserWithEmailAndPassword(auth, email, password);
+                await ensurePortalSession(fullName.trim() || undefined);
+                toast.success('Portal account created and signed in!');
+            } else {
+                await signInWithEmailAndPassword(auth, email, password);
+                await ensurePortalSession();
+                toast.success('Successfully signed in!');
+            }
             navigate('/portal');
         } catch (error: any) {
-            toast.error(error.message || 'Failed to sign in');
+            if (error?.code === 'auth/multi-factor-auth-required') {
+                try {
+                    setPendingEmailLinkFinish(false);
+                    setMfaResolver(getMultiFactorResolver(auth, error));
+                    return;
+                } catch (resolverErr) {
+                    console.error('[CustomerPortalLogin] Password MFA resolver error:', resolverErr);
+                }
+            }
+            const summary = formatPortalAuthError(error?.code, error?.message);
+            setAuthNotice(summary.userMessage);
+            toast.error(summary.userMessage);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handlePasswordReset = async () => {
+        if (!email) {
+            toast.error('Enter your email address first so we can send a password reset link');
+            return;
+        }
+        setLoading(true);
+        try {
+            await sendPasswordResetEmail(auth, email);
+            toast.success(`Password reset email sent to ${email}`);
+        } catch (error: any) {
+            const summary = formatPortalAuthError(error?.code, error?.message);
+            toast.error(summary.userMessage);
         } finally {
             setLoading(false);
         }
@@ -154,10 +262,11 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
     const welcomeMessage = displayOrg?.branding?.welcomeMessage || 'Sign in to view your service history, invoices, and more.';
     const socialLinks = displayOrg?.branding?.socialLinks;
     const buttonStyle = displayOrg?.branding?.buttonStyle || 'rounded';
-    const buttonText = displayOrg?.branding?.buttonText || 'Send Magic Link';
+    const buttonText = resolvePortalLoginButtonText(displayOrg?.branding?.buttonText);
     const headerSubtitle = displayOrg?.branding?.headerSubtitle || 'Service History & Account';
     const tagline = displayOrg?.branding?.tagline || '';
     const buttonRadius = buttonStyle === 'pill' ? '999px' : buttonStyle === 'square' ? '0px' : '8px';
+    const guestSlug = resolvedSlug || orgSlug || displayOrg?.slug || null;
 
     return (
         <div style={{ fontFamily }} className={`min-h-screen ${!heroImage ? 'bg-gradient-to-br from-blue-50 via-white to-blue-50' : 'bg-gray-900'} relative flex`}>
@@ -206,7 +315,7 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                         />
 
                         <div className="p-8">
-                            {magicLinkSent ? (
+                            {signInLinkSent ? (
                                 <div className="text-center">
                                     <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
                                         <svg className="w-8 h-8 text-green-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -215,10 +324,10 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                                     </div>
                                     <h2 className="text-2xl font-bold text-gray-900 mb-2">Check Your Email</h2>
                                     <p className="text-gray-600 mb-6">
-                                        We sent a sign-in link to <strong>{email}</strong>
+                                        We sent a one-click sign-in link to <strong>{email}</strong>
                                     </p>
                                     <button
-                                        onClick={() => setMagicLinkSent(false)}
+                                        onClick={() => setSignInLinkSent(false)}
                                         className="text-blue-600 hover:text-blue-800 font-medium"
                                         style={{ color: primaryColor }}
                                     >
@@ -231,12 +340,33 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                                     {tagline && (
                                         <p className="text-sm font-medium mb-2" style={{ color: primaryColor }}>{tagline}</p>
                                     )}
-                                    <p className="text-gray-600 mb-8 leading-relaxed whitespace-pre-wrap">
+                                    <p className="text-gray-600 mb-6 leading-relaxed whitespace-pre-wrap">
                                         {welcomeMessage}
                                     </p>
 
-                                    <form onSubmit={showPasswordField ? handlePasswordLogin : handleMagicLinkRequest}>
+                                    {authNotice && (
+                                        <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+                                            {authNotice}
+                                        </div>
+                                    )}
+
+                                    <form onSubmit={showPasswordField ? handlePasswordAuth : handleSignInLinkRequest}>
                                         <div className="space-y-4">
+                                            {showPasswordField && isSignUpMode && (
+                                                <div>
+                                                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                                                        Full Name
+                                                    </label>
+                                                    <input
+                                                        type="text"
+                                                        value={fullName}
+                                                        onChange={(e) => setFullName(e.target.value)}
+                                                        placeholder="Jane Smith"
+                                                        className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition"
+                                                    />
+                                                </div>
+                                            )}
+
                                             <div>
                                                 <label className="block text-sm font-medium text-gray-700 mb-1">
                                                     Email Address
@@ -253,14 +383,27 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
 
                                             {showPasswordField && (
                                                 <div>
-                                                    <label className="block text-sm font-medium text-gray-700 mb-1">
-                                                        Password
-                                                    </label>
+                                                    <div className="flex items-center justify-between mb-1">
+                                                        <label className="block text-sm font-medium text-gray-700">
+                                                            Password
+                                                        </label>
+                                                        {!isSignUpMode && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={handlePasswordReset}
+                                                                className="text-xs font-medium text-blue-600 hover:underline"
+                                                                style={{ color: primaryColor }}
+                                                            >
+                                                                Forgot password?
+                                                            </button>
+                                                        )}
+                                                    </div>
                                                     <input
                                                         type="password"
                                                         value={password}
                                                         onChange={(e) => setPassword(e.target.value)}
                                                         placeholder="••••••••"
+                                                        minLength={6}
                                                         className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition"
                                                         required
                                                     />
@@ -279,10 +422,10 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                                                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
                                                             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                                                         </svg>
-                                                        Signing in...
+                                                        {isSignUpMode && showPasswordField ? 'Creating account...' : 'Signing in...'}
                                                     </span>
                                                 ) : showPasswordField ? (
-                                                    'Sign In'
+                                                    isSignUpMode ? 'Create Account & Sign In' : 'Sign In'
                                                 ) : (
                                                     buttonText
                                                 )}
@@ -290,34 +433,64 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                                         </div>
                                     </form>
 
-                                    <div className="mt-6 text-center">
-                                        <button
-                                            onClick={() => setShowPasswordField(!showPasswordField)}
-                                            className="text-sm text-gray-500 hover:text-gray-700"
-                                        >
-                                            {showPasswordField
-                                                ? '← Use magic link instead'
-                                                : 'Sign in with password instead'}
-                                        </button>
+                                    <div className="mt-5 flex flex-col items-center gap-2 text-center">
+                                        {showPasswordField ? (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setAuthNotice(null);
+                                                        setIsSignUpMode(!isSignUpMode);
+                                                    }}
+                                                    className="text-sm font-medium hover:underline"
+                                                    style={{ color: primaryColor }}
+                                                >
+                                                    {isSignUpMode
+                                                        ? 'Already have an account? Sign in'
+                                                        : 'First time here? Create a portal account'}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setAuthNotice(null);
+                                                        setShowPasswordField(false);
+                                                        setIsSignUpMode(false);
+                                                    }}
+                                                    className="text-xs text-gray-500 hover:text-gray-700"
+                                                >
+                                                    ← Email me a sign-in link instead
+                                                </button>
+                                            </>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setAuthNotice(null);
+                                                    setShowPasswordField(true);
+                                                    setIsSignUpMode(false);
+                                                }}
+                                                className="text-sm text-gray-600 hover:text-gray-800 font-medium"
+                                            >
+                                                Sign in with password or create an account
+                                            </button>
+                                        )}
                                     </div>
                                 </>
                             )}
                         </div>
                     </div>
 
-                    {/* Help Text */}
-                    <p className={`text-center text-sm mt-6 ${heroImage ? 'text-gray-300 drop-shadow-md' : 'text-gray-500'}`}>
-                        Don't have access? Contact your service provider to set up portal access.
-                    </p>
-
                     {/* Guest Request Option */}
-                    {orgSlug && (
-                        <div className={`mt-4 p-4 rounded-xl text-center ${heroImage ? 'bg-white/10 backdrop-blur-md border border-white/20' : 'bg-gray-50 border border-gray-200'}`}>
-                            <p className={`text-sm font-medium mb-2 ${heroImage ? 'text-white' : 'text-gray-700'}`}>
-                                Just need to submit a service request?
+                    {guestSlug && (
+                        <div className={`mt-5 p-4 rounded-xl text-center ${heroImage ? 'bg-white/15 backdrop-blur-md border border-white/25' : 'bg-white/90 border border-gray-200 shadow-sm'}`}>
+                            <p className={`text-sm font-semibold mb-1 ${heroImage ? 'text-white' : 'text-gray-800'}`}>
+                                New customer or want to continue as a guest?
+                            </p>
+                            <p className={`text-xs mb-3 ${heroImage ? 'text-white/80' : 'text-gray-500'}`}>
+                                No account required — submit a service request or request a quote right away.
                             </p>
                             <a
-                                href={`/p/${orgSlug}`}
+                                href={`/p/${guestSlug}`}
                                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-white font-semibold text-sm transition-all hover:shadow-lg hover:-translate-y-0.5"
                                 style={{ backgroundColor: primaryColor }}
                             >
@@ -345,10 +518,30 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride }) => {
                             )}
                         </div>
                     )}
-                    <p className="text-xs opacity-50 mt-2">Powered securely by DispatchBox</p>
+            <p className="text-xs opacity-50 mt-2">Powered securely by DispatchBox</p>
                 </div>
             </footer>
             </div>
+            {mfaResolver && (
+                <MfaChallengeModal
+                    resolver={mfaResolver}
+                    accentColor={primaryColor}
+                    onSuccess={async () => {
+                        if (pendingEmailLinkFinish) {
+                            window.localStorage.removeItem('portalSignInEmail');
+                        }
+                        await ensurePortalSession();
+                        setMfaResolver(null);
+                        setPendingEmailLinkFinish(false);
+                        toast.success('Successfully signed in!');
+                        navigate('/portal');
+                    }}
+                    onCancel={() => {
+                        setMfaResolver(null);
+                        setPendingEmailLinkFinish(false);
+                    }}
+                />
+            )}
         </div>
     );
 };

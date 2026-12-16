@@ -8,7 +8,7 @@ import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../auth/AuthProvider';
 import { auth, db } from '../../firebase';
 import { signOut } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { Organization, Customer } from '../../types';
 import toast from 'react-hot-toast';
 
@@ -28,50 +28,63 @@ export const CustomerPortalLayout: React.FC = () => {
     const [loading, setLoading] = useState(true);
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-    // Load organization and customer data
+    // Load organization and customer data (subscribed so freshly created portal sessions populate automatically)
     useEffect(() => {
-        const loadData = async () => {
-            if (!user) {
-                setLoading(false);
-                return;
-            }
+        if (!user) {
+            setOrganization(null);
+            setCustomer(null);
+            setLoading(false);
+            return;
+        }
 
-            try {
-                // Get user's org and customer from custom claims or user doc
-                const userDoc = await getDoc(doc(db, 'users', user.uid));
+        let cancelled = false;
+        const unsub = onSnapshot(
+            doc(db, 'users', user.uid),
+            async (userDoc) => {
+                if (cancelled) return;
                 if (!userDoc.exists()) {
-                    console.warn('No user document found');
                     setLoading(false);
                     return;
                 }
 
-                const userData = userDoc.data();
-                const orgId = userData.org_id;
-                const customerId = userData.customer_id;
+                try {
+                    const userData = userDoc.data();
+                    const orgId = userData.org_id;
+                    const customerId = userData.customer_id;
 
-                // Load organization
-                if (orgId) {
-                    const orgDoc = await getDoc(doc(db, 'organizations', orgId));
-                    if (orgDoc.exists()) {
-                        setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
+                    if (orgId) {
+                        const orgDoc = await getDoc(doc(db, 'organizations', orgId));
+                        if (!cancelled && orgDoc.exists()) {
+                            setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
+                        }
+                    }
+
+                    if (customerId) {
+                        const custDoc = await getDoc(doc(db, 'customers', customerId));
+                        if (!cancelled && custDoc.exists()) {
+                            setCustomer({ id: custDoc.id, ...custDoc.data() } as Customer);
+                        }
+                    }
+                } catch (error) {
+                    console.error('Error loading portal data:', error);
+                } finally {
+                    if (!cancelled) {
+                        setLoading(false);
                     }
                 }
-
-                // Load customer profile
-                if (customerId) {
-                    const custDoc = await getDoc(doc(db, 'customers', customerId));
-                    if (custDoc.exists()) {
-                        setCustomer({ id: custDoc.id, ...custDoc.data() } as Customer);
-                    }
+            },
+            (error) => {
+                console.error('Error watching portal session:', error);
+                if (!cancelled) {
+                    setLoading(false);
                 }
-            } catch (error) {
-                console.error('Error loading portal data:', error);
-            } finally {
-                setLoading(false);
             }
-        };
+        );
 
-        loadData();
+        return () => {
+            cancelled = true;
+            unsub();
+        };
     }, [user]);
 
     const handleLogout = async () => {

@@ -234,7 +234,7 @@ export const QuoteDeliverySummaryBanner: React.FC<QuoteDeliverySummaryBannerProp
                             {smsLog?.sentAt ? formatTimestamp(smsLog.sentAt) : (hasSms && sentDateStr ? sentDateStr : 'Not sent via SMS')}
                         </p>
                         {(smsLog?.status === 'failed' || smsLog?.status === 'undelivered') && smsLog?.details && (
-                            <p className="text-[11px] text-red-700 mt-1 line-clamp-2">{smsLog.details}</p>
+                            <p className="text-[11px] text-red-700 mt-1 line-clamp-3" title={smsLog.details}>{smsLog.details}</p>
                         )}
                     </div>
                 </div>

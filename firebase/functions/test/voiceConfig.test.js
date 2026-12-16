@@ -205,9 +205,18 @@ test("voiceConfig: starter config and helpers work consistently", () => {
     assert.equal(normalizeCustomerBaseUrl("https://maintenancemanager-c5533.firebaseapp.com/", false), "https://dispatch-box.com");
     assert.equal(normalizeCustomerBaseUrl("https://dispatch-box-sb.web.app/", true), "https://dispatch-box-sb.web.app");
     assert.equal(normalizeCustomerBaseUrl("http://localhost:5173/", false), "http://localhost:5173");
+    const prevSandboxAppUrl = process.env.SANDBOX_APP_URL;
+    process.env.SANDBOX_APP_URL = "https://sb.dispatch-box.com/";
+    try {
+        assert.equal(normalizeCustomerBaseUrl("https://dispatch-box-sb.web.app/", true), "https://sb.dispatch-box.com");
+        assert.equal(normalizeCustomerBaseUrl(undefined, true), "https://sb.dispatch-box.com");
+    } finally {
+        if (prevSandboxAppUrl === undefined) delete process.env.SANDBOX_APP_URL;
+        else process.env.SANDBOX_APP_URL = prevSandboxAppUrl;
+    }
     assert.equal(
         buildQuoteSmsBody({ orgName: "HiTopPlumbers", quoteNumber: "Q-2026-9470", total: 737.96, quoteUrl: "https://dispatch-box.com/t/6XM7TESG", isRevision: true }),
-        "HiTopPlumbers: Your updated quote Q-2026-9470 for $737.96 is ready for review! View and approve it here: https://dispatch-box.com/t/6XM7TESG  Reply STOP to opt out."
+        "HiTopPlumbers: Your updated quote Q-2026-9470 for $737.96 is ready for review! View and approve it here: https://dispatch-box.com/t/6XM7TESG Reply STOP to opt out."
     );
 });
 

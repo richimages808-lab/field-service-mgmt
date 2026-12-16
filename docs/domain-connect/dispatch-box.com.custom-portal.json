@@ -1,0 +1,52 @@
+{
+  "providerId": "dispatch-box.com",
+  "providerName": "DispatchBox",
+  "serviceId": "custom-portal",
+  "serviceName": "Customer Portal & Branded Email",
+  "version": 1,
+  "logoUrl": "https://maintenancemanager-c5533.web.app/dispatchbox-logo.png",
+  "description": "Connects your customer portal subdomain (for example portal.yourcompany.com) and SendGrid outbound email authentication (SPF/DKIM CNAMEs) without touching your main website or existing inbox.",
+  "variableDescription": "portalHost: portal subdomain label (e.g. portal); portalTarget: DispatchBox edge hostname; verifyToken: dispatchbox-verify org token; sgEmHost/sgEmTarget: SendGrid bounce CNAME; sgDkim1Target/sgDkim2Target: SendGrid DKIM keys.",
+  "syncBlock": false,
+  "syncPubKeyDomain": "dispatch-box.com",
+  "syncRedirectDomain": "dispatch-box.com,dispatch-box-sb.web.app,maintenancemanager-c5533.web.app",
+  "records": [
+    {
+      "groupId": "website",
+      "type": "CNAME",
+      "host": "%portalHost%",
+      "pointsTo": "%portalTarget%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "verification",
+      "type": "TXT",
+      "host": "_dispatchbox",
+      "data": "%verifyToken%",
+      "ttl": "300",
+      "txtConflictMatchingMode": "Prefix",
+      "txtConflictMatchingPrefix": "dispatchbox-verify="
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "%sgEmHost%",
+      "pointsTo": "%sgEmTarget%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "s1._domainkey",
+      "pointsTo": "%sgDkim1Target%",
+      "ttl": "300"
+    },
+    {
+      "groupId": "outbound_email",
+      "type": "CNAME",
+      "host": "s2._domainkey",
+      "pointsTo": "%sgDkim2Target%",
+      "ttl": "300"
+    }
+  ]
+}

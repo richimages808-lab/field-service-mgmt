@@ -85,8 +85,10 @@ export const TokenResolver: React.FC = () => {
 
             // Cross-Environment Resolution Fallback:
             // Check if this token was generated in the alternate environment (Sandbox <-> Production)
-            const isCurrentlySandbox = window.location.hostname.includes('dispatch-box-sb') || 
-                                       (window.location.hostname.includes('localhost') && import.meta.env.VITE_FIREBASE_PROJECT_ID === 'dispatch-box-sb');
+            const host = window.location.hostname.toLowerCase();
+            const isCurrentlySandbox = import.meta.env.VITE_FIREBASE_PROJECT_ID === 'dispatch-box-sb' ||
+                host.includes('dispatch-box-sb') ||
+                host === 'sb.dispatch-box.com';
 
             try {
                 // If on production / custom domain and token not found, check Sandbox:
