@@ -79,11 +79,12 @@ export interface QuoteLineItemForSpeech {
     type: string;
     description: string;
     quantity: number;
+    unit?: string;
     unitPrice: number;
     total: number;
 }
 
-export type QuotePresentationMode = 'detailed' | 'category_rollup' | 'single_price';
+export type QuotePresentationMode = 'detailed' | 'labor_itemized_parts_total' | 'category_rollup' | 'single_price';
 
 // ============================================================
 // TIME SLOT COMPUTATION
@@ -488,6 +489,7 @@ export const initiateCustomerCallback = functions.https.onCall(async (data, cont
                 type: item.type || "labor",
                 description: item.description || "",
                 quantity: item.quantity || 1,
+                unit: item.unit || (item.type === "labor" ? "hours" : "each"),
                 unitPrice: item.unitPrice || 0,
                 total: item.total || 0
             }));
@@ -1549,6 +1551,7 @@ export const onJobQuoteApproved = functions.firestore
                             type: item.type || "labor",
                             description: item.description || "",
                             quantity: item.quantity || 1,
+                            unit: item.unit || (item.type === "labor" ? "hours" : "each"),
                             unitPrice: item.unitPrice || 0,
                             total: item.total || 0
                         }));
@@ -1750,6 +1753,43 @@ export function buildQuoteSpeech(
     // Fallback: if no line items or mode is single_price, just read the total
     if (mode === "single_price" || !lineItems || lineItems.length === 0) {
         return `Your approved quote total is ${total}.${discountSpeech}`;
+    }
+
+    if (mode === "labor_itemized_parts_total") {
+        const laborItems = lineItems.filter(i => i.type === "labor");
+        const materialItems = lineItems.filter(i => i.type === "material");
+        const otherItems = lineItems.filter(i => i.type !== "labor" && i.type !== "material" && i.type !== "discount");
+        const segments: string[] = [];
+
+        if (laborItems.length > 0) {
+            const laborSpeech = laborItems.slice(0, 4).map(item => {
+                const unitLabel = item.unit || "hours";
+                const qtyText = /^hours?$/i.test(unitLabel)
+                    ? `${item.quantity} ${item.quantity === 1 ? "hour" : "hours"}`
+                    : `${item.quantity} ${unitLabel}`;
+                return `${item.description || "Labor"} (${qtyText}) at $${item.total.toFixed(2)}`;
+            }).join(", ");
+            segments.push(`labor including ${laborSpeech}`);
+        }
+
+        if (materialItems.length > 0) {
+            const partsTotal = materialItems.reduce((sum, i) => sum + (i.total || 0), 0);
+            const partNames = materialItems.slice(0, 4).map(i => i.description).filter(Boolean).join(", ");
+            const partsDesc = materialItems.length > 4 ? `${materialItems.length} required parts` : `required parts (${partNames})`;
+            segments.push(`${partsDesc} with a combined parts total of $${partsTotal.toFixed(2)}`);
+        }
+
+        if (otherItems.length > 0) {
+            const otherTotal = otherItems.reduce((sum, i) => sum + (i.total || 0), 0);
+            if (otherTotal > 0) {
+                segments.push(`$${otherTotal.toFixed(2)} for additional charges`);
+            }
+        }
+
+        if (segments.length === 0) {
+            return `Your approved quote total is ${total}.${discountSpeech}`;
+        }
+        return `Your quote includes ${segments.join(", plus ")}, for a total of ${total}.${discountSpeech}`;
     }
 
     if (mode === "category_rollup") {

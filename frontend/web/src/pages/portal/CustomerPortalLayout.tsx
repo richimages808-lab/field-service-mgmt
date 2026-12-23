@@ -8,8 +8,9 @@ import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../auth/AuthProvider';
 import { auth, db } from '../../firebase';
 import { signOut } from 'firebase/auth';
-import { doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { Organization, Customer } from '../../types';
+import { fetchPublicPortalOrg } from '../../lib/publicPortalLookup';
 import toast from 'react-hot-toast';
 
 interface PortalContext {
@@ -53,13 +54,14 @@ export const CustomerPortalLayout: React.FC = () => {
                     const customerId = userData.customer_id;
 
                     if (orgId) {
-                        const orgDoc = await getDoc(doc(db, 'organizations', orgId));
-                        if (!cancelled && orgDoc.exists()) {
-                            setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
+                        const orgLookup = await fetchPublicPortalOrg({ orgId });
+                        if (!cancelled && orgLookup.found && orgLookup.organization) {
+                            setOrganization(orgLookup.organization as Organization);
                         }
                     }
 
                     if (customerId) {
+                        const { getDoc } = await import('firebase/firestore');
                         const custDoc = await getDoc(doc(db, 'customers', customerId));
                         if (!cancelled && custDoc.exists()) {
                             setCustomer({ id: custDoc.id, ...custDoc.data() } as Customer);

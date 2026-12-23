@@ -831,24 +831,376 @@ export function normalizeCustomerBaseUrl(overrideUrl?: string, isSandbox: boolea
     return isSandbox ? sandboxBase : CANONICAL_PROD_APP_URL;
 }
 
+export type QuotePresentationModeValue =
+    | 'detailed'
+    | 'labor_itemized_parts_total'
+    | 'category_rollup'
+    | 'single_price';
+
+export type QuoteMessageDetailModeValue =
+    | 'link_only'
+    | 'email_only'
+    | 'sms_only'
+    | 'email_and_sms';
+
+export interface BreakdownLineItem {
+    id: string;
+    type: string;
+    description: string;
+    quantity: number;
+    unit: string;
+    qtyUnitLabel: string;
+    unitPrice: number;
+    total: number;
+    isCompanyFunded: boolean;
+}
+
+export interface BreakdownPartItem {
+    id: string;
+    description: string;
+    quantity: number;
+    unit: string;
+    qtyUnitLabel: string;
+}
+
+export interface CustomerQuoteBreakdown {
+    presentationMode: QuotePresentationModeValue;
+    messageDetailMode: QuoteMessageDetailModeValue;
+    hidePartPrices: boolean;
+    laborItems: BreakdownLineItem[];
+    partItems: BreakdownPartItem[];
+    otherItems: BreakdownLineItem[];
+    discountItems: BreakdownLineItem[];
+    categoryTotals: Array<{ type: string; label: string; total: number; count: number }>;
+    laborTotal: number;
+    partsTotal: number;
+    otherTotal: number;
+    subtotal: number;
+    taxRate: number;
+    taxAmount: number;
+    displayTax: boolean;
+    discount: number;
+    discountReason: string;
+    total: number;
+    billingType: 'fixed' | 'time_and_materials';
+}
+
+export function normalizeQuotePresentationMode(raw?: string | null): QuotePresentationModeValue {
+    const clean = String(raw || '').trim();
+    if (
+        clean === 'labor_itemized_parts_total' ||
+        clean === 'category_rollup' ||
+        clean === 'single_price' ||
+        clean === 'detailed'
+    ) {
+        return clean;
+    }
+    return 'detailed';
+}
+
+export function normalizeQuoteMessageDetailMode(raw?: string | null): QuoteMessageDetailModeValue {
+    const clean = String(raw || '').trim();
+    if (
+        clean === 'email_only' ||
+        clean === 'sms_only' ||
+        clean === 'email_and_sms' ||
+        clean === 'link_only'
+    ) {
+        return clean;
+    }
+    return 'link_only';
+}
+
+function isInternalOnlyQuoteLineItem(item: any): boolean {
+    if (!item) return false;
+    return item.type === 'equipment' && (item.equipmentBillingType === 'company_expense' || (item.unitPrice ?? 0) === 0);
+}
+
+export function formatCustomerLineItemDescription(
+    description?: string | null,
+    fallback: string = 'Service Item'
+): string {
+    const raw = String(description || '').trim();
+    if (!raw) return fallback;
+    const cleaned = raw
+        .replace(/\b(?:Diagnosis|Technical Diagnosis|Recommended Solution|Proposed Work|Safety Notes?)\s*:[\s\S]*$/i, '')
+        .replace(/(?:^|[\s—–-])\bStep\s*\d+\s*[:\.-][\s\S]*$/i, '')
+        .replace(/\s*\((?:Home Depot|Lowe'?s|Amazon Business|Ferguson(?: Plumbing Supply)?|Grainger(?: Industrial Supply)?|Johnstone Supply|SupplyHouse(?:\.com)?|Ace Hardware)\)\s*$/i, '')
+        .replace(/\s*[-–—:,]\s*$/, '')
+        .trim();
+    return cleaned || fallback;
+}
+
+function roundQuoteCurrency(val: number): number {
+    return Math.round((Number.isFinite(val) ? val : 0) * 100) / 100;
+}
+
+function formatQtyUnitDisplay(quantity: number, unit?: string): string {
+    const qtyStr = Number.isInteger(quantity) ? String(quantity) : String(roundQuoteCurrency(quantity));
+    const cleanUnit = String(unit || '').trim();
+    if (!cleanUnit) return qtyStr;
+    if (/^hours?$/i.test(cleanUnit)) {
+        return `${qtyStr} ${quantity === 1 ? 'hr' : 'hrs'}`;
+    }
+    return `${qtyStr} ${cleanUnit}`;
+}
+
+function formatCategoryDisplayLabel(type: string): string {
+    const lower = String(type || '').toLowerCase();
+    if (lower === 'material') return 'Parts & Materials';
+    if (lower === 'labor') return 'Labor';
+    if (lower === 'equipment') return 'Equipment';
+    if (lower === 'travel') return 'Travel';
+    if (lower === 'fee') return 'Fees';
+    if (lower === 'adjustment') return 'Adjustments';
+    if (!lower) return 'Other';
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
 /**
- * Format carrier-compliant quote notification SMS containing company name, branded URL, and STOP opt-out.
+ * Compute a unified, customer-safe quote breakdown for Email, SMS, Voice, and Portal views.
+ * Strictly omits per-part prices when `presentationMode === 'labor_itemized_parts_total'`,
+ * exposing only required part descriptions/quantities and a single combined `partsTotal`.
  */
+export function buildCustomerQuoteBreakdown(
+    quote: any,
+    options?: { isInternal?: boolean }
+): CustomerQuoteBreakdown {
+    const isInternal = Boolean(options?.isInternal);
+    const presentationMode = normalizeQuotePresentationMode(quote?.presentationMode);
+    const messageDetailMode = normalizeQuoteMessageDetailMode(quote?.messageDetailMode);
+    const rawItems: any[] = Array.isArray(quote?.lineItems) ? quote.lineItems : [];
+
+    const visibleRaw = rawItems.filter((item) => item && (isInternal || !isInternalOnlyQuoteLineItem(item)));
+
+    const toLineItem = (item: any, idx: number): BreakdownLineItem => {
+        const type = String(item?.type || 'other').toLowerCase();
+        const quantity = Number(item?.quantity ?? 1);
+        const unit = String(item?.unit || (type === 'labor' ? 'hours' : 'each')).trim();
+        const unitPrice = Number(item?.unitPrice ?? 0);
+        const total = Number(item?.total ?? roundQuoteCurrency(quantity * unitPrice));
+        const isCompanyFunded = type === 'equipment' && (item?.equipmentBillingType === 'company_expense' || unitPrice === 0);
+        const description = isInternal
+            ? String(item?.description || 'Service Item').trim()
+            : formatCustomerLineItemDescription(item?.description);
+        return {
+            id: String(item?.id || `item-${idx}`),
+            type,
+            description,
+            quantity,
+            unit,
+            qtyUnitLabel: formatQtyUnitDisplay(quantity, unit),
+            unitPrice: roundQuoteCurrency(unitPrice),
+            total: roundQuoteCurrency(total),
+            isCompanyFunded,
+        };
+    };
+
+    const laborItems: BreakdownLineItem[] = [];
+    const partItems: BreakdownPartItem[] = [];
+    const partAmounts: number[] = [];
+    const otherItems: BreakdownLineItem[] = [];
+    const discountItems: BreakdownLineItem[] = [];
+    const catMap = new Map<string, { label: string; total: number; count: number }>();
+
+    visibleRaw.forEach((raw, idx) => {
+        const mapped = toLineItem(raw, idx);
+        if (mapped.type === 'discount') {
+            discountItems.push(mapped);
+            return;
+        }
+        if (mapped.type === 'labor') {
+            laborItems.push(mapped);
+        } else if (mapped.type === 'material') {
+            partItems.push({
+                id: mapped.id,
+                description: mapped.description,
+                quantity: mapped.quantity,
+                unit: mapped.unit,
+                qtyUnitLabel: mapped.qtyUnitLabel,
+            });
+            partAmounts.push(mapped.total);
+        } else {
+            otherItems.push(mapped);
+        }
+
+        const catKey = mapped.type || 'other';
+        const prev = catMap.get(catKey) || {
+            label: formatCategoryDisplayLabel(catKey),
+            total: 0,
+            count: 0,
+        };
+        prev.total = roundQuoteCurrency(prev.total + mapped.total);
+        prev.count += 1;
+        catMap.set(catKey, prev);
+    });
+
+    const laborTotal = roundQuoteCurrency(laborItems.reduce((s, i) => s + i.total, 0));
+    const partsTotal = roundQuoteCurrency(partAmounts.reduce((s, amt) => s + amt, 0));
+    const otherTotal = roundQuoteCurrency(otherItems.reduce((s, i) => s + i.total, 0));
+    const computedSubtotal = roundQuoteCurrency(laborTotal + partsTotal + otherTotal);
+    const subtotal = quote?.subtotal !== undefined && quote?.subtotal !== null ? roundQuoteCurrency(Number(quote.subtotal)) : computedSubtotal;
+    const taxRate = Number(quote?.taxRate ?? 0);
+    const taxAmount = roundQuoteCurrency(Number(quote?.taxAmount ?? 0));
+    const displayTax = quote?.displayTax !== false && taxAmount > 0;
+    const discount = quote?.discount !== undefined && quote?.discount !== null
+        ? roundQuoteCurrency(Number(quote.discount))
+        : roundQuoteCurrency(Math.abs(discountItems.reduce((s, d) => s + d.total, 0)));
+    const total = quote?.total !== undefined && quote?.total !== null
+        ? roundQuoteCurrency(Number(quote.total))
+        : roundQuoteCurrency(Math.max(0, subtotal - discount) + (quote?.displayTax !== false ? taxAmount : 0));
+
+    const preferredOrder = ['labor', 'material', 'equipment', 'travel', 'fee', 'adjustment'];
+    const categoryTotals = Array.from(catMap.entries())
+        .sort(([a], [b]) => {
+            const ia = preferredOrder.indexOf(a);
+            const ib = preferredOrder.indexOf(b);
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        })
+        .map(([type, data]) => ({ type, ...data }));
+
+    return {
+        presentationMode,
+        messageDetailMode,
+        hidePartPrices: presentationMode === 'labor_itemized_parts_total',
+        laborItems,
+        partItems,
+        otherItems,
+        discountItems,
+        categoryTotals,
+        laborTotal,
+        partsTotal,
+        otherTotal,
+        subtotal,
+        taxRate,
+        taxAmount,
+        displayTax,
+        discount,
+        discountReason: String(quote?.discountReason || ''),
+        total,
+        billingType: quote?.billingType === 'time_and_materials' ? 'time_and_materials' : 'fixed',
+    };
+}
+
+function appendSmsLinesWithBudget(
+    header: string,
+    bodyLines: string[],
+    footer: string,
+    maxLength: number
+): string {
+    const baseWithoutBody = `${header}\n${footer}`;
+    if (baseWithoutBody.length >= maxLength) {
+        return `${header} ${footer}`.slice(0, maxLength);
+    }
+    const kept: string[] = [];
+    let currentLen = header.length + 1 + footer.length;
+    for (let i = 0; i < bodyLines.length; i++) {
+        const line = bodyLines[i];
+        const needed = line.length + 1;
+        if (currentLen + needed <= maxLength - 32) {
+            kept.push(line);
+            currentLen += needed;
+        } else {
+            const omitted = bodyLines.length - i;
+            const summaryLine = `• +${omitted} more item${omitted === 1 ? '' : 's'} (view link)`;
+            if (currentLen + summaryLine.length + 1 <= maxLength) {
+                kept.push(summaryLine);
+            }
+            break;
+        }
+    }
+    if (kept.length === 0) return `${header} ${footer}`;
+    return `${header}\n${kept.join('\n')}\n${footer}`;
+}
+
 export function buildQuoteSmsBody(params: {
     orgName?: string | null;
     quoteNumber?: string | null;
     total?: number | null;
     quoteUrl: string;
     isRevision?: boolean;
+    quote?: any;
+    presentationMode?: string | null;
+    messageDetailMode?: string | null;
+    maxLength?: number;
 }): string {
     const brand = (params.orgName || 'DispatchBox').trim();
     const actionLabel = params.isRevision ? 'updated quote' : 'quote';
     const quoteRef = params.quoteNumber ? ` ${String(params.quoteNumber).trim()}` : '';
-    const amountSuffix =
-        typeof params.total === 'number' && Number.isFinite(params.total)
-            ? ` for $${params.total.toFixed(2)}`
-            : '';
-    return `${brand}: Your ${actionLabel}${quoteRef}${amountSuffix} is ready for review! View and approve it here: ${params.quoteUrl} Reply STOP to opt out.`;
+    const resolvedTotal = typeof params.total === 'number' && Number.isFinite(params.total)
+        ? params.total
+        : (typeof params.quote?.total === 'number' && Number.isFinite(params.quote.total) ? params.quote.total : null);
+    const amountSuffix = resolvedTotal !== null ? ` for $${resolvedTotal.toFixed(2)}` : '';
+
+    const mode = normalizeQuotePresentationMode(params.presentationMode ?? params.quote?.presentationMode);
+    const detailMode = normalizeQuoteMessageDetailMode(params.messageDetailMode ?? params.quote?.messageDetailMode);
+    const includeSmsDetails = (detailMode === 'sms_only' || detailMode === 'email_and_sms') && mode !== 'single_price';
+
+    if (!includeSmsDetails || !params.quote || !Array.isArray(params.quote?.lineItems) || params.quote.lineItems.length === 0) {
+        return `${brand}: Your ${actionLabel}${quoteRef}${amountSuffix} is ready for review! View and approve it here: ${params.quoteUrl} Reply STOP to opt out.`;
+    }
+
+    const breakdown = buildCustomerQuoteBreakdown(
+        { ...params.quote, presentationMode: mode, messageDetailMode: detailMode },
+        { isInternal: false }
+    );
+    const header = `${brand}: ${params.isRevision ? 'Updated Quote' : 'Quote'}${quoteRef}${resolvedTotal !== null ? ` (Total: $${resolvedTotal.toFixed(2)})` : ''}`;
+    const footer = `Review & approve: ${params.quoteUrl} Reply STOP to opt out.`;
+    const maxLength = Math.max(480, params.maxLength ?? 1400);
+
+    const lines: string[] = [];
+
+    if (mode === 'category_rollup') {
+        breakdown.categoryTotals.forEach((cat) => {
+            lines.push(`• ${cat.label}: $${cat.total.toFixed(2)}`);
+        });
+    } else if (mode === 'labor_itemized_parts_total') {
+        if (breakdown.laborItems.length > 0) {
+            lines.push('Labor:');
+            breakdown.laborItems.forEach((item) => {
+                const rateInfo = item.unitPrice > 0 ? ` @ $${item.unitPrice.toFixed(2)}` : '';
+                lines.push(`• ${item.description} (${item.qtyUnitLabel}${rateInfo}): $${item.total.toFixed(2)}`);
+            });
+        }
+        if (breakdown.partItems.length > 0) {
+            lines.push(`Parts Needed (Parts Total: $${breakdown.partsTotal.toFixed(2)}):`);
+            breakdown.partItems.forEach((part) => {
+                const qtySuffix = part.quantity !== 1 || !/^each$/i.test(part.unit) ? ` (${part.qtyUnitLabel})` : '';
+                lines.push(`• ${part.description}${qtySuffix}`);
+            });
+        }
+        breakdown.otherItems.forEach((item) => {
+            lines.push(`• ${item.description}${item.isCompanyFunded ? ' (Included)' : `: $${item.total.toFixed(2)}`}`);
+        });
+    } else {
+        if (breakdown.laborItems.length > 0) {
+            lines.push('Labor:');
+            breakdown.laborItems.forEach((item) => {
+                const rateInfo = item.unitPrice > 0 ? ` @ $${item.unitPrice.toFixed(2)}` : '';
+                lines.push(`• ${item.description} (${item.qtyUnitLabel}${rateInfo}): $${item.total.toFixed(2)}`);
+            });
+        }
+        if (breakdown.partItems.length > 0) {
+            lines.push('Parts & Materials:');
+            const rawMaterials = (Array.isArray(params.quote.lineItems) ? params.quote.lineItems : [])
+                .filter((i: any) => i && i.type === 'material');
+            breakdown.partItems.forEach((part, i) => {
+                const rawMat = rawMaterials.find((m: any, mIdx: number) => (m?.id && String(m.id) === part.id) || mIdx === i);
+                const partTotal = Number(rawMat?.total ?? (Number(rawMat?.quantity ?? 1) * Number(rawMat?.unitPrice ?? 0)));
+                lines.push(`• ${part.description} (${part.qtyUnitLabel}): $${partTotal.toFixed(2)}`);
+            });
+        }
+        breakdown.otherItems.forEach((item) => {
+            lines.push(`• ${item.description}${item.isCompanyFunded ? ' (Included)' : `: $${item.total.toFixed(2)}`}`);
+        });
+    }
+
+    const summaryExtras: string[] = [];
+    if (breakdown.discount > 0) summaryExtras.push(`Discount: -$${breakdown.discount.toFixed(2)}`);
+    if (breakdown.displayTax && breakdown.taxAmount > 0) summaryExtras.push(`Tax: $${breakdown.taxAmount.toFixed(2)}`);
+    if (summaryExtras.length > 0) lines.push(summaryExtras.join(' | '));
+
+    return appendSmsLinesWithBudget(header, lines, footer, maxLength);
 }
 
 /**
@@ -889,16 +1241,22 @@ export function formatCustomerScopeOfWork(
     if (!quoteOrScope) return fallback;
 
     const cleanTags = (text: string): string => text
-        .replace(/^\[(?:Refined AI Estimate Iteration v\d+|Portal Quote Request|Public Portal Request)\]\s*/gim, '')
+        .replace(/^\[(?:Refined AI Estimate Iteration v\d+|Portal Quote Request|Public Portal Request|Modification Request:[^\]]*|Adjustment:[^\]]*)\]\s*/gim, '')
         .replace(/^Category of Work:.*$/gim, '')
         .replace(/^Urgency:\s*[a-z0-9_-]+\s*/gim, '')
-        .replace(/\n*Safety Notes:[\s\S]*$/i, '')
+        .replace(/\n*Safety Notes?\s*:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
         .trim();
 
     const stripStepDetails = (text: string): string => text
-        .replace(/\n*Proposed Work:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .replace(/\n*(?:Recommended Solution|Proposed Work|Technician Steps?|Step-by-Step(?: Procedure)?|Repair Steps?|Work Instructions?)\s*:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
         .replace(/\bStep\s*1\s*[:\.-][\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+        .replace(/(?:^|\n)\s*1\s*[.)]\s+[^\n]*(?:\n\s*\d+\s*[.)]\s+[^\n]*)+(?=\n*Customer Request:|$)/gi, '')
         .trim();
+
+    const stripInternalDiagnosis = (text: string): string =>
+        stripStepDetails(text)
+            .replace(/\n*(?:Technical\s+)?Diagnosis\s*:[\s\S]*?(?=\n*Customer Request:|$)/gi, '')
+            .trim();
 
     const polishLeadIn = (text: string): string => {
         const cleaned = text
@@ -910,7 +1268,7 @@ export function formatCustomerScopeOfWork(
     };
 
     if (typeof quoteOrScope === 'object' && quoteOrScope.customerScopeSummary?.trim()) {
-        const explicit = polishLeadIn(stripStepDetails(cleanTags(quoteOrScope.customerScopeSummary)));
+        const explicit = polishLeadIn(stripInternalDiagnosis(cleanTags(quoteOrScope.customerScopeSummary)));
         if (explicit) return explicit;
     }
 
@@ -920,22 +1278,152 @@ export function formatCustomerScopeOfWork(
     const normalized = cleanTags(rawScope);
     if (!normalized) return fallback;
 
-    const assessmentMatch = normalized.match(/Assessment:\s*([\s\S]*?)(?=\n*Proposed Work:|\n*Customer Request:|\bStep\s*1\s*[:\.-]|$)/i);
+    const assessmentMatch = normalized.match(/Assessment:\s*([\s\S]*?)(?=\n*(?:Proposed Work|Recommended Solution|Customer Request)|(?:\bStep\s*1\s*[:\.-])|$)/i);
     if (assessmentMatch && assessmentMatch[1]?.trim()) {
-        const summary = polishLeadIn(stripStepDetails(assessmentMatch[1]));
+        const summary = polishLeadIn(stripInternalDiagnosis(assessmentMatch[1]));
         if (summary) return summary;
     }
 
-    const withoutSteps = stripStepDetails(normalized);
-    const strippedRequestOnly = withoutSteps.replace(/^Customer Request:\s*/im, '').trim();
+    const withoutInternalDetails = stripInternalDiagnosis(normalized);
+    const strippedRequestOnly = withoutInternalDetails.replace(/^Customer Request:\s*/im, '').trim();
     if (strippedRequestOnly) {
         return polishLeadIn(strippedRequestOnly) || fallback;
     }
 
     const requestMatch = normalized.match(/Customer Request:\s*([\s\S]*?)$/i);
     if (requestMatch && requestMatch[1]?.trim()) {
-        return polishLeadIn(requestMatch[1]) || fallback;
+        return polishLeadIn(stripInternalDiagnosis(requestMatch[1])) || fallback;
+    }
+
+    if (typeof quoteOrScope === 'object' && quoteOrScope.customerDescription?.trim()) {
+        const descFallback = polishLeadIn(stripInternalDiagnosis(cleanTags(quoteOrScope.customerDescription)));
+        if (descFallback) return descFallback;
     }
 
     return fallback;
+}
+
+export interface QuoteModificationSummary {
+    isModified: boolean;
+    originalQuoteNumber: string;
+    originalTotal: number;
+    previousTotal: number;
+    requestedChange: {
+        text: string;
+        requestedAtIso?: string;
+        requestedAtLabel: string;
+    } | null;
+}
+
+function parseFlexibleQuoteTimestamp(raw: any): Date | null {
+    if (!raw) return null;
+    try {
+        if (typeof raw?.toDate === 'function') {
+            const d = raw.toDate();
+            return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+        }
+        const sec = raw?._seconds ?? raw?.seconds;
+        if (typeof sec === 'number') {
+            const d = new Date(sec * 1000);
+            return !isNaN(d.getTime()) ? d : null;
+        }
+        const d = raw instanceof Date ? raw : new Date(raw);
+        return !isNaN(d.getTime()) ? d : null;
+    } catch {
+        return null;
+    }
+}
+
+function formatModificationTimestamp(raw: any, timeZone?: string): { iso?: string; label: string } {
+    const d = parseFlexibleQuoteTimestamp(raw);
+    if (!d) return { label: '' };
+    try {
+        const opts: Intl.DateTimeFormatOptions = {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit',
+            ...(timeZone ? { timeZone } : {}),
+        };
+        return {
+            iso: d.toISOString(),
+            label: d.toLocaleString('en-US', opts),
+        };
+    } catch {
+        return { iso: d.toISOString(), label: d.toLocaleString() };
+    }
+}
+
+/**
+ * Extract a concise customer-facing modification summary for revised quotes:
+ * - Original quote number and original total (shown above the updated quote)
+ * - Most recent customer change request and when it was requested (shown below the updated quote)
+ */
+export function getQuoteModificationSummary(quote: any, timeZone?: string): QuoteModificationSummary {
+    const prevVersions: any[] = Array.isArray(quote?.previousVersions) ? quote.previousVersions : [];
+    const currentTotal = Number(quote?.total ?? 0);
+    const currentQuoteNum = String(quote?.quoteNumber || quote?.id || '').trim();
+
+    if (prevVersions.length === 0) {
+        return {
+            isModified: false,
+            originalQuoteNumber: currentQuoteNum,
+            originalTotal: currentTotal,
+            previousTotal: currentTotal,
+            requestedChange: null,
+        };
+    }
+
+    const originalVersion = prevVersions[0];
+    const latestPrevVersion = prevVersions[prevVersions.length - 1];
+    const originalQuoteNumber = String(originalVersion?.quoteNumber || currentQuoteNum || 'Original Quote').trim();
+    const originalTotal = Number(originalVersion?.total ?? 0);
+    const previousTotal = Number(latestPrevVersion?.total ?? originalTotal);
+
+    const customerNotes: any[] = Array.isArray(quote?.customerNotes) ? quote.customerNotes : [];
+    const latestCustomerMsg = [...customerNotes]
+        .reverse()
+        .find((n: any) => n?.author === 'customer' && typeof n?.text === 'string' && n.text.trim().length > 0);
+
+    let requestedText = '';
+    let requestedRawTime: any = null;
+
+    if (latestCustomerMsg) {
+        requestedText = latestCustomerMsg.text.trim();
+        requestedRawTime = latestCustomerMsg.createdAt;
+    } else if (typeof quote?.changeReason === 'string' && quote.changeReason.trim()) {
+        requestedText = quote.changeReason.trim();
+        requestedRawTime = quote.updatedAt || latestPrevVersion?.updatedAt;
+    } else if (typeof latestPrevVersion?.changeReason === 'string' && latestPrevVersion.changeReason.trim()) {
+        requestedText = latestPrevVersion.changeReason.trim();
+        requestedRawTime = latestPrevVersion.updatedAt || quote?.updatedAt;
+    } else {
+        const latestTechMsg = [...customerNotes]
+            .reverse()
+            .find((n: any) => n?.author === 'tech' && n?.type !== 'status_change' && typeof n?.text === 'string' && n.text.trim().length > 0);
+        if (latestTechMsg) {
+            requestedText = latestTechMsg.text.trim();
+            requestedRawTime = latestTechMsg.createdAt;
+        }
+    }
+
+    if (!requestedText) {
+        requestedText = 'Updated quote scope and pricing';
+        requestedRawTime = latestPrevVersion?.updatedAt || quote?.updatedAt || quote?.sentAt;
+    }
+
+    const formattedTime = formatModificationTimestamp(requestedRawTime, timeZone);
+
+    return {
+        isModified: true,
+        originalQuoteNumber,
+        originalTotal,
+        previousTotal,
+        requestedChange: {
+            text: requestedText,
+            requestedAtIso: formattedTime.iso,
+            requestedAtLabel: formattedTime.label,
+        },
+    };
 }

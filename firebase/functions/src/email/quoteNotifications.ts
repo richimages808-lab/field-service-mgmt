@@ -7,13 +7,20 @@ import { autoCreateJobAndQuote } from "../portal";
 import { getFlashModel } from "../ai/aiConfig";
 import { handleQuoteApproved } from "../workflow/quoteApproval";
 import {
+    buildCustomerQuoteBreakdown,
     buildQuoteSmsBody,
+    CustomerQuoteBreakdown,
     formatCustomerScopeOfWork,
+    getQuoteModificationSummary,
     isAutoQuoteDraftEnabled,
     isFullQuoteAutomationEnabled,
     normalizeCustomerBaseUrl,
+    normalizeQuoteMessageDetailMode,
+    normalizeQuotePresentationMode,
     shouldAutoSendQuote,
+    QuoteModificationSummary,
 } from "../twilio/voiceConfig";
+import { computeLaborDurationMinutes, mergeRefinedLineItems } from "../ai/quoteRefinement";
 import {
     renderEmailLayout,
     renderEmailButton,
@@ -226,6 +233,9 @@ async function getOrgBranding(orgId: string) {
             phone: data.phone || data.contactPhone || data.branding?.phone || "",
             address: data.address || data.branding?.address || "",
             website: data.branding?.socialLinks?.website || data.website || "",
+            timezone: data.settings?.timezone || "Pacific/Honolulu",
+            defaultQuotePresentationMode: normalizeQuotePresentationMode(data.settings?.defaultQuotePresentationMode),
+            defaultQuoteMessageDetailMode: normalizeQuoteMessageDetailMode(data.settings?.defaultQuoteMessageDetailMode),
             customerBaseUrl: resolveOrgCustomerBaseUrl(data, getAppBaseUrl(), projectId),
         };
     } catch {
@@ -506,7 +516,14 @@ async function runAIQuoteRevision(quoteId: string, after: any, noteText: string)
         console.log(`[AIQuoteRevision] Starting AI revision for quote ${quoteId} based on note: "${noteText}"`);
         const model = await getFlashModel();
 
-        const prompt = `You are an expert technician coordinator. You need to revise a quote based on a customer's change request.
+        const baselineItems: any[] = Array.isArray(after.lineItems) ? after.lineItems : [];
+        const existingLaborItem = baselineItems.find((i: any) => i.type === 'labor' && Number(i.unitPrice) > 0);
+        const techHourlyRate = existingLaborItem ? Number(existingLaborItem.unitPrice) : 100;
+        const currentLaborHours = baselineItems
+            .filter((i: any) => i.type === 'labor')
+            .reduce((sum: number, i: any) => sum + (Number(i.quantity) || 0), 0);
+
+        const prompt = `You are an expert technician coordinator. Revise this existing quote based on the customer's change request while strictly honoring all technician edits (item selections, unit prices, hourly rates, vendors, fees, and current labor hours).
 
 **Original Scope of Work:**
 ${after.scopeOfWork || 'None'}
@@ -514,29 +531,33 @@ ${after.scopeOfWork || 'None'}
 **Customer's Change Request:**
 "${noteText}"
 
-**Current Line Items:**
-${JSON.stringify(after.lineItems, null, 2)}
+**Current Line Items (with Technician Pricing & Quantities — Total Labor = ${currentLaborHours} hr(s) at $${techHourlyRate}/hr):**
+${JSON.stringify(baselineItems, null, 2)}
 
-**Instructions:**
-1. Evaluate the customer's request as a HOLISTIC problem statement. Do NOT over-index on single keywords.
-2. Revise the line items to match the customer's exact request:
-   - Add new line items if needed (e.g. if they request different work/materials or change of plan, like adding shower heads, accessories, or haul-away).
-   - Remove or update existing line items if they are no longer needed (e.g. if they say "just change the water line for the faucet instead of replacing the kitchen sinks and pipes", remove the sinks and related labor, add faucet water line materials, and reduce labor hours).
-   - Standard Labor rate is $100/hr. Adjust labor hours reasonably for the new scope.
-2. Ensure there are NO technical tools (like tape measure, wrench, drill, multimeter, level) in materials/line items.
-3. Follow this JSON format strictly and respond ONLY with valid JSON (do not include markdown code block formatting like \`\`\`json):
+**Instructions (CRITICAL):**
+1. Evaluate the customer's request holistically.
+2. **Preserve Technician Edits & Scale Proportionally:**
+   - Keep existing item IDs ("existingId"), descriptions, hourly rates ($${techHourlyRate}/hr), custom vendor prices ("unitPriceChanged": false), and any custom fees/travel/discounts unless the customer explicitly asks to remove/replace them.
+   - When the customer asks to add or scale units of existing quoted work (e.g., "Add 1 more outlet in a separate room" to a 1-outlet quote, or "double it", or "change to 3"), scale the EXISTING labor item's hours proportionally (e.g., ${currentLaborHours || 1} hr -> ${(currentLaborHours || 1) * 2} hrs) and scale matching EXISTING fixture/material quantities proportionally using their existing unit prices! Keep bulk/reusable consumables (like electrical tape) at qty 1 unless clearly insufficient.
+   - NEVER substitute unrelated circuit breakers, panels, or upgraded fixtures unless explicitly requested.
+3. Add new items ("action": "add") ONLY for new work not already represented on the quote, and NEVER include technician tools (wrench, multimeter, drill, LOTO kit, etc.).
+4. Every existing line item ID MUST appear in "lineItems" with "action": "keep" | "update" | "remove".
+5. Respond ONLY with valid JSON (no markdown fences):
 {
   "scopeOfWork": "Updated internal scope of work description",
   "customerScopeSummary": "High-level 1-2 sentence customer-facing overview of what will be performed (NO internal step-by-step technician instructions)",
+  "isAdditive": true,
   "lineItems": [
     {
-      "id": "existing-uuid-or-new-uuid",
-      "type": "labor" | "material" | "equipment" | "travel",
-      "description": "Item description",
+      "existingId": "existing line item id or null if new",
+      "action": "keep" | "update" | "add" | "remove",
+      "type": "labor" | "material" | "equipment" | "travel" | "fee" | "discount",
+      "description": "Item description (exact baseline description for keep/update)",
+      "descriptionChanged": false,
       "quantity": number,
       "unit": "hours" | "each" | "flat" | "day",
       "unitPrice": number,
-      "total": number,
+      "unitPriceChanged": false,
       "taxable": boolean,
       "isOptional": boolean,
       "notes": "Reasoning/notes"
@@ -564,9 +585,18 @@ ${JSON.stringify(after.lineItems, null, 2)}
         }
 
         if (parsed.lineItems && Array.isArray(parsed.lineItems)) {
+            const merged = mergeRefinedLineItems({
+                existingLineItems: baselineItems,
+                aiItems: parsed.lineItems,
+                defaultHourlyRate: techHourlyRate,
+                defaultMarkup: 30,
+                isAdditive: parsed.isAdditive !== false,
+            });
+            const finalLineItems = merged.lineItems;
+
             // Recalculate totals based on the revised line items
-            const nonOptional = parsed.lineItems.filter((i: any) => !i.isOptional);
-            const subtotal = parsed.lineItems.reduce((sum: number, i: any) => sum + (Number(i.total) || 0), 0);
+            const nonOptional = finalLineItems.filter((i: any) => !i.isOptional);
+            const subtotal = finalLineItems.reduce((sum: number, i: any) => sum + (Number(i.total) || 0), 0);
 
             // Calculate tax
             const taxRate = after.taxRate || 0;
@@ -585,18 +615,20 @@ ${JSON.stringify(after.lineItems, null, 2)}
             }
             const discountedSubtotal = Math.max(0, subtotal - discountAmount);
             const total = Math.round((discountedSubtotal + taxAmount) * 100) / 100;
+            const estimatedDuration = merged.updatedDurationMinutes || computeLaborDurationMinutes(finalLineItems) || after.estimatedDuration;
 
             console.log(`[AIQuoteRevision] Revised quote ${quoteId} total: $${total} (previous: $${after.total})`);
 
             // Update in Firestore as a proposal
             await db.collection('quotes').doc(quoteId).update({
                 aiRevisionProposal: {
-                    lineItems: parsed.lineItems,
+                    lineItems: finalLineItems,
                     scopeOfWork: parsed.scopeOfWork || after.scopeOfWork,
                     customerScopeSummary: formatCustomerScopeOfWork({
                         customerScopeSummary: parsed.customerScopeSummary,
                         scopeOfWork: parsed.scopeOfWork || after.scopeOfWork,
                     }),
+                    ...(estimatedDuration ? { estimatedDuration } : {}),
                     subtotal,
                     taxAmount,
                     total,
@@ -628,7 +660,183 @@ ${JSON.stringify(after.lineItems, null, 2)}
 // EMAIL TEMPLATES
 // ============================================
 
-function buildQuoteEmailToCustomer(opts: {
+function escapeEmailHtml(val: any): string {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function buildQuoteEmailBreakdownSection(opts: {
+    breakdown?: CustomerQuoteBreakdown | null;
+    rawLineItems?: any[];
+}): { html: string; text: string } {
+    const breakdown = opts.breakdown;
+    if (!breakdown) return { html: '', text: '' };
+    const includeDetails =
+        (breakdown.messageDetailMode === 'email_only' || breakdown.messageDetailMode === 'email_and_sms') &&
+        breakdown.presentationMode !== 'single_price';
+
+    if (!includeDetails) return { html: '', text: '' };
+
+    const hasAnyItems =
+        breakdown.laborItems.length > 0 ||
+        breakdown.partItems.length > 0 ||
+        breakdown.otherItems.length > 0 ||
+        breakdown.categoryTotals.length > 0;
+    if (!hasAnyItems) return { html: '', text: '' };
+
+    const htmlParts: string[] = [];
+    const textLines: string[] = ['', 'QUOTE BREAKDOWN:'];
+
+    const renderRowHtml = (leftTitle: string, leftSub: string, rightPrice: string, muted: boolean = false) => `
+        <tr>
+            <td style="padding: 8px 0; border-bottom: 1px solid #f1f5f9; vertical-align: top;">
+                <div style="color: ${muted ? '#475569' : '#0f172a'}; font-size: 13px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">${escapeEmailHtml(leftTitle)}</div>
+                ${leftSub ? `<div style="color: #64748b; font-size: 11px; margin-top: 2px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">${escapeEmailHtml(leftSub)}</div>` : ''}
+            </td>
+            <td align="right" style="padding: 8px 0 8px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: top; white-space: nowrap; color: #0f172a; font-size: 13px; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                ${rightPrice}
+            </td>
+        </tr>`;
+
+    if (breakdown.presentationMode === 'category_rollup') {
+        htmlParts.push(`
+        <table width="100%" cellpadding="0" cellspacing="0" border="0">
+            ${breakdown.categoryTotals.map(cat =>
+                renderRowHtml(`${cat.label} Subtotal`, `${cat.count} item${cat.count === 1 ? '' : 's'}`, `$${cat.total.toFixed(2)}`)
+            ).join('')}
+        </table>`);
+        breakdown.categoryTotals.forEach(cat => {
+            textLines.push(`- ${cat.label} Subtotal: $${cat.total.toFixed(2)}`);
+        });
+    } else if (breakdown.presentationMode === 'labor_itemized_parts_total') {
+        if (breakdown.laborItems.length > 0) {
+            htmlParts.push(`
+            <p style="color: #0369a1; font-size: 11px; font-weight: 700; margin: 0 0 6px; text-transform: uppercase; letter-spacing: 0.6px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                Labor (Hours &amp; Cost)
+            </p>
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 14px;">
+                ${breakdown.laborItems.map(item =>
+                    renderRowHtml(
+                        item.description,
+                        `${item.qtyUnitLabel} × $${item.unitPrice.toFixed(2)}`,
+                        `$${item.total.toFixed(2)}`
+                    )
+                ).join('')}
+            </table>`);
+            textLines.push('Labor:');
+            breakdown.laborItems.forEach(item => {
+                textLines.push(`- ${item.description} (${item.qtyUnitLabel} @ $${item.unitPrice.toFixed(2)}): $${item.total.toFixed(2)}`);
+            });
+        }
+
+        if (breakdown.partItems.length > 0) {
+            htmlParts.push(`
+            <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin: 0 0 14px;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 8px;">
+                    <tr>
+                        <td style="color: #0f172a; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                            Parts &amp; Materials Needed (${breakdown.partItems.length})
+                        </td>
+                        <td align="right" style="color: #0f172a; font-size: 13px; font-weight: 800; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                            Parts Total: $${breakdown.partsTotal.toFixed(2)}
+                        </td>
+                    </tr>
+                </table>
+                <ul style="margin: 0; padding-left: 18px; color: #334155; font-size: 12px; line-height: 1.6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                    ${breakdown.partItems.map(part =>
+                        `<li><strong>${escapeEmailHtml(part.description)}</strong> (${escapeEmailHtml(part.qtyUnitLabel)})</li>`
+                    ).join('')}
+                </ul>
+            </div>`);
+            textLines.push(`Parts Needed (Parts Total: $${breakdown.partsTotal.toFixed(2)}):`);
+            breakdown.partItems.forEach(part => {
+                textLines.push(`- ${part.description} (${part.qtyUnitLabel})`);
+            });
+        }
+
+        if (breakdown.otherItems.length > 0) {
+            htmlParts.push(`
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 10px;">
+                ${breakdown.otherItems.map(item =>
+                    renderRowHtml(
+                        item.description,
+                        item.isCompanyFunded ? `${item.qtyUnitLabel} • Provided by contractor ($0.00)` : `${item.qtyUnitLabel} × $${item.unitPrice.toFixed(2)}`,
+                        item.isCompanyFunded ? 'Included' : `$${item.total.toFixed(2)}`
+                    )
+                ).join('')}
+            </table>`);
+            breakdown.otherItems.forEach(item => {
+                textLines.push(`- ${item.description}: ${item.isCompanyFunded ? 'Included' : `$${item.total.toFixed(2)}`}`);
+            });
+        }
+    } else {
+        // detailed
+        const rawMaterials = (Array.isArray(opts.rawLineItems) ? opts.rawLineItems : []).filter(i => i && i.type === 'material');
+        const allDetailedRows: string[] = [];
+
+        breakdown.laborItems.forEach(item => {
+            allDetailedRows.push(renderRowHtml(item.description, `${item.qtyUnitLabel} × $${item.unitPrice.toFixed(2)}`, `$${item.total.toFixed(2)}`));
+            textLines.push(`- ${item.description} (${item.qtyUnitLabel} @ $${item.unitPrice.toFixed(2)}): $${item.total.toFixed(2)}`);
+        });
+        breakdown.partItems.forEach((part, idx) => {
+            const rawMat = rawMaterials.find((m, mIdx) => (m?.id && String(m.id) === part.id) || mIdx === idx);
+            const unitPrice = Number(rawMat?.unitPrice ?? 0);
+            const lineTotal = Number(rawMat?.total ?? (part.quantity * unitPrice));
+            allDetailedRows.push(renderRowHtml(part.description, `${part.qtyUnitLabel} × $${unitPrice.toFixed(2)}`, `$${lineTotal.toFixed(2)}`));
+            textLines.push(`- ${part.description} (${part.qtyUnitLabel} @ $${unitPrice.toFixed(2)}): $${lineTotal.toFixed(2)}`);
+        });
+        breakdown.otherItems.forEach(item => {
+            allDetailedRows.push(renderRowHtml(
+                item.description,
+                item.isCompanyFunded ? `${item.qtyUnitLabel} • Provided by contractor ($0.00)` : `${item.qtyUnitLabel} × $${item.unitPrice.toFixed(2)}`,
+                item.isCompanyFunded ? 'Included' : `$${item.total.toFixed(2)}`
+            ));
+            textLines.push(`- ${item.description}: ${item.isCompanyFunded ? 'Included' : `$${item.total.toFixed(2)}`}`);
+        });
+
+        htmlParts.push(`
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 10px;">
+            ${allDetailedRows.join('')}
+        </table>`);
+    }
+
+    const summaryRows: string[] = [
+        `<tr><td style="padding: 4px 0; color: #64748b; font-size: 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">Subtotal</td><td align="right" style="padding: 4px 0; color: #0f172a; font-size: 12px; font-weight: 600;">$${breakdown.subtotal.toFixed(2)}</td></tr>`
+    ];
+    textLines.push(`Subtotal: $${breakdown.subtotal.toFixed(2)}`);
+    if (breakdown.displayTax && breakdown.taxAmount > 0) {
+        summaryRows.push(`<tr><td style="padding: 4px 0; color: #64748b; font-size: 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">Tax (${breakdown.taxRate}%)</td><td align="right" style="padding: 4px 0; color: #0f172a; font-size: 12px; font-weight: 600;">$${breakdown.taxAmount.toFixed(2)}</td></tr>`);
+        textLines.push(`Tax (${breakdown.taxRate}%): $${breakdown.taxAmount.toFixed(2)}`);
+    }
+    if (breakdown.discount > 0) {
+        summaryRows.push(`<tr><td style="padding: 4px 0; color: #16a34a; font-size: 12px; font-weight: 600;">Discount${breakdown.discountReason ? ` (${escapeEmailHtml(breakdown.discountReason)})` : ''}</td><td align="right" style="padding: 4px 0; color: #16a34a; font-size: 12px; font-weight: 700;">-$${breakdown.discount.toFixed(2)}</td></tr>`);
+        textLines.push(`Discount: -$${breakdown.discount.toFixed(2)}`);
+    }
+    summaryRows.push(`<tr><td style="padding: 8px 0 0; border-top: 1px solid #cbd5e1; color: #0f172a; font-size: 14px; font-weight: 800;">Total</td><td align="right" style="padding: 8px 0 0; border-top: 1px solid #cbd5e1; color: #2563eb; font-size: 15px; font-weight: 800;">$${breakdown.total.toFixed(2)}</td></tr>`);
+    textLines.push(`Total: $${breakdown.total.toFixed(2)}`);
+
+    const html = `
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; margin: 0 0 24px; padding: 18px 20px;">
+        <tr>
+            <td>
+                <p style="color: #64748b; font-size: 11px; font-weight: 700; margin: 0 0 12px; text-transform: uppercase; letter-spacing: 0.8px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                    Quote Breakdown
+                </p>
+                ${htmlParts.join('')}
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #e2e8f0;">
+                    ${summaryRows.join('')}
+                </table>
+            </td>
+        </tr>
+    </table>`;
+
+    return { html, text: textLines.join('\n') };
+}
+
+export function buildQuoteEmailToCustomer(opts: {
     customerName: string;
     quoteNumber: string;
     total: number;
@@ -642,16 +850,49 @@ function buildQuoteEmailToCustomer(opts: {
     email?: string;
     address?: string;
     website?: string;
+    modificationSummary?: QuoteModificationSummary | null;
+    breakdown?: CustomerQuoteBreakdown | null;
+    rawLineItems?: any[];
 }): { html: string; text: string } {
-    const { customerName, quoteNumber, total, scopeOfWork, quoteLink, validUntil, companyName, primaryColor, logoUrl, phone, email, address, website } = opts;
+    const { customerName, quoteNumber, total, scopeOfWork, quoteLink, validUntil, companyName, primaryColor, logoUrl, phone, email, address, website, modificationSummary, breakdown, rawLineItems } = opts;
+    const isModified = Boolean(modificationSummary?.isModified);
+    const breakdownSection = buildQuoteEmailBreakdownSection({ breakdown, rawLineItems });
+    const isLaborPartsMode = breakdown?.presentationMode === 'labor_itemized_parts_total';
+    const introSentence = isModified
+        ? "Here is your updated service quote. You can review the updated details and approve it online anytime."
+        : isLaborPartsMode
+            ? "We've prepared an upfront service estimate for your request. You can review the labor breakdown, parts needed, and project total below, and approve it online anytime."
+            : "We've prepared an upfront service estimate for your request. You can review the breakdown and approve it online anytime.";
+    const modTopHtml = isModified && modificationSummary ? `
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; margin: 0 0 18px; padding: 10px 14px;">
+        <tr>
+            <td>
+                <p style="color: #1e3a8a; font-size: 13px; line-height: 1.45; margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                    <strong>Updated Quote:</strong> Original quote #${modificationSummary.originalQuoteNumber} ($${modificationSummary.originalTotal.toFixed(2)}) has been updated to <strong>$${total.toFixed(2)}</strong> below.
+                </p>
+            </td>
+        </tr>
+    </table>` : '';
+    const modBottomHtml = isModified && modificationSummary?.requestedChange ? `
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; margin: 0 0 22px; padding: 10px 14px;">
+        <tr>
+            <td>
+                <p style="color: #334155; font-size: 13px; line-height: 1.45; margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                    <strong style="color: #0f172a;">Requested change${modificationSummary.requestedChange.requestedAtLabel ? ` (${modificationSummary.requestedChange.requestedAtLabel})` : ''}:</strong> &ldquo;${modificationSummary.requestedChange.text}&rdquo;
+                </p>
+            </td>
+        </tr>
+    </table>` : '';
 
     const bodyHtml = `
     <p style="color: #0f172a; font-size: 18px; font-weight: 700; margin: 0 0 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
         Hi ${customerName},
     </p>
     <p style="color: #475569; font-size: 15px; line-height: 1.6; margin: 0 0 24px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-        We've prepared an upfront service estimate for your request. You can review the itemized breakdown and approve it online anytime.
+        ${introSentence}
     </p>
+
+    ${modTopHtml}
 
     <!-- Total Callout Card -->
     <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; margin: 0 0 24px; padding: 24px 20px; text-align: center;">
@@ -684,6 +925,10 @@ function buildQuoteEmailToCustomer(opts: {
         </tr>
     </table>` : ''}
 
+    ${breakdownSection.html}
+
+    ${modBottomHtml}
+
     ${renderEmailButton(quoteLink, 'Review & Approve Quote &rarr;', primaryColor)}
 
     <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 20px 0 0;">
@@ -700,9 +945,9 @@ function buildQuoteEmailToCustomer(opts: {
         companyName,
         primaryColor,
         logoUrl,
-        badgeText: 'Estimate & Quote Ready',
+        badgeText: isModified ? 'Updated Quote Ready' : 'Estimate & Quote Ready',
         badgeVariant: 'info',
-        preheaderText: `Your quote #${quoteNumber} from ${companyName} is ready for review ($${total.toFixed(2)})`,
+        preheaderText: `Your ${isModified ? 'updated ' : ''}quote #${quoteNumber} from ${companyName} is ready for review ($${total.toFixed(2)})`,
         bodyHtml,
         footerPhone: phone,
         footerEmail: email,
@@ -710,7 +955,14 @@ function buildQuoteEmailToCustomer(opts: {
         footerWebsite: website
     });
 
-    const text = `Hi ${customerName},\n\nWe've prepared a quote for your service request.\n\nQuote Number: ${quoteNumber}\nEstimated Total: $${total.toFixed(2)}\nValid Until: ${validUntil}\n${scopeOfWork ? `\nScope of Work:\n${scopeOfWork}\n` : ''}\nView and approve your quote here:\n${quoteLink}\n\nThank you!\n${companyName}`;
+    const modTopText = isModified && modificationSummary
+        ? `\nUpdated Quote: Original quote #${modificationSummary.originalQuoteNumber} ($${modificationSummary.originalTotal.toFixed(2)}) updated to $${total.toFixed(2)}.\n`
+        : '';
+    const modBottomText = isModified && modificationSummary?.requestedChange
+        ? `\nRequested change${modificationSummary.requestedChange.requestedAtLabel ? ` (${modificationSummary.requestedChange.requestedAtLabel})` : ''}: "${modificationSummary.requestedChange.text}"\n`
+        : '';
+
+    const text = `Hi ${customerName},\n${modTopText}\n${isModified ? "Here is your updated quote:" : "We've prepared a quote for your service request."}\n\nQuote Number: ${quoteNumber}\nEstimated Total: $${total.toFixed(2)}\nValid Until: ${validUntil}\n${scopeOfWork ? `\nScope of Work:\n${scopeOfWork}\n` : ''}${breakdownSection.text ? `${breakdownSection.text}\n` : ''}${modBottomText}\nView and approve your quote here:\n${quoteLink}\n\nThank you!\n${companyName}`;
 
     return { html, text };
 }
@@ -782,7 +1034,7 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
         throw new functions.https.HttpsError("unauthenticated", "Must be authenticated");
     }
 
-    const { quoteId, baseUrl: clientBaseUrl } = data;
+    const { quoteId, baseUrl: clientBaseUrl, presentationMode: overridePresentationMode, messageDetailMode: overrideMessageDetailMode } = data;
     if (!quoteId) {
         throw new functions.https.HttpsError("invalid-argument", "Missing quoteId");
     }
@@ -840,6 +1092,18 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
         validUntilStr = validDate.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
     }
 
+    const modificationSummary = getQuoteModificationSummary(quote, branding?.timezone);
+    const resolvedPresentationMode = normalizeQuotePresentationMode(
+        overridePresentationMode || quote.presentationMode || branding?.defaultQuotePresentationMode
+    );
+    const resolvedMessageDetailMode = normalizeQuoteMessageDetailMode(
+        overrideMessageDetailMode || quote.messageDetailMode || branding?.defaultQuoteMessageDetailMode
+    );
+    const emailBreakdown = buildCustomerQuoteBreakdown(
+        { ...quote, presentationMode: resolvedPresentationMode, messageDetailMode: resolvedMessageDetailMode },
+        { isInternal: false }
+    );
+
     const { html, text } = buildQuoteEmailToCustomer({
         customerName: quote.customer?.name || "Customer",
         quoteNumber: quote.quoteNumber || `Q-${quoteId.substring(0, 6).toUpperCase()}`,
@@ -854,11 +1118,14 @@ export const sendQuoteEmail = functions.https.onCall(async (data, context) => {
         email: branding?.fromEmail,
         address: branding?.address,
         website: branding?.website,
+        modificationSummary,
+        breakdown: emailBreakdown,
+        rawLineItems: quote.lineItems || [],
     });
 
     const success = await sendEmailWithLog(
         customerEmail,
-        `Your Service Quote from ${companyName} — ${quote.quoteNumber || ''}`,
+        `${modificationSummary.isModified ? 'Updated Service Quote' : 'Your Service Quote'} from ${companyName} — ${quote.quoteNumber || ''}`,
         html,
         text,
         fromEmail,
@@ -952,6 +1219,17 @@ export async function dispatchAutoApprovedQuote(params: {
     let sentSms = false;
     let sentEmail = false;
 
+    const resolvedPresentationMode = normalizeQuotePresentationMode(
+        quote.presentationMode || branding?.defaultQuotePresentationMode
+    );
+    const resolvedMessageDetailMode = normalizeQuoteMessageDetailMode(
+        quote.messageDetailMode || branding?.defaultQuoteMessageDetailMode
+    );
+    const autoQuoteBreakdown = buildCustomerQuoteBreakdown(
+        { ...quote, presentationMode: resolvedPresentationMode, messageDetailMode: resolvedMessageDetailMode },
+        { isInternal: false }
+    );
+
     if (wantsSms && resolvedPhone) {
         try {
             const { sendSMS } = require("../twilio/sms");
@@ -961,6 +1239,9 @@ export async function dispatchAutoApprovedQuote(params: {
                 total,
                 quoteUrl,
                 isRevision: false,
+                quote,
+                presentationMode: resolvedPresentationMode,
+                messageDetailMode: resolvedMessageDetailMode,
             });
             const smsRes = await sendSMS(resolvedPhone, smsBody, {
                 orgId,
@@ -997,6 +1278,8 @@ export async function dispatchAutoApprovedQuote(params: {
                 email: branding?.fromEmail,
                 address: branding?.address,
                 website: branding?.website,
+                breakdown: autoQuoteBreakdown,
+                rawLineItems: quote.lineItems || [],
             });
             sentEmail = await sendEmailWithLog(
                 resolvedEmail,
@@ -1024,6 +1307,9 @@ export async function dispatchAutoApprovedQuote(params: {
                     total,
                     quoteUrl,
                     isRevision: false,
+                    quote,
+                    presentationMode: resolvedPresentationMode,
+                    messageDetailMode: resolvedMessageDetailMode,
                 });
                 const fallbackRes = await sendSMS(resolvedPhone, smsBody, {
                     orgId,

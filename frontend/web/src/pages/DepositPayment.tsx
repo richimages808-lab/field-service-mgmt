@@ -4,6 +4,7 @@ import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { formatCustomerScopeOfWork } from '../lib/quoteTerms';
+import { fetchPublicPortalOrg } from '../lib/publicPortalLookup';
 import {
     Loader2,
     CheckCircle,
@@ -89,9 +90,9 @@ export const DepositPayment: React.FC = () => {
 
                 // Load org
                 if (quoteData.org_id) {
-                    const orgSnap = await getDoc(doc(db, 'organizations', quoteData.org_id));
-                    if (orgSnap.exists()) {
-                        setOrg(orgSnap.data() as OrgData);
+                    const orgRes = await fetchPublicPortalOrg({ orgId: quoteData.org_id });
+                    if (orgRes.found && orgRes.organization) {
+                        setOrg(orgRes.organization as OrgData);
                     }
                 }
             } catch (err) {

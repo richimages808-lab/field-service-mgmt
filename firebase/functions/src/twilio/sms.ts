@@ -892,7 +892,7 @@ export const sendDirectSMS = functions.https.onCall(async (data, context) => {
         throw new functions.https.HttpsError("unauthenticated", "Must be authenticated");
     }
 
-    const { to, body, orgId, customerId, customerName, jobId, quoteNumber, quoteId, total, accessToken, isRevision, baseUrl } = data;
+    const { to, body, orgId, customerId, customerName, jobId, quoteNumber, quoteId, total, accessToken, isRevision, baseUrl, presentationMode, messageDetailMode } = data;
 
     if (!to || !orgId || (!body && !quoteId)) {
         throw new functions.https.HttpsError("invalid-argument", "Missing to, orgId, or message body/quoteId");
@@ -943,6 +943,8 @@ export const sendDirectSMS = functions.https.onCall(async (data, context) => {
 
             const defaultBaseOrigin = normalizeCustomerBaseUrl(baseUrl || APP_URL, IS_SANDBOX_PROJECT);
             const baseOrigin = resolveOrgCustomerBaseUrl(orgData, defaultBaseOrigin, GCLOUD_PROJECT_ID);
+            const resolvedPresentationMode = presentationMode || quoteData?.presentationMode || orgData?.settings?.defaultQuotePresentationMode || "detailed";
+            const resolvedMessageDetailMode = messageDetailMode || quoteData?.messageDetailMode || orgData?.settings?.defaultQuoteMessageDetailMode || "link_only";
             resolvedQuoteUrl = `${baseOrigin}/t/${resolvedToken}`;
             finalBody = buildQuoteSmsBody({
                 orgName,
@@ -950,6 +952,9 @@ export const sendDirectSMS = functions.https.onCall(async (data, context) => {
                 total: typeof total === "number" ? total : quoteData?.total,
                 quoteUrl: resolvedQuoteUrl,
                 isRevision: Boolean(isRevision),
+                quote: quoteData,
+                presentationMode: resolvedPresentationMode,
+                messageDetailMode: resolvedMessageDetailMode,
             });
         }
 

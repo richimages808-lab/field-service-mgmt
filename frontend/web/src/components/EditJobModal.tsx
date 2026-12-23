@@ -6,13 +6,18 @@ import { X, Save, Trash2, Calendar, Clock, Wrench, Phone, Mail, MessageCircle, G
 import { format } from 'date-fns';
 import toast from 'react-hot-toast';
 
+import { resolveAvailabilityWindowDatetime } from '../lib/jobStage';
+
 interface EditJobModalProps {
     job: Job;
     onClose: () => void;
     onUpdated?: (jobId: string) => void;
+    focusSchedule?: boolean;
+    defaultTechId?: string;
+    defaultTechName?: string;
 }
 
-export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpdated }) => {
+export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpdated, focusSchedule = false, defaultTechId, defaultTechName }) => {
     const [formData, setFormData] = useState({
         customerName: job.customer.name,
         customerPhone: job.customer.phone || '',
@@ -50,6 +55,11 @@ export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpda
                 .map(t => t.trim())
                 .filter(t => t.length > 0);
 
+            const resolvedStatus =
+                formData.scheduled_at && ['pending', 'unscheduled', 'quote_pending'].includes(formData.status)
+                    ? 'scheduled'
+                    : formData.status;
+
             const updates: Record<string, any> = {
                 'customer.name': formData.customerName,
                 'customer.phone': formData.customerPhone,
@@ -58,7 +68,7 @@ export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpda
                 'request.description': formData.description,
                 'request.communicationPreference': formData.communicationPreference,
                 priority: formData.priority,
-                status: formData.status,
+                status: resolvedStatus,
                 estimated_duration: Number(formData.estimated_duration),
                 complexity: formData.complexity,
                 parts_needed: formData.parts_needed,
@@ -75,6 +85,13 @@ export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpda
 
             if (formData.scheduled_at) {
                 updates.scheduled_at = Timestamp.fromDate(new Date(formData.scheduled_at));
+                updates.autoScheduleFailed = false;
+                if (!(job as any).assigned_tech_id && defaultTechId) {
+                    updates.assigned_tech_id = defaultTechId;
+                    if (defaultTechName) {
+                        updates.assigned_tech_name = defaultTechName;
+                    }
+                }
             } else {
                 updates.scheduled_at = null;
             }
@@ -106,13 +123,99 @@ export const EditJobModal: React.FC<EditJobModalProps> = ({ job, onClose, onUpda
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
             <div className="bg-white rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto">
                 <div className="flex justify-between items-center p-6 border-b sticky top-0 bg-white z-10">
-                    <h2 className="text-xl font-bold text-gray-800">Edit Job Details</h2>
+                    <div>
+                        <h2 className="text-xl font-bold text-gray-800">
+                            {focusSchedule ? `Schedule Job: ${job.customer?.name || 'Customer'}` : 'Edit Job Details'}
+                        </h2>
+                        {focusSchedule && (
+                            <p className="text-xs text-emerald-700 font-medium mt-0.5">
+                                Pick a preferred customer window or choose a date & time to put this order on your calendar.
+                            </p>
+                        )}
+                    </div>
                     <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
                         <X className="w-6 h-6" />
                     </button>
                 </div>
 
                 <div className="p-6 space-y-6">
+                    {focusSchedule && (
+                        <section className="rounded-xl border-2 border-emerald-300 bg-emerald-50/70 p-4 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <h3 className="text-sm font-bold text-emerald-950 flex items-center gap-1.5">
+                                    <Calendar className="w-4 h-4 text-emerald-600" />
+                                    Schedule Appointment
+                                </h3>
+                                {formData.scheduled_at && (
+                                    <span className="text-xs font-semibold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2.5 py-0.5 rounded-full">
+                                        Will mark status as Scheduled on save
+                                    </span>
+                                )}
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+                                <div>
+                                    <label className="block text-xs font-bold text-emerald-900 mb-1">Scheduled Date &amp; Time</label>
+                                    <input
+                                        type="datetime-local"
+                                        name="scheduled_at"
+                                        value={formData.scheduled_at}
+                                        onChange={handleChange}
+                                        className="block w-full rounded-lg border-emerald-300 shadow-sm focus:border-emerald-600 focus:ring-emerald-600 text-sm border p-2 bg-white"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-emerald-900 mb-1">Estimated Duration</label>
+                                    <select
+                                        name="estimated_duration"
+                                        value={formData.estimated_duration}
+                                        onChange={handleChange}
+                                        className="block w-full rounded-lg border-emerald-300 shadow-sm focus:border-emerald-600 focus:ring-emerald-600 text-sm border p-2 bg-white"
+                                    >
+                                        <option value="30">30 Mins</option>
+                                        <option value="60">1 Hour</option>
+                                        <option value="90">1.5 Hours</option>
+                                        <option value="120">2 Hours</option>
+                                        <option value="150">2.5 Hours</option>
+                                        <option value="180">3 Hours</option>
+                                        <option value="240">4 Hours</option>
+                                        <option value="300">5 Hours</option>
+                                        <option value="330">5.5 Hours</option>
+                                        <option value="360">6 Hours</option>
+                                        <option value="480">Full Day</option>
+                                    </select>
+                                </div>
+                            </div>
+                            {(job.request?.availabilityWindows?.length || 0) > 0 && (
+                                <div className="pt-1">
+                                    <p className="text-xs font-semibold text-emerald-900 mb-1.5">Customer Preferred Windows (click to apply):</p>
+                                    <div className="flex flex-wrap gap-2">
+                                        {job.request!.availabilityWindows!.map((window, idx) => {
+                                            const slotDt = resolveAvailabilityWindowDatetime(window);
+                                            return (
+                                                <button
+                                                    key={idx}
+                                                    type="button"
+                                                    disabled={!slotDt}
+                                                    onClick={() => {
+                                                        if (slotDt) setFormData(p => ({ ...p, scheduled_at: slotDt }));
+                                                    }}
+                                                    className={`px-3 py-1.5 rounded-lg border text-xs font-bold transition-all cursor-pointer ${
+                                                        slotDt && formData.scheduled_at === slotDt
+                                                            ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                                                            : 'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                                                    }`}
+                                                >
+                                                    Use {window.day} {window.startTime}–{window.endTime}
+                                                    {window.preferredTime ? ` (${window.preferredTime})` : ''}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+                        </section>
+                    )}
+
                     {/* Customer Info */}
                     <section>
                         <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Customer</h3>

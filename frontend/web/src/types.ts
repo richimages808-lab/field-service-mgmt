@@ -80,6 +80,8 @@ export interface Organization {
         };
         equipmentQuotePolicy?: 'one_time_only' | 'all' | 'internal_only';
         autoQueueEquipmentPO?: boolean;
+        defaultQuotePresentationMode?: QuotePresentationMode;
+        defaultQuoteMessageDetailMode?: QuoteMessageDetailMode;
         createJobLayout?: 'express' | 'stepper' | 'split';
         layoutMode?: 'modern-hub' | 'streamlined' | 'compact-pro';
         navArchitecture?: 'default' | 'pipeline' | 'domain-hubs' | 'flat-shortcuts';
@@ -94,7 +96,7 @@ export interface Organization {
         createJobLayout?: 'express' | 'stepper' | 'split';
         updatedAt?: string;
     };
-    
+
     // Communication Services (Twilio, SendGrid, Vapi)
     communicationServices?: {
         enabled: boolean;
@@ -102,7 +104,7 @@ export interface Organization {
         provisionedAt: any;
         a2pStatus?: string;
     };
-    
+
     // Add-ons & Integrations
     customDomain?: string;
     twilioPhoneNumber?: string;
@@ -1545,7 +1547,7 @@ export interface Customer {
     tags: string[]; // "VIP", "commercial", "residential", etc.
     source?: 'website' | 'referral' | 'advertising' | 'phone' | 'email' | 'other';
     referredBy?: string; // Customer ID if referral
-    
+
     // Billing Override
     customPlatformFeePercent?: number; // Overrides the global default platform fee in Organization.settings
 
@@ -1959,7 +1961,7 @@ export interface MaterialItem {
     vendors?: VendorAssignment[];
     supplier?: string; // legacy fallback
     supplierPartNumber?: string;
-    
+
     // Global Vendor Evaluation
     globalVendorPreference?: 'lowest_price' | 'best_value' | 'total_visit_cost' | 'local_availability' | 'urgent_local_availability' | 'fastest_shipping' | 'closest_location' | 'preferred' | 'longest_lasting';
     preferredVendorId?: string; // The selected winner vendor
@@ -2067,6 +2069,9 @@ export interface QuoteLineItem {
     }>;
 }
 
+export type QuotePresentationMode = 'detailed' | 'labor_itemized_parts_total' | 'category_rollup' | 'single_price';
+export type QuoteMessageDetailMode = 'link_only' | 'email_only' | 'sms_only' | 'email_and_sms';
+
 export type AlternateVendor = NonNullable<QuoteLineItem['alternateVendors']>[number];
 
 export interface Quote {
@@ -2101,7 +2106,8 @@ export interface Quote {
     billingType?: BillingType;
     tmTerms?: TimeAndMaterialsTerms;
 
-    presentationMode?: 'detailed' | 'category_rollup' | 'single_price';
+    presentationMode?: QuotePresentationMode;
+    messageDetailMode?: QuoteMessageDetailMode;
     displayTax?: boolean;
     taxSourceInfo?: {
         source: string;

@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { QuoteLineItem, QuoteStatus } from '../types';
 import { ClientScopeApprovalModal } from './quotes/ClientScopeApprovalModal';
+import { formatCustomerLineItemDescription, formatCustomerScopeOfWork, isInternalOnlyLineItem } from '../lib/quoteTerms';
 
 export interface ScopeVersionItem {
   id: string;
@@ -86,6 +87,7 @@ export interface ScopeReviewAccordionProps {
   customerName?: string;
   customerPhone?: string;
   customerEmail?: string;
+  isInternal?: boolean;
 }
 
 export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
@@ -99,7 +101,8 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
   className = '',
   customerName = '',
   customerPhone = '',
-  customerEmail = ''
+  customerEmail = '',
+  isInternal = true
 }) => {
   // All versions combined: Original at top, then modified 1, 2, ...
   const allVersions = [originalScope, ...modifiedScopes];
@@ -314,20 +317,18 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
           return (
             <div
               key={version.id}
-              className={`transition-colors ${
-                isCurrent ? 'bg-white' : isOriginal ? 'bg-slate-50/50' : 'bg-gray-50/30'
-              }`}
+              className={`transition-colors ${isCurrent ? 'bg-white' : isOriginal ? 'bg-slate-50/50' : 'bg-gray-50/30'
+                }`}
             >
               {/* Accordion Row Header */}
               <div
                 onClick={() => toggleSection(version.id)}
-                className={`w-full px-4 py-3.5 flex items-center justify-between cursor-pointer select-none transition-colors ${
-                  isCurrent
+                className={`w-full px-4 py-3.5 flex items-center justify-between cursor-pointer select-none transition-colors ${isCurrent
                     ? 'hover:bg-blue-50/30 border-l-4 border-l-blue-600'
                     : isOriginal
-                    ? 'hover:bg-slate-100/70 border-l-4 border-l-slate-400'
-                    : 'hover:bg-indigo-50/40 border-l-4 border-l-indigo-400'
-                }`}
+                      ? 'hover:bg-slate-100/70 border-l-4 border-l-slate-400'
+                      : 'hover:bg-indigo-50/40 border-l-4 border-l-indigo-400'
+                  }`}
               >
                 <div className="flex items-center gap-3">
                   <span className="text-gray-400 hover:text-gray-600 transition-transform duration-200">
@@ -389,9 +390,8 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
                 {/* Right side: Totals + Pricing Delta Badge */}
                 <div className="flex items-center gap-3">
                   {idx > 0 && deltaTotal !== 0 && (
-                    <div className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-black ${
-                      deltaTotal > 0 ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-slate-200 text-slate-700'
-                    }`}>
+                    <div className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-black ${deltaTotal > 0 ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-slate-200 text-slate-700'
+                      }`}>
                       {deltaTotal > 0 ? `+${deltaTotal.toFixed(2)}` : deltaTotal.toFixed(2)}
                     </div>
                   )}
@@ -426,7 +426,9 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
                       )}
                     </div>
                     <p className="text-xs text-gray-700 leading-relaxed whitespace-pre-line">
-                      {version.scopeDescription || 'No detailed scope description provided.'}
+                      {(isInternal
+                        ? version.scopeDescription
+                        : formatCustomerScopeOfWork(version.scopeDescription)) || 'No detailed scope description provided.'}
                     </p>
 
                     {version.changeReason && !isOriginal && (
@@ -501,43 +503,45 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-gray-100 text-gray-700">
-                            {version.lineItems.map((item, itemIdx) => {
-                              const prevMatch = prevVersion?.lineItems?.find(
-                                p => (p.id && p.id === item.id) || p.description.trim().toLowerCase() === item.description.trim().toLowerCase()
-                              );
-                              const isNewItem = prevVersion && !prevMatch;
-                              const isAdjustedItem = prevVersion && prevMatch && (prevMatch.quantity !== item.quantity || prevMatch.unitPrice !== item.unitPrice);
+                            {version.lineItems
+                              .filter(item => isInternal || !isInternalOnlyLineItem(item))
+                              .map((item, itemIdx) => {
+                                const prevMatch = prevVersion?.lineItems?.find(
+                                  p => (p.id && p.id === item.id) || p.description.trim().toLowerCase() === item.description.trim().toLowerCase()
+                                );
+                                const isNewItem = prevVersion && !prevMatch;
+                                const isAdjustedItem = prevVersion && prevMatch && (prevMatch.quantity !== item.quantity || prevMatch.unitPrice !== item.unitPrice);
 
-                              return (
-                                <tr key={item.id || itemIdx} className={`hover:bg-slate-50/50 ${isNewItem ? 'bg-emerald-50/30' : ''}`}>
-                                  <td className="px-3 py-2">
-                                    <div className="font-medium text-gray-900 flex items-center flex-wrap gap-1">
-                                      <span>{item.description}</span>
-                                      {isNewItem && (
-                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                          + New Scope Item
-                                        </span>
-                                      )}
-                                      {isAdjustedItem && (
-                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                                          Adjusted (was {prevMatch.quantity} × ${(prevMatch.unitPrice || 0).toFixed(2)})
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-[10px] text-gray-400 capitalize">{item.type}</div>
-                                  </td>
-                                  <td className="px-3 py-2 text-center text-gray-600">
-                                    {item.quantity}
-                                  </td>
-                                  <td className="px-3 py-2 text-right text-gray-600">
-                                    ${(item.unitPrice || 0).toFixed(2)}
-                                  </td>
-                                  <td className="px-3 py-2 text-right font-semibold text-gray-900">
-                                    ${(item.total || 0).toFixed(2)}
-                                  </td>
-                                </tr>
-                              );
-                            })}
+                                return (
+                                  <tr key={item.id || itemIdx} className={`hover:bg-slate-50/50 ${isNewItem ? 'bg-emerald-50/30' : ''}`}>
+                                    <td className="px-3 py-2">
+                                      <div className="font-medium text-gray-900 flex items-center flex-wrap gap-1">
+                                        <span>{isInternal ? item.description : formatCustomerLineItemDescription(item.description)}</span>
+                                        {isNewItem && (
+                                          <span className="px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                            + New Scope Item
+                                          </span>
+                                        )}
+                                        {isAdjustedItem && (
+                                          <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                            Adjusted (was {prevMatch.quantity} × ${(prevMatch.unitPrice || 0).toFixed(2)})
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-[10px] text-gray-400 capitalize">{item.type}</div>
+                                    </td>
+                                    <td className="px-3 py-2 text-center text-gray-600">
+                                      {item.quantity}
+                                    </td>
+                                    <td className="px-3 py-2 text-right text-gray-600">
+                                      ${(item.unitPrice || 0).toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-semibold text-gray-900">
+                                      ${(item.total || 0).toFixed(2)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                           </tbody>
                           <tfoot className="bg-gray-50 font-semibold text-gray-900 border-t border-gray-200">
                             <tr>
@@ -592,11 +596,10 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
                             <span className="font-bold text-slate-900 flex items-center gap-1">
                               <UserCheck className="w-3.5 h-3.5 text-blue-600" /> Customer Authorization
                             </span>
-                            <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
-                              version.status === 'approved' || version.customerApproval?.status === 'approved'
+                            <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${version.status === 'approved' || version.customerApproval?.status === 'approved'
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-amber-100 text-amber-800'
-                            }`}>
+                              }`}>
                               {version.status === 'approved' || version.customerApproval?.status === 'approved' ? 'Approved' : 'Pending Signoff'}
                             </span>
                           </div>
@@ -644,11 +647,10 @@ export const ScopeReviewAccordion: React.FC<ScopeReviewAccordionProps> = ({
                             <span className="font-bold text-slate-900 flex items-center gap-1">
                               <Building2 className="w-3.5 h-3.5 text-indigo-600" /> Dispatcher / Office
                             </span>
-                            <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
-                              version.dispatcherApproval?.status === 'pending'
+                            <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${version.dispatcherApproval?.status === 'pending'
                                 ? 'bg-amber-100 text-amber-800'
                                 : 'bg-indigo-100 text-indigo-800'
-                            }`}>
+                              }`}>
                               {version.dispatcherApproval?.status === 'pending' ? 'Pending Review' : 'Authorized'}
                             </span>
                           </div>

@@ -818,10 +818,10 @@ export const HELP_ARTICLES: HelpArticle[] = [
             },
             {
                 stepNumber: 2,
-                title: 'Apply 1-Click Quick Adjustments or Type Custom Instructions',
-                description: 'Directly above your line items, access the "Refine Quote with AI" panel. Click any 1-click quick adjustment chip (such as "+ also install 2 new shower heads and toss the old ones", "Make it cheaper / budget option", or "Increase labor to 2 hours") to immediately update line items, pricing, and scope in under 200ms without overwriting existing items.',
+                title: 'Apply Customer Notes & Refine Quotes with Technician Context',
+                description: 'Directly above your line items, access the "Refine Quote with AI" panel or click "Apply Customer Note" when a customer leaves a message. The AI inspects your current line items, hourly rates, and material selections—scaling existing labor hours and matching materials proportionally (e.g., doubling a 1-outlet quote when adding a 2nd outlet) while keeping your custom pricing and suppliers intact.',
                 screenshotUrl: '/help-screenshots/invoicing/ai-quote-modification-request.png',
-                tip: 'You can also type custom instructions with natural language quantities (e.g. "add 3 shut-off valves and replace faucet") into the refinement input.'
+                tip: 'You can also type custom instructions (e.g., "add 3 shut-off valves" or "change to 2 hours labor") into the refinement input; manual adjustments you already made to rates, suppliers, or fees are preserved automatically.'
             },
             {
                 stepNumber: 3,
@@ -832,8 +832,8 @@ export const HELP_ARTICLES: HelpArticle[] = [
             },
             {
                 stepNumber: 4,
-                title: 'Review and Approve Pending AI Revision Proposals',
-                description: 'When a customer requests changes via the portal or during technician review, a prominent "AI Revision Proposal Pending Review" banner appears. Inspect the old vs new total comparison and click "Apply AI Revision to Quote" to update the draft with a single click.',
+                title: 'Review and Apply Pending AI Revision Proposals',
+                description: 'When a customer requests changes via the portal or during technician review, a prominent "AI Revision Proposal Pending Review" banner appears. Inspect the proposed total and click "Apply AI Revision to Quote" to apply the updated items, duration, and scope—dismissing the pending banner so you can save or resend the updated quote.',
                 screenshotUrl: '/help-screenshots/invoicing/quote-payment-terms-wide.png',
                 tip: 'Approved revisions automatically update the customer communication timeline and notify the customer across their preferred delivery channels.'
             }
@@ -857,14 +857,14 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 2,
                 title: 'Open Customer View via 1-Click Link or Email',
-                description: 'Click "Open Customer View" directly on the Quote Delivery banner, or click the link received in the email/SMS (/t/TOKEN or /quote/ID?mode=customer). The customer interface loads with digital review, scope breakdowns, and terms.',
+                description: 'Click "Open Customer View" directly on the Quote Delivery banner, or click the link received in the email/SMS (/t/TOKEN or /quote/ID?mode=customer). The customer interface shows only the active quote (for revised quotes, a compact 1–2 line summary above lists the original quote number and amount, and a short note below lists what change was requested and when) with terms and digital signing.',
                 screenshotUrl: '/help-screenshots/invoicing/compact-quote-cards.png',
                 tip: 'If you are logged into the sandbox as an admin or dispatcher, an amber "Customer Preview Mode" notice appears at the top, allowing you to test customer actions and return to staff view with 1 click.'
             },
             {
                 stepNumber: 3,
-                title: 'Review Scope and Schedule Preferred Appointment Windows',
-                description: 'Switch between "1. Review Quote & Details" and "2. Schedule & Sign". In the scheduling tab, pick 2 preferred arrival windows (Morning 8 AM–12 PM, Afternoon 12 PM–4 PM, or Evening 4 PM–8 PM).',
+                title: 'Review Scope, Message Tech / Propose Changes, and Schedule',
+                description: 'In "1. Review Quote & Details", review the scope and pricing, leave a note/message for the technician, propose changes if adjustments are needed, or do both. When ready to accept, advance to "2. Schedule & Sign" and pick 2 preferred arrival windows (Morning 8 AM–12 PM, Afternoon 12 PM–4 PM, or Evening 4 PM–8 PM).',
                 screenshotUrl: '/help-screenshots/invoicing/quote-payment-terms-wide.png',
                 tip: 'Selected windows are saved directly to the quote agreement and synced with the linked service job.'
             },
@@ -1456,9 +1456,9 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 1,
                 title: 'Drag Jobs to Highlighted Customer Preferred Windows',
-                description: 'When dragging an unscheduled job card onto the Calendar Board (/calendar), time slots that match the customer\'s requested morning, afternoon, or evening availability windows light up with glowing green borders and a "⭐ Preferred" tag.',
+                description: 'When dragging an unscheduled or scheduled job card across Day, Week, or Month views in Calendar (/calendar), matching days, column headers, and time slots light up in emerald green with a "✓ Preferred" or "Requested" badge showing the customer\'s requested hours.',
                 screenshotUrl: '/help-screenshots/jobs/calendar-preferred-slot.png',
-                tip: 'Dropping into a preferred window guarantees the appointment aligns with the customer\'s submitted quote acceptance preferences.'
+                tip: 'Even on the Month view grid, dropping a job onto a highlighted day automatically books it at the start of the customer\'s requested window.'
             },
             {
                 stepNumber: 2,
@@ -1474,8 +1474,8 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 screenshotUrl: '/help-screenshots/communications/schedule-sms.png'
             }
         ],
-        lastUpdated: '2026-08-31',
-        keywords: ['calendar', 'scheduling', 'customer availability', 'preferred window', 'parts readiness', 'job prep', 'appointment notification', 'duration']
+        lastUpdated: '2026-12-22',
+        keywords: ['calendar', 'scheduling', 'customer availability', 'preferred window', 'month view', 'day view', 'week view', 'drag and drop', 'parts readiness', 'job prep', 'appointment notification', 'duration']
     },
     {
         id: 'quote-approval-deposit-and-auto-scheduling',
@@ -2287,9 +2287,10 @@ export const HELP_ARTICLES: HelpArticle[] = [
             },
             {
                 stepNumber: 3,
-                title: 'Track Last Action & Next Steps',
-                description: 'The visual workflow bar on each card tells you the exact previous action (e.g., "Customer viewed proposal online") and next required step (e.g., "Awaiting customer signature / Follow up").',
-                screenshotUrl: '/help-screenshots/jobs/job-detail.png'
+                title: 'Track Deposit Status, Edit Quote & Two-Part Next Steps',
+                description: 'Approved quote cards display a Deposit Paid or Deposit Due badge alongside Approved, plus an Edit Quote button in the header to jump straight into the Job & Scope Quote Studio workspace. In the NEXT bar, quotes that require materials show two focused action buttons: Order Parts (or View PO) opens Purchase Orders filtered to that exact order, and Schedule Job opens Calendar focused directly on that job.',
+                screenshotUrl: '/help-screenshots/jobs/job-detail.png',
+                tip: 'When a quote is opened in Calendar via Schedule Job, the scheduling window auto-focuses the customer’s preferred dates and marks the job Scheduled automatically when saved.'
             },
             {
                 stepNumber: 4,
@@ -2298,8 +2299,8 @@ export const HELP_ARTICLES: HelpArticle[] = [
                 screenshotUrl: '/help-screenshots/jobs/job-detail.png'
             }
         ],
-        lastUpdated: '2026-08-17',
-        keywords: ['quotes', 'quote list', 'proposals', 'quote pipeline', 'estimates', 'next steps', 'request details', 'scope of work', 'quote timeline', 'quote tracking']
+        lastUpdated: '2026-12-22',
+        keywords: ['quotes', 'quote list', 'proposals', 'quote pipeline', 'estimates', 'next steps', 'edit quote', 'order parts', 'schedule job', 'deposit paid', 'deposit due', 'request details', 'scope of work', 'quote timeline', 'quote tracking']
     },
     {
         id: 'quote-line-items-and-specifications',
@@ -3308,7 +3309,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 3,
                 title: 'Set Terms & Send',
-                description: 'Set an expiration date and jurisdiction for terms & conditions. Choose your presentation mode (Detailed Line Items, Roll-up by Category, or Single Price Summary). Click "Send" to deliver the quote to your customer.',
+                description: 'Set an expiration date and jurisdiction for terms & conditions. Choose your presentation mode (Detailed Line Items, Itemized Labor + Parts List & Total, Roll-up by Category, or Single Price Summary) and choose whether Email or SMS messages include the breakdown. Click "Send" to deliver the quote to your customer.',
                 screenshotUrl: '/help-screenshots/invoicing/quotes-page.png'
             },
             {
@@ -3484,26 +3485,33 @@ export const HELP_ARTICLES: HelpArticle[] = [
     },
     {
         id: 'inv-quote-templates',
-        title: 'Quote Display Templates',
+        title: 'Quote Display & Messaging Formats',
         category: 'invoicing',
-        content: `Control exactly how customers see their quotes Ã¢â‚¬â€ from detailed line items to a single summary price.`,
+        content: 'Control how labor, parts pricing, and quote details appear across the customer portal, emails, SMS texts, and AI voice calls.',
         steps: [
             {
                 stepNumber: 1,
-                title: 'Open Display Settings',
-                description: 'When creating or editing a quote, find **Quote Display Settings**. Choose a presentation mode: **Detailed Line Items**, **Roll-up by Category**, or **Single Price Summary**.',
-                screenshotUrl: '/help-screenshots/invoicing/new-quote-form.png'
+                title: 'Choose a Presentation Mode',
+                description: 'Under "Quote Display & Communication Settings" (on any quote or in Settings > Job & Quote Policies > 5. Quote Display & Messaging Defaults), choose between four formats: Detailed Line Items, Itemized Labor (Hours & Cost) + Parts List & Total, Roll-up by Category, or Single Price Summary.',
+                screenshotUrl: '/help-screenshots/invoicing/new-quote-form.png',
+                tip: 'Pick "Itemized Labor (Hours & Cost) + Parts List & Total" when you want full transparency on labor tasks, hours, and rates while listing required parts with only a single combined Parts Total — preventing per-part price shopping.'
             },
             {
                 stepNumber: 2,
+                title: 'Control Text & Email Details',
+                description: 'Use the "Text & Email Details" dropdown (also configurable right inside the Send Quote modal) to keep messages brief (Summary Total + Secure Link Only) or include your chosen breakdown directly inside Email, SMS Text, or Both Email & SMS Text.',
+                screenshotUrl: '/help-screenshots/invoicing/new-quote-form.png'
+            },
+            {
+                stepNumber: 3,
                 title: 'Configure Tax & Discounts',
-                description: 'Toggle **Display Tax** to show/edit the tax rate. Add discounts as a **fixed dollar ($)** or **percentage (%)** amount, with an optional reason shown to the customer.',
+                description: 'Toggle "Display Tax" to show or edit the tax rate. Add discounts as a fixed dollar ($) or percentage (%) amount, with an optional reason shown to the customer.',
                 screenshotUrl: '/help-screenshots/invoicing/new-quote-form.png',
-                tip: 'Settings save automatically with the quote. Preview how it looks by viewing the saved quote before sending.'
+                tip: 'Settings save automatically with the quote and apply across Customer Portal links, SendGrid emails, Twilio SMS texts, and AI voice callbacks.'
             }
         ],
-        lastUpdated: '2026-06-22',
-        keywords: ['quote', 'template', 'display', 'settings', 'presentation mode', 'single price', 'roll-up', 'category', 'tax', 'discount', 'percentage', 'fixed']
+        lastUpdated: '2026-12-22',
+        keywords: ['quote', 'template', 'display', 'settings', 'presentation mode', 'single price', 'roll-up', 'category', 'labor itemized', 'parts total', 'hide part prices', 'sms details', 'email details', 'tax', 'discount', 'percentage', 'fixed']
     },
     {
         id: 'inv-quote-change-requests',
@@ -4201,7 +4209,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 2,
                 title: 'Quote Presentation by Amy',
-                description: 'Amy reads the quote using your configured Presentation Mode: Single Price Summary, Roll-up by Category, or Detailed Line Items. The customer can approve, request details, ask for text/email delivery, or request a human callback.',
+                description: 'Amy reads the quote using your configured Presentation Mode: Single Price Summary, Roll-up by Category, Itemized Labor + Parts List & Total, or Detailed Line Items. The customer can approve, request details, ask for text/email delivery, or request a human callback.',
                 screenshotUrl: '/help-screenshots/communications/ai-voice-agent.png',
                 tip: 'Asking for quote details does NOT approve the quote ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the customer must explicitly say "approve" or "go ahead" to confirm.'
             },
@@ -4469,7 +4477,7 @@ export const HELP_ARTICLES: HelpArticle[] = [
             {
                 stepNumber: 2,
                 title: 'Quote Presentation',
-                description: 'Once confirmed, Amy reads the quote based on your Presentation Mode (Single Price, Category Rollup, or Detailed Line Items). The customer can: Approve, request text/email delivery, ask questions, request a human callback, or decline.',
+                description: 'Once confirmed, Amy reads the quote based on your Presentation Mode (Single Price, Category Rollup, Itemized Labor + Parts Total, or Detailed Line Items). The customer can: Approve, request text/email delivery, ask questions, request a human callback, or decline.',
                 screenshotUrl: '/help-screenshots/communications/ai-voice-agent.png',
                 tip: 'Callbacks are set to "Awaiting Review" by default ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â they will not call automatically until you trigger them from the dashboard.'
             },
@@ -4914,7 +4922,7 @@ This view provides comprehensive management tools in one place:
 - **AI Recommendation**: Access AI-generated diagnosis, recommended solutions, complexity estimates, confidence scores, and safety warnings.
 - **Cost breakdown**: Summary cards for Labor, Materials, Equipment, and Travel.
 - **Editable line items**: Directly add, edit, or delete items from the quote before sending.
-- **Display settings**: Configure presentation mode (detailed, category roll-up, single price), display tax options, and customize discounts.
+- **Display settings**: Configure presentation mode (detailed, itemized labor + parts total, category roll-up, or single price), Email & SMS breakdown sharing, display tax options, and customize discounts.
 - **Communication history**: View chronological notes and messages from both customer and internal staff.
 
 This ensures staff can make any necessary adjustments and send the final quote to the customer directly from the page.
@@ -5277,10 +5285,10 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
             },
             {
                 stepNumber: 2,
-                title: 'Toggle Between Day, Week, and Month Views',
-                description: 'Use the view selector at the top to switch between Day, Week, and Month grids. Day view displays hourly breakdowns, while Week view highlights customer preferred availability windows.',
+                title: 'Toggle Between Day, Week, and Month Views with Live Drag Highlights',
+                description: 'Use the view selector at the top to switch between Day, Week, and Month grids. All three views highlight customer-requested days and time ranges in emerald green as you drag a job, and the Month grid supports direct drag-and-drop scheduling onto any day.',
                 screenshotUrl: '/help-screenshots/jobs/calendar-tech-week.png',
-                tip: 'Slots matching customer requested appointment windows are automatically highlighted to streamline one-click scheduling.'
+                tip: 'Dropping onto a highlighted Preferred day in Month view automatically schedules the job at the start of the customer\'s requested time window.'
             },
             {
                 stepNumber: 3,
@@ -5290,8 +5298,8 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
                 tip: 'AI auto-scheduling automatically accounts for travel buffers between jobs and checks against previously booked appointments.'
             }
         ],
-        lastUpdated: '2026-09-18',
-        keywords: ['solo', 'solopreneur', 'individual plan', 'calendar', 'schedule', 'route optimization', 'single tech', 'availability']
+        lastUpdated: '2026-12-22',
+        keywords: ['solo', 'solopreneur', 'individual plan', 'calendar', 'schedule', 'day view', 'week view', 'month view', 'drag highlight', 'route optimization', 'single tech', 'availability']
     },
     {
         id: 'jobs-calendar-click-to-create',
@@ -5858,7 +5866,7 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
             {
                 stepNumber: 2,
                 title: 'Quote Details (On Request)',
-                description: 'If the customer says yes, Amy reads the quote details using the technician\'s preferred presentation mode (single price, category rollup, or detailed line items). She then asks "How does that sound?" and waits for their reaction before moving on.',
+                description: 'If the customer says yes, Amy reads the quote details using the technician\'s preferred presentation mode (single price, category rollup, itemized labor + parts total, or detailed line items). She then asks "How does that sound?" and waits for their reaction before moving on.',
                 tip: 'If the customer already knows the price or says "I saw it," Amy skips straight to scheduling.'
             },
             {
@@ -6279,15 +6287,15 @@ The **Pending Action Queue** tab lists all automated follow-ups that have been s
             },
             {
                 stepNumber: 2,
-                title: 'Click "Generate AI Quote" Anywhere on the Form',
-                description: 'Click the purple "✨ Generate AI Quote" button. It is readily accessible right below the Scope of Work field, inside the empty Line Items state, in the form actions row, and on the sticky bottom bar.',
+                title: 'Review Auto-Loaded AI Draft & Supplier Pricing',
+                description: 'When opening a job request in the quote editor, any existing AI draft quote loads automatically — or if no quote exists yet, the AI automatically generates initial line items on first open so you can review them immediately. Use the purple "Generate AI Quote" button anytime to re-run estimation or refine line items.',
                 tip: 'The AI will query your organization materials inventory and pre-seeded vendor catalogs (Home Depot, Ferguson, Lowe\'s, Grainger, Amazon Business, Johnstone Supply) to find the best matched parts.'
             },
             {
                 stepNumber: 3,
-                title: 'Review Technical Assessment & Required Equipment',
-                description: 'An AI Assessment card appears showing a diagnosis summary, recommended installation steps, confidence rating (e.g., 90%), estimated duration, and a list of required specialized tools.',
-                tip: 'Diagnostic notes and recommended solutions are automatically appended to the quote details so the customer sees clear justification for the work.'
+                title: 'Review Internal Technical Notes Separately from Customer Copy',
+                description: 'An AI Assessment card appears internally showing your diagnosis summary, step-by-step installation procedures, confidence rating, estimated duration, and required tools. Customers only see a high-level general overview of the work and billable items—never internal LOTO checklists, step-by-step tech instructions, or company-funded tool lists.',
+                tip: 'Even when sharing itemized line item details, internal diagnostic notes, technician step instructions, and company-funded tools remain hidden from the customer quote link and email.'
             },
             {
                 stepNumber: 4,

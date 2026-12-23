@@ -4,10 +4,10 @@ import { collection, query, where, onSnapshot, addDoc, updateDoc, deleteDoc, doc
 import { PurchaseOrder, MasterPurchaseOrder, MasterPOItem, SourcingStrategy } from '../types/Vendor';
 import { useAuth } from '../auth/AuthProvider';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { 
-    Search, ChevronUp, ChevronDown, ShoppingCart, Settings, Layers, Calendar, 
-    User, Package, Plus, Minus, CheckCircle2, AlertTriangle, AlertCircle, Clock, 
-    ShoppingBag, Eye, ExternalLink, ArrowRight, RefreshCw, Star, Info, 
+import {
+    Search, ChevronUp, ChevronDown, ShoppingCart, Settings, Layers, Calendar,
+    User, Package, Plus, Minus, CheckCircle2, AlertTriangle, AlertCircle, Clock,
+    ShoppingBag, Eye, ExternalLink, ArrowRight, RefreshCw, Star, Info,
     X, ChevronRight, Truck, Check, HelpCircle, Globe, Copy, EyeOff, Trash2, Percent, Boxes
 } from 'lucide-react';
 import { ManageVendorsModal } from '../components/inventory/ManageVendorsModal';
@@ -33,6 +33,7 @@ interface BacklogItem {
     associatedDemands: Array<{
         type: 'quote' | 'job' | 'stock' | 'tool';
         id: string;
+        jobId?: string;
         customerName: string;
         quantity: number;
         scheduledDate: Date | null;
@@ -58,10 +59,12 @@ export const PurchaseOrders: React.FC = () => {
     const { user } = useAuth();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
+    const focusJobId = searchParams.get('jobId');
+    const focusQuoteId = searchParams.get('quoteId');
     const [autoPOProcessed, setAutoPOProcessed] = useState(false);
     const [masterPOProcessed, setMasterPOProcessed] = useState(false);
     const [creatingMasterPO, setCreatingMasterPO] = useState(false);
-    
+
     // Extracted Permission checks
     const userRole = (user as any)?.role;
     const userPermissions = (user as any)?.permissions;
@@ -75,13 +78,13 @@ export const PurchaseOrders: React.FC = () => {
     const [materials, setMaterials] = useState<MaterialItem[]>([]);
     const [tools, setTools] = useState<ToolItem[]>([]);
     const [aiSourcingCriteria, setAiSourcingCriteria] = useState<'optimal' | 'lowest_cost' | 'total_visit_cost' | 'local_availability' | 'urgent_local_availability' | 'fastest_shipping' | 'highest_quality' | 'preferred_vendor'>('optimal');
-    
+
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
     const [sortField, setSortField] = useState<'date' | 'vendor' | 'amount' | 'status'>('date');
     const [sortDirection, setSortDirection] = useState<'desc' | 'asc'>('desc');
     const [activeTab, setActiveTab] = useState<'active' | 'archived' | 'materials'>('active');
-    
+
     const [showVendorsModal, setShowVendorsModal] = useState(false);
     const [vendorsModalTab, setVendorsModalTab] = useState<'my_vendors' | 'trade_programs'>('my_vendors');
     const [showSearchModal, setShowSearchModal] = useState(false);
@@ -97,7 +100,7 @@ export const PurchaseOrders: React.FC = () => {
     const [poOption, setPoOption] = useState<'merge' | 'new'>('merge');
     const [includeQuotes, setIncludeQuotes] = useState(true);
     const [includeJobs, setIncludeJobs] = useState(true);
-    
+
     // Custom beautiful floating feedback toasts
     const [toast, setToast] = useState<{ show: boolean; message: string; type: 'success' | 'error'; poId?: string } | null>(null);
 
@@ -203,7 +206,81 @@ export const PurchaseOrders: React.FC = () => {
         }
     }, [toast]);
 
-    // Handle incoming URL search params: ?openPO=true, ?item=..., ?jobId=..., ?tab=...
+    const openPOBuilderForJob = React.useCallback(async (targetJobId: string, explicitJobTitle?: string) => {
+        const targetJob = jobs.find(j => j.id === targetJobId);
+        const linkedQuoteId = targetJob?.active_quote_id || targetJob?.latestQuoteId || focusQuoteId;
+        const jobTitle = explicitJobTitle
+            ? decodeURIComponent(explicitJobTitle)
+            : targetJob?.customer?.name || targetJob?.title || targetJobId;
+
+        const itemsToOrder: any[] = [];
+        if (linkedQuoteId) {
+            try {
+                const quoteSnap = await getDoc(doc(db, 'quotes', linkedQuoteId));
+                if (quoteSnap.exists()) {
+                    const qData = quoteSnap.data();
+                    const lineItems = qData.lineItems || [];
+                    lineItems.forEach((li: any) => {
+                        if (!li.isOptional && (li.type === 'material' || li.type === 'equipment')) {
+                            itemsToOrder.push({
+                                name: li.description || 'Material / Equipment',
+                                sku: li.sku || 'N/A',
+                                unitPrice: li.baseCost || li.unitPrice || 0,
+                                quantity: li.quantity || 1,
+                                materialId: li.materialId || '',
+                                itemType: li.type === 'equipment' ? 'equipment' : 'material',
+                                equipmentUsageType: li.equipmentUsageType,
+                                isCompanyExpense: li.equipmentBillingType === 'company_expense'
+                            });
+                        }
+                    });
+                }
+            } catch (e) {
+                console.warn('Could not load quote for job PO prefill:', e);
+            }
+        }
+
+        if (itemsToOrder.length === 0) {
+            const partsReq = (targetJob as any)?.parts_request;
+            if (partsReq?.items && Array.isArray(partsReq.items)) {
+                partsReq.items.forEach((p: any) => {
+                    itemsToOrder.push({
+                        name: p.name || p.description || 'Required Part',
+                        sku: p.sku || 'N/A',
+                        unitPrice: p.estimatedCost || 0,
+                        quantity: p.quantity || 1
+                    });
+                });
+            } else if (Array.isArray((targetJob as any)?.materials_needed) && (targetJob as any).materials_needed.length > 0) {
+                (targetJob as any).materials_needed.forEach((m: any) => {
+                    itemsToOrder.push({
+                        name: m.name || 'Required Material',
+                        sku: m.sku || 'N/A',
+                        unitPrice: m.unitPrice || 0,
+                        quantity: m.quantity || 1,
+                        materialId: m.materialId || ''
+                    });
+                });
+            } else {
+                itemsToOrder.push({
+                    name: `Required Parts for Job #${targetJobId.slice(0, 6)} - ${targetJob?.title || 'Service Call'}`,
+                    sku: 'JOB-REQ',
+                    unitPrice: 0,
+                    quantity: 1
+                });
+            }
+        }
+
+        setSearchModalProps({
+            initialItems: itemsToOrder,
+            initialJobId: targetJobId,
+            initialJobTitle: jobTitle,
+            initialDestinationType: 'job_site'
+        });
+        setShowSearchModal(true);
+    }, [jobs, focusQuoteId]);
+
+    // Handle incoming URL search params: ?openPO=true, ?item=..., ?jobId=..., ?quoteId=..., ?tab=...
     useEffect(() => {
         if (!user?.org_id || loading) return;
 
@@ -217,6 +294,8 @@ export const PurchaseOrders: React.FC = () => {
 
         if (tabParam === 'backlog' || tabParam === 'materials') {
             setActiveTab('materials');
+        } else if (tabParam === 'active' || tabParam === 'archived') {
+            setActiveTab(tabParam);
         }
 
         if (itemParam && !openPO) {
@@ -231,6 +310,7 @@ export const PurchaseOrders: React.FC = () => {
             newParams.delete('prefill');
             newParams.delete('qty');
             newParams.delete('jobId');
+            newParams.delete('quoteId');
             newParams.delete('jobTitle');
             newParams.delete('vendorId');
             setSearchParams(newParams, { replace: true });
@@ -270,88 +350,24 @@ export const PurchaseOrders: React.FC = () => {
 
             // Case 2: Job ID Passed — Preload all needed parts and equipment for this job
             if (jobIdParam) {
-                const targetJob = jobs.find(j => j.id === jobIdParam);
-                const jobTitle = jobTitleParam ? decodeURIComponent(jobTitleParam) : targetJob?.customer?.name || targetJob?.title || jobIdParam;
-
-                const loadJobItems = async () => {
-                    const itemsToOrder: any[] = [];
-
-                    // Try active quote line items
-                    if (targetJob?.active_quote_id) {
-                        try {
-                            const quoteSnap = await getDoc(doc(db, 'quotes', targetJob.active_quote_id));
-                            if (quoteSnap.exists()) {
-                                const qData = quoteSnap.data();
-                                const lineItems = qData.lineItems || [];
-                                lineItems.forEach((li: any) => {
-                                    if (li.type === 'material' || li.type === 'equipment') {
-                                        itemsToOrder.push({
-                                            name: li.description || 'Material / Equipment',
-                                            sku: li.sku || 'N/A',
-                                            unitPrice: li.baseCost || li.unitPrice || 0,
-                                            quantity: li.quantity || 1,
-                                            materialId: li.materialId || '',
-                                            itemType: li.type === 'equipment' ? 'equipment' : 'material',
-                                            equipmentUsageType: li.equipmentUsageType,
-                                            isCompanyExpense: li.equipmentBillingType === 'company_expense'
-                                        });
-                                    }
-                                });
-                            }
-                        } catch (e) {
-                            console.warn('Could not load quote for job PO prefill:', e);
-                        }
-                    }
-
-                    // Fallback to job parts_request or generic requisition
-                    if (itemsToOrder.length === 0) {
-                        const partsReq = (targetJob as any)?.parts_request;
-                        if (partsReq?.items && Array.isArray(partsReq.items)) {
-                            partsReq.items.forEach((p: any) => {
-                                itemsToOrder.push({
-                                    name: p.name || p.description || 'Required Part',
-                                    sku: p.sku || 'N/A',
-                                    unitPrice: p.estimatedCost || 0,
-                                    quantity: p.quantity || 1
-                                });
-                            });
-                        } else {
-                            itemsToOrder.push({
-                                name: `Required Parts for Job #${jobIdParam.slice(0, 6)} - ${targetJob?.title || 'Service Call'}`,
-                                sku: 'JOB-REQ',
-                                unitPrice: 0,
-                                quantity: 1
-                            });
-                        }
-                    }
-
-                    setSearchModalProps({
-                        initialItems: itemsToOrder,
-                        initialJobId: jobIdParam,
-                        initialJobTitle: jobTitle,
-                        initialDestinationType: 'job_site'
-                    });
-                    setShowSearchModal(true);
-                };
-
-                loadJobItems();
+                openPOBuilderForJob(jobIdParam, jobTitleParam || undefined);
             }
         }
-    }, [searchParams, user?.org_id, loading, materials, tools, vendors, jobs]);
+    }, [searchParams, user?.org_id, loading, materials, tools, vendors, jobs, openPOBuilderForJob]);
 
     // Auto-PO creation when navigated from Dashboard "X to order" button
     useEffect(() => {
         if (autoPOProcessed) return;
         if (searchParams.get('autoPO') !== 'true') return;
         if (!user?.org_id || loading || materials.length === 0) return;
-        
+
         const itemsParam = searchParams.get('items');
         if (!itemsParam) return;
-        
+
         setAutoPOProcessed(true);
         // Clear the URL params
         setSearchParams({});
-        
+
         try {
             const requestedItems: Array<{ name: string; qty: number; inventoryItemId: string }> = JSON.parse(decodeURIComponent(itemsParam));
             if (!requestedItems.length) return;
@@ -471,8 +487,8 @@ export const PurchaseOrders: React.FC = () => {
                     let vendorOptions: AlternateVendorItem[] = (ri.vendors || []).map(v => {
                         const orgV = vendors.find(ov => ov.id === v.vendorId || ov.name.toLowerCase() === v.vendorId?.toLowerCase() || (v as any).vendorName?.toLowerCase() === ov.name?.toLowerCase());
                         const vName = orgV?.name || (v as any).vendorName || v.vendorId;
-                        const isLoc = (v as any).isLocalVendor !== undefined 
-                            ? (v as any).isLocalVendor 
+                        const isLoc = (v as any).isLocalVendor !== undefined
+                            ? (v as any).isLocalVendor
                             : (orgV?.sourcingStrength === 'local_pickup' || vName.includes('Home Depot') || vName.includes('Ferguson') || vName.includes("Lowe's") || vName.includes('Johnstone'));
                         return {
                             vendorId: orgV?.id || v.vendorId,
@@ -704,7 +720,7 @@ export const PurchaseOrders: React.FC = () => {
 
                 const entry = backlogMap[combinedKey];
                 entry.totalNeeded += item.quantity || 0;
-                
+
                 // Track earliest job schedule date
                 if (jobDate) {
                     if (!entry.earliestJobDate || jobDate < entry.earliestJobDate) {
@@ -715,6 +731,7 @@ export const PurchaseOrders: React.FC = () => {
                 entry.associatedDemands.push({
                     type: isEquipment ? 'tool' : 'quote',
                     id: quote.id,
+                    jobId: matchingJob?.id || quote.job_id || quote.jobId,
                     customerName,
                     quantity: item.quantity || 0,
                     scheduledDate: jobDate,
@@ -734,8 +751,8 @@ export const PurchaseOrders: React.FC = () => {
             if (!job.parts_needed || !job.parts_description?.trim()) return;
 
             // Check if there is an approved quote for this job that already lists materials
-            const hasStructuredQuoteMaterials = quotes.some(q => 
-                (q.job_id === job.id || q.jobId === job.id) && 
+            const hasStructuredQuoteMaterials = quotes.some(q =>
+                (q.job_id === job.id || q.jobId === job.id) &&
                 q.lineItems?.some((li: any) => li.type === 'material')
             );
             if (hasStructuredQuoteMaterials) return; // Prevent double-counting if quote materials already extracted
@@ -780,6 +797,7 @@ export const PurchaseOrders: React.FC = () => {
             entry.associatedDemands.push({
                 type: 'job',
                 id: job.id,
+                jobId: job.id,
                 customerName: job.customer_name || 'Generic Customer',
                 quantity: 1,
                 scheduledDate: jobDate,
@@ -798,7 +816,7 @@ export const PurchaseOrders: React.FC = () => {
                 if (match) {
                     const qty = poItem.quantity || 0;
                     match.totalOrdered += qty;
-                    
+
                     if (po.status === 'draft') {
                         match.inDraftCount += qty;
                     } else if (po.status === 'sent' || po.status === 'partially_received') {
@@ -909,7 +927,7 @@ export const PurchaseOrders: React.FC = () => {
             po.items?.forEach(poItem => {
                 const itemKey = poItem.materialId;
                 if (!itemKey) return;
-                
+
                 // Find matching stock backlog item
                 const match = backlogList.find(b => b.materialId === itemKey);
                 if (match) {
@@ -935,9 +953,30 @@ export const PurchaseOrders: React.FC = () => {
         return remaining > 0;
     }).length;
 
+    const focusedJobRecord = React.useMemo(
+        () => (focusJobId ? jobs.find(j => j.id === focusJobId) : undefined),
+        [focusJobId, jobs]
+    );
+    const focusedQuoteRecord = React.useMemo(
+        () => (focusQuoteId
+            ? quotes.find(q => q.id === focusQuoteId)
+            : (focusJobId ? quotes.find(q => q.job_id === focusJobId || q.jobId === focusJobId) : undefined)),
+        [focusQuoteId, focusJobId, quotes]
+    );
+    const resolvedFocusQuoteId = focusQuoteId || focusedQuoteRecord?.id || null;
+    const isFocusedOrder = Boolean(focusJobId || resolvedFocusQuoteId);
+
     // Filter materials & equipment backlog
     const filteredBacklog = React.useMemo(() => {
         return backlogItems.filter(item => {
+            if (isFocusedOrder) {
+                const matchesFocus = item.associatedDemands.some(d =>
+                    (resolvedFocusQuoteId && d.id === resolvedFocusQuoteId) ||
+                    (focusJobId && (d.id === focusJobId || d.jobId === focusJobId))
+                );
+                if (!matchesFocus) return false;
+            }
+
             // Category / Type filtering
             if (backlogTypeFilter === 'materials' && (item.isTool || item.itemType === 'equipment')) return false;
             if (backlogTypeFilter === 'equipment' && !item.isTool && item.itemType !== 'equipment') return false;
@@ -956,7 +995,7 @@ export const PurchaseOrders: React.FC = () => {
             }
             return true;
         });
-    }, [backlogItems, materialStatusFilter, materialSearch, backlogTypeFilter]);
+    }, [backlogItems, materialStatusFilter, materialSearch, backlogTypeFilter, isFocusedOrder, focusJobId, resolvedFocusQuoteId]);
 
     // Filter stock backlog
     const filteredStockBacklog = React.useMemo(() => {
@@ -978,11 +1017,11 @@ export const PurchaseOrders: React.FC = () => {
 
     // Handle Quick PO creation or Merging
     const handleQuickOrder = async (
-        vendor: Vendor, 
-        materialName: string, 
-        materialId: string, 
-        sku: string, 
-        quantity: number, 
+        vendor: Vendor,
+        materialName: string,
+        materialId: string,
+        sku: string,
+        quantity: number,
         unitCost: number
     ) => {
         if (!user || !user.org_id || quantity <= 0) return;
@@ -997,8 +1036,8 @@ export const PurchaseOrders: React.FC = () => {
             if (existingDraft) {
                 // Merge items into existing draft PO
                 const updatedItems = [...(existingDraft.items || [])];
-                const existingItemIndex = updatedItems.findIndex(i => 
-                    (materialId && i.materialId === materialId) || 
+                const existingItemIndex = updatedItems.findIndex(i =>
+                    (materialId && i.materialId === materialId) ||
                     i.name.toLowerCase().trim() === materialName.toLowerCase().trim()
                 );
 
@@ -1086,11 +1125,11 @@ export const PurchaseOrders: React.FC = () => {
 
     // Place Direct Order instantly (Marks status as 'sent' immediately)
     const handlePlaceDirectOrder = async (
-        vendor: Vendor, 
-        materialName: string, 
-        materialId: string, 
-        sku: string, 
-        quantity: number, 
+        vendor: Vendor,
+        materialName: string,
+        materialId: string,
+        sku: string,
+        quantity: number,
         unitCost: number
     ) => {
         if (!user || !user.org_id || quantity <= 0) return;
@@ -1193,7 +1232,7 @@ export const PurchaseOrders: React.FC = () => {
 
         for (const item of deficitItems) {
             const remaining = Math.max(0, item.totalNeeded - item.totalOrdered);
-            
+
             let vendorsList: VendorAssignment[] = [];
             let baseUnitCost = item.baseCost || 10;
             let preferredVendorId = item.preferredVendorId;
@@ -1208,7 +1247,7 @@ export const PurchaseOrders: React.FC = () => {
                     preferredReason = matchedTool.preferredVendorReason || '';
                 }
             } else {
-                const matchedMaterial = materials.find(m => 
+                const matchedMaterial = materials.find(m =>
                     (item.materialId && m.id === item.materialId) ||
                     m.name.toLowerCase().trim() === item.name.toLowerCase().trim()
                 );
@@ -1234,19 +1273,19 @@ export const PurchaseOrders: React.FC = () => {
                 let chosenAssignment: VendorAssignment | null = null;
 
                 if (aiSourcingCriteria === 'lowest_cost') {
-                    chosenAssignment = validAssignments.reduce((prev, curr) => 
+                    chosenAssignment = validAssignments.reduce((prev, curr) =>
                         (curr.unitCost ?? baseUnitCost) < (prev.unitCost ?? baseUnitCost) ? curr : prev
-                    , validAssignments[0]);
+                        , validAssignments[0]);
                     routingMethod = 'Lowest Cost';
                 } else if (aiSourcingCriteria === 'fastest_shipping') {
-                    chosenAssignment = validAssignments.reduce((prev, curr) => 
+                    chosenAssignment = validAssignments.reduce((prev, curr) =>
                         (curr.estimatedDeliveryDays ?? 3) < (prev.estimatedDeliveryDays ?? 3) ? curr : prev
-                    , validAssignments[0]);
+                        , validAssignments[0]);
                     routingMethod = 'Fastest Shipping';
                 } else if (aiSourcingCriteria === 'highest_quality') {
-                    chosenAssignment = validAssignments.find(v => v.priorityLogic === 'longest_lasting') || 
-                                       validAssignments.find(v => v.priorityLogic === 'preferred') ||
-                                       validAssignments[0];
+                    chosenAssignment = validAssignments.find(v => v.priorityLogic === 'longest_lasting') ||
+                        validAssignments.find(v => v.priorityLogic === 'preferred') ||
+                        validAssignments[0];
                     routingMethod = 'Highest Durability/Quality';
                 } else if (aiSourcingCriteria === 'preferred_vendor') {
                     chosenAssignment = preferredVendorId ? validAssignments.find(v => v.vendorId === preferredVendorId) : null;
@@ -1260,7 +1299,7 @@ export const PurchaseOrders: React.FC = () => {
                         const matchedTool = tools.find(t => t.id === item.materialId);
                         optimal = matchedTool ? determineOptimalVendor(matchedTool as any, vendors) : null;
                     } else {
-                        const matchedMaterial = materials.find(m => 
+                        const matchedMaterial = materials.find(m =>
                             (item.materialId && m.id === item.materialId) ||
                             m.name.toLowerCase().trim() === item.name.toLowerCase().trim()
                         );
@@ -1284,7 +1323,7 @@ export const PurchaseOrders: React.FC = () => {
             if (!chosenVendor) {
                 const nameLower = item.name.toLowerCase();
                 const isIndustrial = nameLower.includes('valve') || nameLower.includes('pipe') || nameLower.includes('faucet') || nameLower.includes('shower') || nameLower.includes('tape') || nameLower.includes('sealant');
-                
+
                 if (isIndustrial) {
                     chosenVendor = {
                         id: 'grainger_mock_id',
@@ -1426,10 +1465,10 @@ export const PurchaseOrders: React.FC = () => {
     const handleCompleteWebOrder = async (markAsSent: boolean) => {
         if (!user || !user.org_id || !webOrderOption) return;
         setIsCreatingPO(true);
-        
+
         try {
             const { vendor, materialName, materialId, sku, quantity, unitCost } = webOrderOption;
-            
+
             // Generate purchase order exactly like handleQuickOrder
             const subtotal = unitCost * quantity;
             const orgTaxRate = 0;
@@ -1459,16 +1498,16 @@ export const PurchaseOrders: React.FC = () => {
             };
 
             const docRef = await addDoc(collection(db, 'purchaseOrders'), poData);
-            
+
             setToast({
                 show: true,
-                message: markAsSent 
-                    ? `Order completed & marked as SENT to ${vendor.name}!` 
+                message: markAsSent
+                    ? `Order completed & marked as SENT to ${vendor.name}!`
                     : `Created new Draft Order for ${vendor.name}!`,
                 type: 'success',
                 poId: docRef.id
             });
-            
+
             setWebOrderHelperOpen(false);
             setWebOrderOption(null);
         } catch (err: any) {
@@ -1493,8 +1532,17 @@ export const PurchaseOrders: React.FC = () => {
     };
 
     const activeStatuses = ['draft', 'sent', 'partially_received'];
-    
+
     let filteredOrders = orders.filter(po => {
+        if (isFocusedOrder) {
+            const matchesJob = focusJobId && (
+                po.jobId === focusJobId ||
+                (po as any).jobIds?.includes(focusJobId) ||
+                po.items?.some(i => i.jobId === focusJobId)
+            );
+            const matchesQuote = resolvedFocusQuoteId && (po as any).quoteId === resolvedFocusQuoteId;
+            if (!matchesJob && !matchesQuote) return false;
+        }
         const isActive = activeStatuses.includes(po.status);
         return activeTab === 'active' ? isActive : po.status === 'received' || po.status === 'canceled';
     });
@@ -1506,7 +1554,7 @@ export const PurchaseOrders: React.FC = () => {
             const vendorName = po.vendorName || '';
             const amountStr = po.total?.toFixed(2) || '0.00';
             const statusStr = po.status || '';
-            
+
             return dateStr.toLowerCase().includes(lower) ||
                 vendorName.toLowerCase().includes(lower) ||
                 amountStr.includes(lower) ||
@@ -1542,8 +1590,8 @@ export const PurchaseOrders: React.FC = () => {
 
     const SortIcon = ({ field }: { field: 'date' | 'vendor' | 'amount' | 'status' }) => {
         if (sortField !== field) return <span className="opacity-0 group-hover:opacity-50"><ChevronDown className="w-4 h-4 inline-block ml-1" /></span>;
-        return sortDirection === 'asc' 
-            ? <ChevronUp className="w-4 h-4 inline-block ml-1 text-indigo-600" /> 
+        return sortDirection === 'asc'
+            ? <ChevronUp className="w-4 h-4 inline-block ml-1 text-indigo-600" />
             : <ChevronDown className="w-4 h-4 inline-block ml-1 text-indigo-600" />;
     };
 
@@ -1578,7 +1626,7 @@ export const PurchaseOrders: React.FC = () => {
                 preferredVendorId = matchedTool.preferredVendorId;
             }
         } else {
-            const matchedMaterial = materials.find(m => 
+            const matchedMaterial = materials.find(m =>
                 (selectedBacklogItem.materialId && m.id === selectedBacklogItem.materialId) ||
                 m.name.toLowerCase().trim() === selectedBacklogItem.name.toLowerCase().trim()
             );
@@ -1597,7 +1645,7 @@ export const PurchaseOrders: React.FC = () => {
                 const matchedTool = tools.find(t => t.id === selectedBacklogItem.materialId);
                 optimal = matchedTool ? determineOptimalVendor(matchedTool as any, vendors) : null;
             } else {
-                const matchedMaterial = materials.find(m => 
+                const matchedMaterial = materials.find(m =>
                     (selectedBacklogItem.materialId && m.id === selectedBacklogItem.materialId) ||
                     m.name.toLowerCase().trim() === selectedBacklogItem.name.toLowerCase().trim()
                 );
@@ -1637,7 +1685,7 @@ export const PurchaseOrders: React.FC = () => {
 
         // 2. Inject high-quality Mock Backup Sourcing (Amazon Business Prime & Grainger Pro) to provide online price shopping!
         const baseCost = selectedBacklogItem.baseCost || 10;
-        
+
         // Amazon Business Prime
         const amazonVendor: Vendor = {
             id: 'amazon_mock_id',
@@ -1783,6 +1831,70 @@ export const PurchaseOrders: React.FC = () => {
                 }
             />
 
+            {/* Focused Order Context Banner */}
+            {isFocusedOrder && (
+                <div className="mb-5 bg-gradient-to-r from-amber-50 via-indigo-50/70 to-white border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                    <div className="flex items-start gap-3">
+                        <div className="p-2 bg-amber-600 text-white rounded-lg shrink-0">
+                            <Package className="w-4 h-4" />
+                        </div>
+                        <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                                    Focused Order Parts &amp; POs
+                                </span>
+                                <span className="text-xs font-bold text-slate-900">
+                                    {focusedJobRecord?.customer?.name || focusedQuoteRecord?.customer?.name || 'Customer Order'}
+                                </span>
+                                {focusedQuoteRecord?.quoteNumber && (
+                                    <span className="text-[11px] font-mono font-bold bg-white px-2 py-0.5 rounded border border-amber-200 text-slate-700">
+                                        {focusedQuoteRecord.quoteNumber}
+                                    </span>
+                                )}
+                                {focusJobId && (
+                                    <span className="text-[11px] font-mono bg-white px-2 py-0.5 rounded border border-slate-200 text-slate-600">
+                                        Job #{focusJobId.substring(0, 8)}
+                                    </span>
+                                )}
+                            </div>
+                            <p className="text-xs text-slate-600 mt-1">
+                                Showing {filteredBacklog.length} required part line{filteredBacklog.length === 1 ? '' : 's'} and {filteredOrders.length} {activeTab === 'materials' ? '' : `${activeTab} `}PO{filteredOrders.length === 1 ? '' : 's'} for this order.
+                            </p>
+                        </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                        {canPurchaseMaterials && (focusJobId || focusedJobRecord?.id) && (
+                            <button
+                                type="button"
+                                onClick={() => openPOBuilderForJob(
+                                    focusJobId || focusedJobRecord!.id,
+                                    focusedJobRecord?.customer?.name || focusedQuoteRecord?.customer?.name
+                                )}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                Create PO for This Order
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => {
+                                const next = new URLSearchParams(searchParams);
+                                next.delete('jobId');
+                                next.delete('quoteId');
+                                next.delete('tab');
+                                setSearchParams(next, { replace: true });
+                                setSelectedBacklogId(null);
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                        >
+                            <X className="w-3.5 h-3.5" />
+                            Show All Orders
+                        </button>
+                    </div>
+                </div>
+            )}
+
             {/* Top Stat Summary Grid for Materials Sourcing */}
             {activeTab === 'materials' && (
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
@@ -1889,13 +2001,12 @@ export const PurchaseOrders: React.FC = () => {
                                                     const isLate = !isDelivered && arrDate < now;
                                                     return (
                                                         <div className="flex flex-col gap-0.5">
-                                                            <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold text-[11px] w-fit ${
-                                                                isDelivered 
-                                                                    ? 'bg-emerald-100 text-emerald-800' 
-                                                                    : isLate 
-                                                                        ? 'bg-rose-100 text-rose-800' 
+                                                            <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold text-[11px] w-fit ${isDelivered
+                                                                    ? 'bg-emerald-100 text-emerald-800'
+                                                                    : isLate
+                                                                        ? 'bg-rose-100 text-rose-800'
                                                                         : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                                                            }`}>
+                                                                }`}>
                                                                 <Truck className="w-3 h-3" />
                                                                 {isDelivered ? 'Delivered' : arrDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
                                                             </span>
@@ -1923,13 +2034,12 @@ export const PurchaseOrders: React.FC = () => {
                                             ${(po.total || 0).toFixed(2)}
                                         </td>
                                         <td className="px-6 py-4 whitespace-nowrap">
-                                            <span className={`px-2.5 py-1 text-xs font-bold rounded-full ${
-                                                po.status === 'draft' ? 'bg-yellow-50 text-yellow-800 border border-yellow-200' :
-                                                po.status === 'sent' ? 'bg-blue-50 text-blue-800 border border-blue-200' :
-                                                po.status === 'received' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' :
-                                                po.status === 'canceled' ? 'bg-rose-50 text-rose-800 border border-rose-200' :
-                                                'bg-slate-50 text-slate-800'
-                                            }`}>
+                                            <span className={`px-2.5 py-1 text-xs font-bold rounded-full ${po.status === 'draft' ? 'bg-yellow-50 text-yellow-800 border border-yellow-200' :
+                                                    po.status === 'sent' ? 'bg-blue-50 text-blue-800 border border-blue-200' :
+                                                        po.status === 'received' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' :
+                                                            po.status === 'canceled' ? 'bg-rose-50 text-rose-800 border border-rose-200' :
+                                                                'bg-slate-50 text-slate-800'
+                                                }`}>
                                                 {po.status.replace('_', ' ').toUpperCase()}
                                             </span>
                                         </td>
@@ -1960,7 +2070,7 @@ export const PurchaseOrders: React.FC = () => {
                                 ))}
                             </tbody>
                         </table>
-                        
+
                         {sortedOrders.length === 0 && (
                             <div className="py-16 flex flex-col items-center justify-center text-slate-500 bg-slate-50/50 border-t border-slate-100">
                                 <ShoppingCart className="w-14 h-14 text-slate-200 mb-4" />
@@ -1989,11 +2099,10 @@ export const PurchaseOrders: React.FC = () => {
                                         <button
                                             key={tab}
                                             onClick={() => setMaterialStatusFilter(tab)}
-                                            className={`px-2.5 py-1 rounded-md text-[11px] font-black tracking-wide transition-all ${
-                                                materialStatusFilter === tab 
+                                            className={`px-2.5 py-1 rounded-md text-[11px] font-black tracking-wide transition-all ${materialStatusFilter === tab
                                                     ? 'bg-indigo-600 text-white shadow-sm'
                                                     : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-                                            }`}
+                                                }`}
                                         >
                                             {tab.replace('_', ' ').toUpperCase()}
                                         </button>
@@ -2015,11 +2124,10 @@ export const PurchaseOrders: React.FC = () => {
                                                 key={t.id}
                                                 type="button"
                                                 onClick={() => setBacklogTypeFilter(t.id as any)}
-                                                className={`px-2 py-0.5 text-[11px] font-bold rounded transition cursor-pointer ${
-                                                    backlogTypeFilter === t.id
+                                                className={`px-2 py-0.5 text-[11px] font-bold rounded transition cursor-pointer ${backlogTypeFilter === t.id
                                                         ? 'bg-indigo-600 text-white shadow-xs'
                                                         : 'text-slate-600 hover:bg-slate-50'
-                                                }`}
+                                                    }`}
                                             >
                                                 {t.label}
                                             </button>
@@ -2054,16 +2162,15 @@ export const PurchaseOrders: React.FC = () => {
                                 {filteredBacklog.map(item => {
                                     const remaining = Math.max(0, item.totalNeeded - item.totalOrdered);
                                     const isSelected = selectedBacklogId === item.id;
-                                    
+
                                     return (
                                         <div
                                             key={item.id}
                                             onClick={() => setSelectedBacklogId(item.id)}
-                                            className={`p-4 transition-all cursor-pointer flex items-center justify-between gap-4 border-l-4 ${
-                                                isSelected 
-                                                    ? 'bg-indigo-50/50 border-indigo-600' 
+                                            className={`p-4 transition-all cursor-pointer flex items-center justify-between gap-4 border-l-4 ${isSelected
+                                                    ? 'bg-indigo-50/50 border-indigo-600'
                                                     : 'hover:bg-slate-50/70 border-transparent'
-                                            }`}
+                                                }`}
                                         >
                                             <div className="flex-1 min-w-0">
                                                 <div className="flex items-center gap-2 flex-wrap">
@@ -2093,11 +2200,10 @@ export const PurchaseOrders: React.FC = () => {
                                                         </span>
                                                     )}
                                                     {item.earliestJobDate && (
-                                                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
-                                                            (item.earliestJobDate.getTime() - Date.now()) < 3 * 24 * 60 * 60 * 1000 
+                                                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${(item.earliestJobDate.getTime() - Date.now()) < 3 * 24 * 60 * 60 * 1000
                                                                 ? 'bg-rose-50 text-rose-600 animate-pulse'
                                                                 : 'bg-indigo-50 text-indigo-600'
-                                                        }`}>
+                                                            }`}>
                                                             <Calendar className="w-3 h-3" />
                                                             Job: {item.earliestJobDate.toLocaleDateString()}
                                                         </span>
@@ -2132,11 +2238,10 @@ export const PurchaseOrders: React.FC = () => {
                                             </div>
 
                                             <div className="flex items-center gap-2.5">
-                                                <span className={`px-2 py-0.5 text-[10px] font-black rounded-full uppercase tracking-wider ${
-                                                    remaining === 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
-                                                    item.totalOrdered > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' :
-                                                    'bg-rose-50 text-rose-700 border border-rose-200'
-                                                }`}>
+                                                <span className={`px-2 py-0.5 text-[10px] font-black rounded-full uppercase tracking-wider ${remaining === 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
+                                                        item.totalOrdered > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' :
+                                                            'bg-rose-50 text-rose-700 border border-rose-200'
+                                                    }`}>
                                                     {remaining === 0 ? 'Planned' : item.totalOrdered > 0 ? 'Partial' : 'Unfulfilled'}
                                                 </span>
                                                 <ChevronRight className={`w-5 h-5 text-slate-400 transition-transform ${isSelected ? 'transform translate-x-1 text-indigo-600' : ''}`} />
@@ -2156,94 +2261,94 @@ export const PurchaseOrders: React.FC = () => {
                         </div>
 
                         {/* 2. Required Parts and Materials for Stock */}
-                        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-                            <div className="p-4 border-b border-slate-150 bg-slate-50 flex flex-wrap gap-2 items-center justify-between">
-                                <div className="flex items-center gap-1.5">
-                                    <Layers className="w-4.5 h-4.5 text-indigo-600" />
-                                    <h3 className="font-extrabold text-slate-900 text-sm">Required Parts and Materials for Stock</h3>
+                        {!isFocusedOrder && (
+                            <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+                                <div className="p-4 border-b border-slate-150 bg-slate-50 flex flex-wrap gap-2 items-center justify-between">
+                                    <div className="flex items-center gap-1.5">
+                                        <Layers className="w-4.5 h-4.5 text-indigo-600" />
+                                        <h3 className="font-extrabold text-slate-900 text-sm">Required Parts and Materials for Stock</h3>
+                                    </div>
+                                </div>
+
+                                <div className="divide-y divide-slate-100 max-h-[38vh] overflow-y-auto">
+                                    {filteredStockBacklog.map(item => {
+                                        const remaining = Math.max(0, item.totalNeeded - item.totalOrdered);
+                                        const isSelected = selectedBacklogId === item.id;
+
+                                        return (
+                                            <div
+                                                key={item.id}
+                                                onClick={() => setSelectedBacklogId(item.id)}
+                                                className={`p-4 transition-all cursor-pointer flex items-center justify-between gap-4 border-l-4 ${isSelected
+                                                        ? 'bg-indigo-50/50 border-indigo-600'
+                                                        : 'hover:bg-slate-50/70 border-transparent'
+                                                    }`}
+                                            >
+                                                <div className="flex-1 min-w-0">
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <h4 className="font-bold text-slate-900 text-sm truncate">{item.name}</h4>
+                                                        {item.sku !== 'N/A' && (
+                                                            <span className="bg-slate-100 text-slate-650 text-[10px] px-2 py-0.5 rounded font-mono font-bold border border-slate-200">
+                                                                SKU: {item.sku}
+                                                            </span>
+                                                        )}
+                                                        {item.isTool && (
+                                                            <span className="bg-purple-100 text-purple-750 text-[9px] px-2 py-0.5 rounded-full font-black uppercase tracking-wider border border-purple-200">
+                                                                🛠️ Tool Fleet
+                                                            </span>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="flex items-center gap-4 mt-2 text-xs text-slate-500 font-medium">
+                                                        <span className="flex items-center gap-1">
+                                                            <span className="text-slate-800 font-black">{item.totalNeeded}</span> {item.unit} deficit
+                                                        </span>
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+                                                        <span className="flex items-center gap-1">
+                                                            <span className="text-indigo-600 font-black">{item.totalOrdered}</span> ordered
+                                                        </span>
+                                                        {remaining > 0 ? (
+                                                            <>
+                                                                <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+                                                                <span className="text-rose-500 font-bold flex items-center gap-0.5">
+                                                                    <AlertCircle className="w-3.5 h-3.5" />
+                                                                    {remaining} needed
+                                                                </span>
+                                                            </>
+                                                        ) : (
+                                                            <>
+                                                                <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+                                                                <span className="text-emerald-500 font-bold flex items-center gap-0.5">
+                                                                    <Check className="w-3.5 h-3.5" /> Fully Sourced
+                                                                </span>
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex items-center gap-2.5">
+                                                    <span className={`px-2 py-0.5 text-[10px] font-black rounded-full uppercase tracking-wider ${remaining === 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
+                                                            item.totalOrdered > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' :
+                                                                'bg-rose-50 text-rose-700 border border-rose-200'
+                                                        }`}>
+                                                        {remaining === 0 ? 'Planned' : item.totalOrdered > 0 ? 'Partial' : 'Unfulfilled'}
+                                                    </span>
+                                                    <ChevronRight className={`w-5 h-5 text-slate-400 transition-transform ${isSelected ? 'transform translate-x-1 text-indigo-650' : ''}`} />
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+
+                                    {filteredStockBacklog.length === 0 && (
+                                        <div className="py-10 text-center text-slate-400 bg-slate-50/20">
+                                            <Package className="w-10 h-10 mx-auto text-slate-200 mb-2" />
+                                            <p className="text-sm font-bold text-slate-800">No stock deficit inventory</p>
+                                            <p className="text-xs text-slate-500 mt-1">All warehouse tools and materials have healthy stock levels!</p>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
-
-                            <div className="divide-y divide-slate-100 max-h-[38vh] overflow-y-auto">
-                                {filteredStockBacklog.map(item => {
-                                    const remaining = Math.max(0, item.totalNeeded - item.totalOrdered);
-                                    const isSelected = selectedBacklogId === item.id;
-                                    
-                                    return (
-                                        <div
-                                            key={item.id}
-                                            onClick={() => setSelectedBacklogId(item.id)}
-                                            className={`p-4 transition-all cursor-pointer flex items-center justify-between gap-4 border-l-4 ${
-                                                isSelected 
-                                                    ? 'bg-indigo-50/50 border-indigo-600' 
-                                                    : 'hover:bg-slate-50/70 border-transparent'
-                                            }`}
-                                        >
-                                            <div className="flex-1 min-w-0">
-                                                <div className="flex items-center gap-2 flex-wrap">
-                                                    <h4 className="font-bold text-slate-900 text-sm truncate">{item.name}</h4>
-                                                    {item.sku !== 'N/A' && (
-                                                        <span className="bg-slate-100 text-slate-650 text-[10px] px-2 py-0.5 rounded font-mono font-bold border border-slate-200">
-                                                            SKU: {item.sku}
-                                                        </span>
-                                                    )}
-                                                    {item.isTool && (
-                                                        <span className="bg-purple-100 text-purple-750 text-[9px] px-2 py-0.5 rounded-full font-black uppercase tracking-wider border border-purple-200">
-                                                            🛠️ Tool Fleet
-                                                        </span>
-                                                    )}
-                                                </div>
-
-                                                <div className="flex items-center gap-4 mt-2 text-xs text-slate-500 font-medium">
-                                                    <span className="flex items-center gap-1">
-                                                        <span className="text-slate-800 font-black">{item.totalNeeded}</span> {item.unit} deficit
-                                                    </span>
-                                                    <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
-                                                    <span className="flex items-center gap-1">
-                                                        <span className="text-indigo-600 font-black">{item.totalOrdered}</span> ordered
-                                                    </span>
-                                                    {remaining > 0 ? (
-                                                        <>
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
-                                                            <span className="text-rose-500 font-bold flex items-center gap-0.5">
-                                                                <AlertCircle className="w-3.5 h-3.5" />
-                                                                {remaining} needed
-                                                            </span>
-                                                        </>
-                                                    ) : (
-                                                        <>
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
-                                                            <span className="text-emerald-500 font-bold flex items-center gap-0.5">
-                                                                <Check className="w-3.5 h-3.5" /> Fully Sourced
-                                                            </span>
-                                                        </>
-                                                    )}
-                                                </div>
-                                            </div>
-
-                                            <div className="flex items-center gap-2.5">
-                                                <span className={`px-2 py-0.5 text-[10px] font-black rounded-full uppercase tracking-wider ${
-                                                    remaining === 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
-                                                    item.totalOrdered > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' :
-                                                    'bg-rose-50 text-rose-700 border border-rose-200'
-                                                }`}>
-                                                    {remaining === 0 ? 'Planned' : item.totalOrdered > 0 ? 'Partial' : 'Unfulfilled'}
-                                                </span>
-                                                <ChevronRight className={`w-5 h-5 text-slate-400 transition-transform ${isSelected ? 'transform translate-x-1 text-indigo-650' : ''}`} />
-                                            </div>
-                                        </div>
-                                    );
-                                })}
-
-                                {filteredStockBacklog.length === 0 && (
-                                    <div className="py-10 text-center text-slate-400 bg-slate-50/20">
-                                        <Package className="w-10 h-10 mx-auto text-slate-200 mb-2" />
-                                        <p className="text-sm font-bold text-slate-800">No stock deficit inventory</p>
-                                        <p className="text-xs text-slate-500 mt-1">All warehouse tools and materials have healthy stock levels!</p>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
+                        )}
                     </div>
 
                     {/* Right Column: Comparative Sourcing Details Panel */}
@@ -2287,7 +2392,7 @@ export const PurchaseOrders: React.FC = () => {
                                             <span className="text-[9px] text-slate-400 font-bold block uppercase tracking-wider">Total Deficit</span>
                                             <span className="text-lg font-black text-indigo-650 block mt-1">
                                                 {filteredBacklog.filter(item => Math.max(0, item.totalNeeded - item.totalOrdered) > 0).reduce((sum, item) => sum + Math.max(0, item.totalNeeded - item.totalOrdered), 0) +
-                                                 filteredStockBacklog.filter(item => Math.max(0, item.totalNeeded - item.totalOrdered) > 0).reduce((sum, item) => sum + Math.max(0, item.totalNeeded - item.totalOrdered), 0)} parts
+                                                    filteredStockBacklog.filter(item => Math.max(0, item.totalNeeded - item.totalOrdered) > 0).reduce((sum, item) => sum + Math.max(0, item.totalNeeded - item.totalOrdered), 0)} parts
                                             </span>
                                         </div>
                                     </div>
@@ -2314,11 +2419,10 @@ export const PurchaseOrders: React.FC = () => {
                                                         <button
                                                             key={criteria.id}
                                                             onClick={() => setAiSourcingCriteria(criteria.id as any)}
-                                                            className={`p-2.5 rounded-xl border text-left transition-all hover:scale-[1.01] active:scale-[0.99] cursor-pointer ${
-                                                                aiSourcingCriteria === criteria.id
+                                                            className={`p-2.5 rounded-xl border text-left transition-all hover:scale-[1.01] active:scale-[0.99] cursor-pointer ${aiSourcingCriteria === criteria.id
                                                                     ? 'bg-white border-indigo-500 ring-2 ring-indigo-500/20 text-indigo-900 font-extrabold shadow-sm'
                                                                     : 'bg-white/60 border-slate-200 text-slate-650 hover:bg-white'
-                                                            }`}
+                                                                }`}
                                                         >
                                                             <span className="block text-xs">{criteria.label}</span>
                                                             <span className="block text-[10px] text-slate-400 font-medium mt-0.5">{criteria.desc}</span>
@@ -2352,20 +2456,19 @@ export const PurchaseOrders: React.FC = () => {
                                                     {aiSourcingState}...
                                                 </span>
                                             </div>
-                                            
+
                                             <div className="bg-slate-950 font-mono text-[11px] text-slate-300 p-4 rounded-xl border border-slate-800 shadow-inner h-64 overflow-y-auto space-y-1.5 select-text">
                                                 {aiSourcingLogs.map((log, idx) => (
-                                                    <div 
-                                                        key={idx} 
-                                                        className={`leading-relaxed ${
-                                                            log.includes('✓') || log.includes('[SUCCESS]') || log.startsWith('  •')
-                                                                ? 'text-emerald-400 font-bold' 
-                                                                : log.includes('❌') || log.includes('[ERROR]') 
-                                                                    ? 'text-rose-400 font-black' 
+                                                    <div
+                                                        key={idx}
+                                                        className={`leading-relaxed ${log.includes('✓') || log.includes('[SUCCESS]') || log.startsWith('  •')
+                                                                ? 'text-emerald-400 font-bold'
+                                                                : log.includes('❌') || log.includes('[ERROR]')
+                                                                    ? 'text-rose-400 font-black'
                                                                     : log.startsWith('⚡')
                                                                         ? 'text-indigo-400 font-black'
                                                                         : 'text-slate-400 font-medium'
-                                                        }`}
+                                                            }`}
                                                     >
                                                         {log}
                                                     </div>
@@ -2386,8 +2489,8 @@ export const PurchaseOrders: React.FC = () => {
                                                     </h5>
                                                     <div className="space-y-2">
                                                         {createdPoIds.map((po) => (
-                                                            <div 
-                                                                key={po.id} 
+                                                            <div
+                                                                key={po.id}
                                                                 className="flex justify-between items-center bg-white border border-emerald-100 p-2.5 rounded-lg text-xs"
                                                             >
                                                                 <div>
@@ -2463,7 +2566,7 @@ export const PurchaseOrders: React.FC = () => {
                                                 )}
                                             </p>
                                         </div>
-                                        <button 
+                                        <button
                                             onClick={() => setSelectedBacklogId(null)}
                                             className="p-1 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors"
                                         >
@@ -2515,21 +2618,19 @@ export const PurchaseOrders: React.FC = () => {
                                             <div className="flex-1 flex gap-2">
                                                 <button
                                                     onClick={() => setPoOption('merge')}
-                                                    className={`flex-1 py-2 text-center text-xs font-bold rounded-lg border transition-all ${
-                                                        poOption === 'merge'
+                                                    className={`flex-1 py-2 text-center text-xs font-bold rounded-lg border transition-all ${poOption === 'merge'
                                                             ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
                                                             : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                                                    }`}
+                                                        }`}
                                                 >
                                                     Add to Order
                                                 </button>
                                                 <button
                                                     onClick={() => setPoOption('new')}
-                                                    className={`flex-1 py-2 text-center text-xs font-bold rounded-lg border transition-all ${
-                                                        poOption === 'new'
+                                                    className={`flex-1 py-2 text-center text-xs font-bold rounded-lg border transition-all ${poOption === 'new'
                                                             ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
                                                             : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                                                    }`}
+                                                        }`}
                                                 >
                                                     New Order
                                                 </button>
@@ -2546,9 +2647,8 @@ export const PurchaseOrders: React.FC = () => {
                                             <div key={i} className="p-3 border border-slate-200 bg-white rounded-xl shadow-xs text-xs">
                                                 <div className="flex justify-between items-center">
                                                     <span className="font-bold text-slate-900">{demand.label}</span>
-                                                    <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
-                                                        demand.type === 'quote' ? 'bg-indigo-50 text-indigo-700' : 'bg-emerald-50 text-emerald-700'
-                                                    }`}>
+                                                    <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${demand.type === 'quote' ? 'bg-indigo-50 text-indigo-700' : 'bg-emerald-50 text-emerald-700'
+                                                        }`}>
                                                         {demand.type}
                                                     </span>
                                                 </div>
@@ -2556,7 +2656,7 @@ export const PurchaseOrders: React.FC = () => {
                                                 {demand.scheduledDate ? (
                                                     <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-semibold">
                                                         <Calendar className="w-3.5 h-3.5 text-indigo-400" />
-                                                        Job starts: {new Date(demand.scheduledDate).toLocaleString()} 
+                                                        Job starts: {new Date(demand.scheduledDate).toLocaleString()}
                                                         <span className="text-indigo-600 ml-1">
                                                             ({Math.ceil((new Date(demand.scheduledDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24))} days left)
                                                         </span>
@@ -2575,7 +2675,7 @@ export const PurchaseOrders: React.FC = () => {
                                 {/* Vendor Comparison and timing validation list */}
                                 <div>
                                     <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Compare Sourcing Offers & Delivery Validators</h4>
-                                    
+
                                     {sourcingOptions.some(o => o.type === 'setup') && (
                                         <div className="mb-4 p-3 bg-indigo-50/50 text-indigo-850 rounded-xl text-xs font-semibold border border-indigo-150 flex items-start gap-2 shadow-xs">
                                             <Info className="w-4 h-4 text-indigo-500 flex-shrink-0 mt-0.5" />
@@ -2589,7 +2689,7 @@ export const PurchaseOrders: React.FC = () => {
                                     <div className="space-y-4">
                                         {sourcingOptions.map((opt, i) => {
                                             const qtyToBuy = (orderQuantities[selectedBacklogItem.id] ?? Math.max(0, selectedBacklogItem.totalNeeded - selectedBacklogItem.totalOrdered)) || 1;
-                                            
+
                                             // Delivery Validator logic
                                             const days = opt.shippingDays;
                                             const deliveryDate = new Date();
@@ -2600,7 +2700,7 @@ export const PurchaseOrders: React.FC = () => {
 
                                             if (selectedBacklogItem.earliestJobDate) {
                                                 const earliestDate = new Date(selectedBacklogItem.earliestJobDate);
-                                                
+
                                                 if (deliveryDate > earliestDate) {
                                                     isLate = true;
                                                     const delay = Math.ceil((deliveryDate.getTime() - earliestDate.getTime()) / (1000 * 60 * 60 * 24));
@@ -2641,13 +2741,12 @@ export const PurchaseOrders: React.FC = () => {
                                             const total = subtotal + tax;
 
                                             return (
-                                                <div 
-                                                    key={i} 
-                                                    className={`p-4 border rounded-xl shadow-xs transition-all relative ${
-                                                        opt.isPreferred 
-                                                            ? 'border-amber-400 bg-amber-50/10' 
+                                                <div
+                                                    key={i}
+                                                    className={`p-4 border rounded-xl shadow-xs transition-all relative ${opt.isPreferred
+                                                            ? 'border-amber-400 bg-amber-50/10'
                                                             : 'border-slate-200 bg-white hover:border-slate-350'
-                                                    }`}
+                                                        }`}
                                                 >
                                                     {opt.isPreferred && (
                                                         <span className="absolute -top-2.5 left-4 bg-amber-500 text-white font-black text-[9px] px-2 py-0.5 rounded-full flex items-center gap-1 shadow-sm uppercase tracking-wide">
@@ -2759,11 +2858,10 @@ export const PurchaseOrders: React.FC = () => {
                                                                     opt.cost
                                                                 )}
                                                                 disabled={isCreatingPO}
-                                                                className={`px-3.5 py-2 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 shadow-sm text-white ${
-                                                                    isCreatingPO 
+                                                                className={`px-3.5 py-2 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 shadow-sm text-white ${isCreatingPO
                                                                         ? 'bg-slate-400 cursor-not-allowed'
                                                                         : 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-250'
-                                                                }`}
+                                                                    }`}
                                                             >
                                                                 {isCreatingPO ? (
                                                                     <>
@@ -2787,13 +2885,12 @@ export const PurchaseOrders: React.FC = () => {
                                                                     opt.cost
                                                                 )}
                                                                 disabled={isCreatingPO}
-                                                                className={`px-4 py-2 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 shadow-sm text-white ${
-                                                                    isCreatingPO 
+                                                                className={`px-4 py-2 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 shadow-sm text-white ${isCreatingPO
                                                                         ? 'bg-slate-400 cursor-not-allowed'
                                                                         : isLate
                                                                             ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200'
                                                                             : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-200'
-                                                                }`}
+                                                                    }`}
                                                             >
                                                                 {isCreatingPO ? (
                                                                     <>
@@ -2823,9 +2920,9 @@ export const PurchaseOrders: React.FC = () => {
             {showVendorsModal && (
                 <ManageVendorsModal onClose={() => setShowVendorsModal(false)} initialTab={vendorsModalTab} />
             )}
-            
+
             {showSearchModal && (
-                <VendorSearchModal 
+                <VendorSearchModal
                     onClose={() => {
                         setShowSearchModal(false);
                         setSearchModalProps({});
@@ -2989,7 +3086,7 @@ export const PurchaseOrders: React.FC = () => {
                                             </tbody>
                                         </table>
                                     </div>
-                                    
+
                                     {/* TSV Import helper for bulk ordering */}
                                     <div className="bg-indigo-50/30 p-4 border-t border-slate-200 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
                                         <div>

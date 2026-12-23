@@ -259,6 +259,60 @@ export function resolveOrgCustomerBaseUrl(
 }
 
 /**
+ * Extract only safe, non-sensitive public fields from an organization document for
+ * unauthenticated customer portals, quote views, and deposit payment pages.
+ */
+export function pickPublicPortalOrgFields(orgId: string, data: Record<string, any>): Record<string, any> {
+    const portalConfig = data?.portalConfig && typeof data.portalConfig === 'object' ? { ...data.portalConfig } : {};
+    const slug = (typeof data?.slug === 'string' && data.slug.trim())
+        ? data.slug.trim()
+        : (typeof portalConfig.slug === 'string' ? portalConfig.slug.trim() : '');
+    const branding = data?.branding && typeof data.branding === 'object' ? { ...data.branding } : {};
+    const contactPhone = data?.communicationChannels?.contactPhone || data?.twilioPhoneNumber || data?.phone || '';
+
+    const publicOrg: Record<string, any> = {
+        id: orgId,
+        name: data?.name || branding.companyName || '',
+        slug,
+        branding,
+        portalConfig: {
+            ...portalConfig,
+            slug: portalConfig.slug || slug,
+            isActive: portalConfig.isActive !== false,
+        },
+        communicationChannels: contactPhone ? { contactPhone } : {},
+    };
+
+    if (data?.address?.state || data?.address?.city) {
+        publicOrg.address = {
+            ...(data.address.city ? { city: data.address.city } : {}),
+            ...(data.address.state ? { state: data.address.state } : {}),
+        };
+    }
+    if (data?.businessDetails?.state) {
+        publicOrg.businessDetails = { state: data.businessDetails.state };
+    }
+    if (Array.isArray(data?.serviceLocations) && data.serviceLocations.length > 0) {
+        publicOrg.serviceLocations = data.serviceLocations
+            .filter((loc: any) => loc && (loc.city || loc.state))
+            .map((loc: any) => ({
+                ...(loc.city ? { city: loc.city } : {}),
+                ...(loc.state ? { state: loc.state } : {}),
+            }));
+    }
+    if (data?.settings?.termsConfig || data?.settings?.upfrontPaymentPolicy?.disclaimerText) {
+        publicOrg.settings = {
+            ...(data.settings.termsConfig ? { termsConfig: data.settings.termsConfig } : {}),
+            ...(data.settings.upfrontPaymentPolicy?.disclaimerText
+                ? { upfrontPaymentPolicy: { disclaimerText: data.settings.upfrontPaymentPolicy.disclaimerText } }
+                : {}),
+        };
+    }
+
+    return publicOrg;
+}
+
+/**
  * Build the complete list of copyable DNS records for connecting an existing domain + email.
  */
 export function buildCustomerDnsRecords(params: {

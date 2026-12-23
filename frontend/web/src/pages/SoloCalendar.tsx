@@ -1,11 +1,20 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useSearchParams, useLocation } from 'react-router-dom';
 import { collection, query, where, onSnapshot, doc, getDoc, updateDoc, Timestamp, addDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
 import { Job } from '../types';
+import {
+    getPreferredScheduleFocusDate,
+    getJobAvailabilityWindows,
+    isAvailabilityMatchForHour,
+    getMatchingAvailabilitySummaryForDate,
+    getPreferredDropDateTime,
+    getJobAvailabilityBadgeList,
+} from '../lib/jobStage';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
-import { format, addDays, startOfWeek, isSameDay, setHours, setMinutes, startOfDay, startOfMonth, endOfMonth, eachDayOfInterval, endOfWeek, addWeeks, addMonths, getDay, isSameMonth, addMinutes, differenceInDays, isAfter } from 'date-fns';
+import { format, addDays, startOfWeek, isSameDay, setHours, setMinutes, startOfDay, startOfMonth, endOfMonth, eachDayOfInterval, endOfWeek, addWeeks, addMonths, getDay, isSameMonth, addMinutes } from 'date-fns';
 import { getSmartDuration } from '../lib/scheduler';
 import { Clock, MapPin, Wrench, Calendar, AlertCircle, CheckCircle2, Lightbulb, Package, Sparkles, Settings } from 'lucide-react';
 import { EditJobModal } from '../components/EditJobModal';
@@ -21,87 +30,34 @@ const START_HOUR = 6; // Earlier start
 const END_HOUR = 20; // Later end
 const HOURS_DISPLAY = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR + i);
 
-// Helper to check if a specific time slot matches a customer's availability window
-// Enforces a 14-day limit for generic day matches (e.g. 'Monday') to avoid highlighting every Monday forever
-const isAvailabilityMatch = (
-    window: { day: string; startTime: string; endTime: string },
-    slotDate: Date,
-    slotHour: number
-): boolean => {
-    try {
-        const [startHour, startMinute = 0] = window.startTime.split(':').map(Number);
-        const [endHour, endMinute = 0] = window.endTime.split(':').map(Number);
-
-        // 1. Only match time slots in the future
-        const now = new Date();
-        const slotEnd = new Date(slotDate.getFullYear(), slotDate.getMonth(), slotDate.getDate(), slotHour + 1, 0, 0, 0);
-        if (slotEnd <= now) {
-            return false;
-        }
-
-        // 2. Check Date Match
-        const dayOfWeek = format(slotDate, 'EEEE').toLowerCase();
-        const dateStr = format(slotDate, 'yyyy-MM-dd');
-        const windowDay = (window.day || '').trim().toLowerCase();
-
-        let isDateMatch = false;
-
-        // Exact date match (e.g. "2026-01-29")
-        if (windowDay === dateStr) {
-            isDateMatch = true;
-        }
-        // Generic day match (e.g. "thursday") - Only match if within next 14 days and not in the past
-        else if (windowDay === dayOfWeek || (windowDay.length >= 3 && dayOfWeek.startsWith(windowDay))) {
-            const daysDiff = differenceInDays(slotDate, now);
-            if (daysDiff >= 0 && daysDiff <= 14) {
-                isDateMatch = true;
-            }
-        }
-
-        if (!isDateMatch) return false;
-
-        // 3. Check Time Match
-        const slotStartMinutes = slotHour * 60;
-        const slotEndMinutes = (slotHour + 1) * 60;
-        const windowStartMinutes = startHour * 60 + startMinute;
-        const windowEndMinutes = endHour * 60 + endMinute;
-
-        // Check for overlap
-        return slotStartMinutes < windowEndMinutes && slotEndMinutes > windowStartMinutes;
-    } catch (error) {
-        console.error('Error checking availability match:', error);
-        return false;
-    }
-};
-
 interface JobCardProps {
     job: Job;
     onClick: () => void;
     isCompact?: boolean;
     onAutoSchedule?: (job: Job) => void;
+    isFocused?: boolean;
 }
 
-const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAutoSchedule }) => {
-    const [{ isDragging }, drag] = useDrag({
+const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAutoSchedule, isFocused = false }) => {
+    const [{ isDragging }, drag] = useDrag(() => ({
         type: 'JOB',
-        item: { job },
-        collect: (monitor) => ({
-            isDragging: monitor.isDragging(),
-        }),
+        item: () => {
+            if (typeof window !== 'undefined') {
+                setTimeout(() => {
+                    window.dispatchEvent(new CustomEvent('jobDragStart', { detail: job }));
+                }, 0);
+            }
+            return { job };
+        },
         end: () => {
-            // Clear dragging state when drag ends
             if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('jobDragEnd'));
             }
         },
-    });
-
-    // Set dragging job when drag starts
-    React.useEffect(() => {
-        if (isDragging && typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('jobDragStart', { detail: job }));
-        }
-    }, [isDragging, job]);
+        collect: (monitor) => ({
+            isDragging: monitor.isDragging(),
+        }),
+    }), [job]);
 
     const priorityColors = {
         critical: 'border-l-4 border-red-600 bg-red-50',
@@ -110,8 +66,9 @@ const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAu
         low: 'border-l-4 border-green-500 bg-green-50',
     };
 
-    const statusColors = {
+    const statusColors: Record<string, string> = {
         pending: 'bg-gray-100',
+        unscheduled: 'bg-gray-100',
         scheduled: 'bg-blue-50',
         in_progress: 'bg-amber-50',
         completed: 'bg-green-50',
@@ -122,31 +79,16 @@ const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAu
 
     // Format availability windows for display
     const availabilitySummary = React.useMemo(() => {
-        if (!job.request?.availabilityWindows || job.request.availabilityWindows.length === 0) {
-            return null;
-        }
-
-        // Group by day and format nicely
-        const dayAbbrev: Record<string, string> = {
-            'monday': 'Mon', 'tuesday': 'Tue', 'wednesday': 'Wed',
-            'thursday': 'Thu', 'friday': 'Fri', 'saturday': 'Sat', 'sunday': 'Sun'
-        };
-
-        const formatted = job.request.availabilityWindows.slice(0, 3).map(w => {
-            const day = dayAbbrev[w.day.toLowerCase()] || w.day.slice(0, 3);
-            const startHour = parseInt(w.startTime.split(':')[0]);
-            const endHour = parseInt(w.endTime.split(':')[0]);
-            return `${day} ${startHour}-${endHour}`;
-        });
-
-        return formatted;
-    }, [job.request?.availabilityWindows]);
+        const windows = getJobAvailabilityWindows(job);
+        if (windows.length === 0) return null;
+        return getJobAvailabilityBadgeList(job).slice(0, 3);
+    }, [job]);
 
     return (
         <div
             ref={drag}
             onClick={onClick}
-            className={`rounded shadow-sm cursor-pointer hover:shadow-md transition-all ${priorityColors[job.priority]} ${statusColors[job.status]} ${isDragging ? 'opacity-50 scale-105' : 'opacity-100'
+            className={`rounded shadow-sm cursor-pointer hover:shadow-md transition-all ${priorityColors[job.priority] || 'border-l-4 border-gray-400 bg-white'} ${statusColors[job.status] || 'bg-gray-100'} ${isFocused ? 'ring-2 ring-emerald-500 border border-emerald-400 shadow-md' : ''} ${isDragging ? 'opacity-50 scale-105' : 'opacity-100'
                 } ${isCompact ? 'p-2 mb-2' : 'absolute left-0 right-0 mx-1 p-3'}`}
             style={isCompact ? {} : { height: heightInPixels, zIndex: 10 }}
         >
@@ -174,7 +116,7 @@ const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAu
                                 Available:
                             </div>
                             {onAutoSchedule && (
-                                <button 
+                                <button
                                     onClick={(e) => { e.stopPropagation(); onAutoSchedule(job); }}
                                     className="bg-green-600 hover:bg-green-700 text-white px-2 py-0.5 rounded shadow-sm text-[10px] flex items-center gap-1 font-bold"
                                     title="Auto-schedule based on availability"
@@ -189,8 +131,8 @@ const JobCard: React.FC<JobCardProps> = ({ job, onClick, isCompact = false, onAu
                                     {slot}
                                 </span>
                             ))}
-                            {job.request.availabilityWindows && job.request.availabilityWindows.length > 3 && (
-                                <span className="text-green-700 text-[10px]">+{job.request.availabilityWindows.length - 3} more</span>
+                            {getJobAvailabilityWindows(job).length > 3 && (
+                                <span className="text-green-700 text-[10px]">+{getJobAvailabilityWindows(job).length - 3} more</span>
                             )}
                         </div>
                     </div>
@@ -240,20 +182,22 @@ interface TimeSlotProps {
     onDrop: (job: Job, newTime: Date) => void;
     onJobClick: (job: Job) => void;
     draggingJob: Job | null;
+    focusedJob?: Job | null;
 }
 
-const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, onDrop, onJobClick, draggingJob }) => {
+const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, onDrop, onJobClick, draggingJob, focusedJob }) => {
     const slotTime = setMinutes(setHours(date, hour), 0);
 
-    const [{ isOver }, drop] = useDrop({
+    const [{ isOver, draggedItem }, drop] = useDrop(() => ({
         accept: 'JOB',
         drop: (item: { job: Job }) => {
             onDrop(item.job, slotTime);
         },
         collect: (monitor) => ({
             isOver: monitor.isOver(),
+            draggedItem: monitor.getItem() as { job?: Job } | null,
         }),
-    });
+    }), [date.getTime(), hour, onDrop]);
 
     // Find jobs that start in this hour slot
     const slotJobs = jobs.filter(job => {
@@ -266,35 +210,9 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, o
 
     // Check if ANY unassigned job has requested this time slot
     const customerRequestInfo = React.useMemo(() => {
-        const dayOfWeek = format(date, 'EEEE').toLowerCase();
-        const dateStr = format(date, 'yyyy-MM-dd');
-        const slotHour = hour;
-
-        // Check all unassigned jobs for availability windows matching this slot
-        const matchingJobs = unassignedJobs.filter(job => {
-            if (job.request?.availabilityWindows && job.request.availabilityWindows.length > 0) {
-                return job.request.availabilityWindows.some(window =>
-                    isAvailabilityMatch(window, date, slotHour)
-                );
-            }
-
-            // Fallback: check legacy availability array (dates/times as strings)
-            if (job.request?.availability && Array.isArray(job.request.availability)) {
-                const now = new Date();
-                return job.request.availability.some(avail => {
-                    try {
-                        const availDate = typeof avail === 'string' ? new Date(avail) : avail;
-                        if (!availDate || isNaN(availDate.getTime()) || availDate <= now) return false;
-
-                        return isSameDay(availDate, date) && availDate.getHours() === slotHour;
-                    } catch (error) {
-                        return false;
-                    }
-                });
-            }
-
-            return false;
-        });
+        const matchingJobs = unassignedJobs.filter(job =>
+            getJobAvailabilityWindows(job).some(window => isAvailabilityMatchForHour(window, date, hour))
+        );
 
         return {
             hasRequests: matchingJobs.length > 0,
@@ -303,54 +221,40 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, o
         };
     }, [unassignedJobs, date, hour]);
 
-    // Extra highlight when dragging a job that matches this slot
+    const activeJob = draggedItem?.job || draggingJob || focusedJob || null;
+
+    // Highlight when dragging (or focusing) a job whose availability matches this slot
     const isDraggingMatchingJob = React.useMemo(() => {
-        if (!draggingJob || !draggingJob.request) return false;
-
-        const dayOfWeek = format(date, 'EEEE').toLowerCase();
-        const dateStr = format(date, 'yyyy-MM-dd');
-        const slotHour = hour;
-
-        // Check new availabilityWindows format
-        if (draggingJob.request.availabilityWindows && draggingJob.request.availabilityWindows.length > 0) {
-            return draggingJob.request.availabilityWindows.some(window =>
-                isAvailabilityMatch(window, date, slotHour)
-            );
-        }
-
-        // Check legacy availability format
-        if (draggingJob.request.availability && Array.isArray(draggingJob.request.availability)) {
-            const now = new Date();
-            return draggingJob.request.availability.some(avail => {
-                try {
-                    const availDate = typeof avail === 'string' ? new Date(avail) : avail;
-                    if (!availDate || isNaN(availDate.getTime()) || availDate <= now) return false;
-
-                    return isSameDay(availDate, date) && availDate.getHours() === slotHour;
-                } catch (error) {
-                    return false;
-                }
-            });
-        }
-
-        return false;
-    }, [draggingJob, date, hour]);
+        if (!activeJob) return false;
+        return getJobAvailabilityWindows(activeJob).some(window =>
+            isAvailabilityMatchForHour(window, date, hour)
+        );
+    }, [activeJob, date, hour]);
 
     return (
         <div
             ref={drop}
-            className={`border-b border-gray-200 relative transition-all duration-200 ${isDraggingMatchingJob
-                ? 'bg-gradient-to-r from-green-200 to-green-100 border-2 border-green-500 shadow-lg ring-4 ring-green-300 ring-opacity-60 animate-pulse'
-                : customerRequestInfo.hasRequests
-                    ? 'bg-green-50 hover:bg-green-100 border-l-4 border-l-green-400'
-                    : isOver
-                        ? 'bg-blue-100 border-2 border-blue-400'
-                        : isNow
-                            ? 'bg-yellow-50'
-                            : 'bg-white hover:bg-gray-50'
-                }`}
+            className={`border-b border-gray-200 relative transition-all duration-150 ${
+                isOver && isDraggingMatchingJob
+                    ? 'bg-emerald-200 border-2 border-emerald-600 shadow-lg ring-2 ring-emerald-400'
+                    : isDraggingMatchingJob
+                        ? 'bg-emerald-100 border-2 border-emerald-500 ring-2 ring-emerald-300/70'
+                        : customerRequestInfo.hasRequests
+                            ? 'bg-green-50 hover:bg-green-100 border-l-4 border-l-green-400'
+                            : isOver
+                                ? 'bg-blue-100 border-2 border-blue-400'
+                                : isNow
+                                    ? 'bg-yellow-50'
+                                    : 'bg-white hover:bg-gray-50'
+            }`}
             style={{ height: `${HOUR_HEIGHT}px` }}
-            title={customerRequestInfo.hasRequests ? `${customerRequestInfo.count} customer(s) available` : ''}
+            title={
+                isDraggingMatchingJob
+                    ? `Customer preferred time slot for ${activeJob?.customer?.name || 'this job'}`
+                    : customerRequestInfo.hasRequests
+                        ? `${customerRequestInfo.count} customer(s) available`
+                        : ''
+            }
         >
             {/* Badge showing number of customers available at this time */}
             {customerRequestInfo.hasRequests && !isDraggingMatchingJob && (
@@ -361,22 +265,19 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, o
                 </div>
             )}
 
-            {/* Enhanced highlight when dragging a job that matches this slot */}
+            {/* Clear preferred badge when dragging or focusing a matching job */}
             {isDraggingMatchingJob && (
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
-                    <div className="bg-green-600 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-xl flex items-center gap-2 animate-bounce">
-                        <span className="text-lg">✓</span>
-                        <div>
-                            <div>Customer Preferred!</div>
-                            <div className="text-xs font-normal opacity-90">Drop here to schedule</div>
-                        </div>
+                    <div className="bg-emerald-600 text-white px-2.5 py-1 rounded-md font-bold text-xs shadow flex items-center gap-1.5">
+                        <span>✓ Customer Preferred</span>
+                        {isOver && <span className="opacity-90 font-normal">• Drop to schedule</span>}
                     </div>
                 </div>
             )}
 
             {/* Scheduled jobs in this slot */}
             {slotJobs.map(job => {
-                const jobTime = job.scheduled_at!.toDate();
+                const jobTime = (job.scheduled_at?.toDate?.() || new Date(job.scheduled_at));
                 const minuteOffset = jobTime.getMinutes();
                 const topOffset = (minuteOffset / 60) * HOUR_HEIGHT;
 
@@ -390,8 +291,161 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, jobs, unassignedJobs, o
     );
 };
 
+interface SoloMonthDayCellProps {
+    day: Date;
+    viewDate: Date;
+    isSelected: boolean;
+    dayJobs: Job[];
+    unassignedJobs: Job[];
+    draggingJob: Job | null;
+    focusedJob: Job | null;
+    onToggleDateSelection: (day: Date) => void;
+    onEditJob: (job: Job) => void;
+    onDropJob: (job: Job, day: Date) => void;
+}
+
+const SoloMonthDayCell: React.FC<SoloMonthDayCellProps> = ({
+    day,
+    viewDate,
+    isSelected,
+    dayJobs,
+    unassignedJobs,
+    draggingJob,
+    focusedJob,
+    onToggleDateSelection,
+    onEditJob,
+    onDropJob,
+}) => {
+    const [{ isOver, draggedItem }, drop] = useDrop(() => ({
+        accept: 'JOB',
+        drop: (item: { job: Job }) => {
+            onDropJob(item.job, day);
+        },
+        collect: (monitor) => ({
+            isOver: monitor.isOver(),
+            draggedItem: monitor.getItem() as { job?: Job } | null,
+        }),
+    }), [day.getTime(), onDropJob]);
+
+    const isToday = isSameDay(day, new Date());
+    const isCurrentMonth = isSameMonth(day, viewDate);
+    const activeJob = draggedItem?.job || draggingJob || focusedJob || null;
+
+    const activeMatch = useMemo(
+        () => (activeJob ? getMatchingAvailabilitySummaryForDate(activeJob, day, { start: START_HOUR, end: END_HOUR }) : null),
+        [activeJob, day]
+    );
+    const idleAvailCount = useMemo(
+        () => (activeJob
+            ? 0
+            : unassignedJobs.filter(j => getMatchingAvailabilitySummaryForDate(j, day, { start: START_HOUR, end: END_HOUR }).matched).length),
+        [activeJob, unassignedJobs, day]
+    );
+
+    const isHighlightedPreferred = Boolean(activeMatch?.matched);
+
+    return (
+        <div
+            ref={drop}
+            onClick={() => onToggleDateSelection(day)}
+            className={`min-h-[96px] border-r border-b border-gray-200 last:border-r-0 p-2 cursor-pointer transition-all relative ${
+                isOver && isHighlightedPreferred
+                    ? 'bg-emerald-200 ring-2 ring-inset ring-emerald-600'
+                    : isOver
+                        ? 'bg-blue-100 ring-2 ring-inset ring-blue-500'
+                        : isHighlightedPreferred
+                            ? 'bg-emerald-100 hover:bg-emerald-200/80 ring-2 ring-inset ring-emerald-500'
+                            : isSelected
+                                ? 'bg-blue-50 hover:bg-blue-100 ring-2 ring-inset ring-blue-500'
+                                : idleAvailCount > 0
+                                    ? 'bg-emerald-50/60 hover:bg-emerald-100/70 border-l-4 border-l-emerald-400'
+                                    : isToday
+                                        ? 'bg-violet-50 hover:bg-violet-100'
+                                        : isCurrentMonth
+                                            ? 'bg-white hover:bg-gray-50'
+                                            : 'bg-gray-50 hover:bg-gray-100'
+            }`}
+        >
+            {/* Day Number + Quick Availability / Selection */}
+            <div className="flex items-center justify-between mb-1 gap-1">
+                <div className={`text-sm font-semibold ${
+                    isHighlightedPreferred
+                        ? 'text-emerald-900 font-bold'
+                        : isSelected
+                            ? 'text-blue-700'
+                            : isToday
+                                ? 'bg-violet-600 text-white rounded-full w-6 h-6 flex items-center justify-center'
+                                : isCurrentMonth
+                                    ? 'text-gray-900'
+                                    : 'text-gray-400'
+                }`}>
+                    {format(day, 'd')}
+                </div>
+                <div className="flex items-center gap-1">
+                    {idleAvailCount > 0 && !isHighlightedPreferred && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            {idleAvailCount} avail
+                        </span>
+                    )}
+                    {isSelected && (
+                        <span className="text-blue-600 text-xs font-bold">✓</span>
+                    )}
+                </div>
+            </div>
+
+            {/* Customer Requested Window Highlight Badge */}
+            {isHighlightedPreferred && activeMatch && (
+                <div className="mb-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold shadow-2xs leading-tight">
+                    <span>✓ Preferred</span>
+                    {activeMatch.rangeLabel && <span className="opacity-95">• {activeMatch.rangeLabel}</span>}
+                </div>
+            )}
+
+            {/* Hover drop hint when dragging over */}
+            {isOver && (draggedItem?.job || draggingJob) && (
+                <div className={`mb-1 text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                    isHighlightedPreferred ? 'bg-emerald-700 text-white' : 'bg-blue-600 text-white'
+                }`}>
+                    Drop to schedule {activeMatch?.matched ? `(${activeMatch.rangeLabel.split('–')[0]})` : '(9AM)'}
+                </div>
+            )}
+
+            {/* Jobs List */}
+            <div className="space-y-1">
+                {dayJobs.slice(0, 3).map(job => (
+                    <div
+                        key={job.id}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onEditJob(job);
+                        }}
+                        className={`text-xs px-2 py-1 rounded truncate cursor-pointer hover:shadow-md transition-shadow ${
+                            job.priority === 'critical' ? 'bg-red-100 text-red-800 border-l-2 border-red-600' :
+                            job.priority === 'high' ? 'bg-orange-100 text-orange-800 border-l-2 border-orange-600' :
+                            job.priority === 'medium' ? 'bg-yellow-100 text-yellow-800 border-l-2 border-yellow-600' :
+                            'bg-green-100 text-green-800 border-l-2 border-green-600'
+                        }`}
+                    >
+                        {job.scheduled_at && format((job.scheduled_at?.toDate?.() || new Date(job.scheduled_at)), 'h:mm a')} {job.customer.name}
+                    </div>
+                ))}
+                {dayJobs.length > 3 && (
+                    <div className="text-xs text-gray-500 px-2">
+                        +{dayJobs.length - 3} more
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
 export const SoloCalendar: React.FC = () => {
     const { user } = useAuth();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const location = useLocation();
+    const routeScheduleJobId = searchParams.get('scheduleJobId') || (location.state as any)?.scheduleJobId || null;
+    const [focusedJobId, setFocusedJobId] = useState<string | null>(routeScheduleJobId);
+    const autoOpenedScheduleRef = useRef<string | null>(null);
     const [jobs, setJobs] = useState<Job[]>([]);
     const [viewDate, setViewDate] = useState<Date>(new Date());
     const [editingJob, setEditingJob] = useState<Job | null>(null);
@@ -528,6 +582,23 @@ export const SoloCalendar: React.FC = () => {
         });
         return unsubscribe;
     }, [orgId]);
+
+    // Focus requested order from Quotes / Dashboard (?scheduleJobId=... or state.scheduleJobId)
+    useEffect(() => {
+        if (!routeScheduleJobId) return;
+        setFocusedJobId(routeScheduleJobId);
+        const targetJob = jobs.find(j => j.id === routeScheduleJobId);
+        if (!targetJob) return;
+
+        const focusDate = getPreferredScheduleFocusDate(targetJob);
+        if (focusDate) {
+            setViewDate(focusDate);
+        }
+        if (autoOpenedScheduleRef.current !== routeScheduleJobId) {
+            autoOpenedScheduleRef.current = routeScheduleJobId;
+            setEditingJob(targetJob);
+        }
+    }, [routeScheduleJobId, jobs]);
 
     // Load user preferences
     useEffect(() => {
@@ -713,10 +784,10 @@ export const SoloCalendar: React.FC = () => {
     const handleSingleAutoSchedule = async (job: Job) => {
         setOptimizing(true);
         const loadingToast = toast.loading(`🤖 Finding the best slot for ${job.customer.name}...`);
-        
+
         try {
             let targetDate = addDays(new Date(), 1); // default tomorrow
-            
+
             if (job.request?.availabilityWindows?.length > 0) {
                 const windows = job.request.availabilityWindows;
                 // find earliest date that matches within next 14 days
@@ -724,7 +795,7 @@ export const SoloCalendar: React.FC = () => {
                     const checkDate = addDays(new Date(), i);
                     const dayOfWeek = format(checkDate, 'EEEE').toLowerCase();
                     const dateStr = format(checkDate, 'yyyy-MM-dd');
-                    
+
                     const match = windows.find(w => w.day.toLowerCase() === dayOfWeek || w.day.toLowerCase() === dateStr);
                     if (match) {
                         targetDate = checkDate;
@@ -742,9 +813,9 @@ export const SoloCalendar: React.FC = () => {
                 assigned_tech_id: userId,
                 assigned_tech_name: user?.displayName || user?.email
             });
-            
+
             toast.success(`✅ Job auto-scheduled for ${format(targetDate, 'MMM d, h:mm a')}`, { id: loadingToast });
-            
+
             // Send confirmation asynchronously
             sendScheduledConfirmation(
                 { ...job, scheduled_at: Timestamp.fromDate(targetDate), status: 'scheduled', assigned_tech_id: userId, assigned_tech_name: user?.displayName || user?.email },
@@ -1046,9 +1117,16 @@ export const SoloCalendar: React.FC = () => {
                             <div>
                                 <div className="font-semibold text-gray-900">AI Schedule Optimizer</div>
                                 <div className="text-xs text-gray-600">
-                                    {selectedDates.size === 0
-                                        ? 'Select days to optimize, then click the button to schedule jobs'
-                                        : `${selectedDates.size} day(s) selected for optimization`}
+                                    {draggingJob
+                                        ? (() => {
+                                            const badges = getJobAvailabilityBadgeList(draggingJob);
+                                            return badges.length > 0
+                                                ? <span className="text-emerald-700 font-semibold">Dragging {draggingJob.customer?.name} — Customer Requested: {badges.join(', ')}</span>
+                                                : `Dragging ${draggingJob.customer?.name} — Drop on any open day or time slot`;
+                                        })()
+                                        : selectedDates.size === 0
+                                            ? 'Select days to optimize, then click the button to schedule jobs'
+                                            : `${selectedDates.size} day(s) selected for optimization`}
                                 </div>
                             </div>
                         </div>
@@ -1095,6 +1173,46 @@ export const SoloCalendar: React.FC = () => {
                     </div>
                 </div>
 
+                {/* Focused Order Scheduling Banner */}
+                {focusedJobId && (() => {
+                    const focusedJob = jobs.find(j => j.id === focusedJobId);
+                    if (!focusedJob) return null;
+                    return (
+                        <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 text-emerald-950 font-semibold">
+                                <Calendar size={15} className="text-emerald-600" />
+                                <span>
+                                    Scheduling Order: <strong>{focusedJob.customer?.name || 'Customer'}</strong>
+                                    {focusedJob.scheduled_at ? ' (Scheduled)' : ' — Drag onto a green Customer Preferred time slot or pick a time'}
+                                </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setEditingJob(focusedJob)}
+                                    className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md font-bold cursor-pointer"
+                                >
+                                    Schedule / Edit Time
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setFocusedJobId(null);
+                                        if (searchParams.get('scheduleJobId')) {
+                                            const next = new URLSearchParams(searchParams);
+                                            next.delete('scheduleJobId');
+                                            setSearchParams(next, { replace: true });
+                                        }
+                                    }}
+                                    className="px-2.5 py-1 bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-900 rounded-md font-semibold cursor-pointer"
+                                >
+                                    Clear Focus
+                                </button>
+                            </div>
+                        </div>
+                    );
+                })()}
+
                 {/* Main Content */}
                 <div className="flex-1 flex overflow-hidden">
                     {/* Unscheduled Jobs Sidebar */}
@@ -1119,6 +1237,7 @@ export const SoloCalendar: React.FC = () => {
                                         job={job}
                                         onClick={() => setEditingJob(job)}
                                         isCompact
+                                        isFocused={job.id === focusedJobId}
                                         onAutoSchedule={handleSingleAutoSchedule}
                                     />
                                 ))
@@ -1149,71 +1268,32 @@ export const SoloCalendar: React.FC = () => {
                                                 return (
                                                     <div
                                                         key={`empty-${index}`}
-                                                        className="min-h-[90px] border-r border-b border-gray-200 bg-gray-50 last:border-r-0"
+                                                        className="min-h-[96px] border-r border-b border-gray-200 bg-gray-50 last:border-r-0"
                                                     />
                                                 );
                                             }
 
-                                            const isToday = isSameDay(day, new Date());
                                             const isSelected = selectedDates.has(formatDateKey(day));
-                                            const isCurrentMonth = isSameMonth(day, viewDate);
                                             const dayJobs = jobs.filter(j => j.scheduled_at && isSameDay((j.scheduled_at?.toDate?.() || new Date(j.scheduled_at)), day));
+                                            const focusedJobObj = focusedJobId ? (jobs.find(j => j.id === focusedJobId) || null) : null;
 
                                             return (
-                                                <div
+                                                <SoloMonthDayCell
                                                     key={day.toISOString()}
-                                                    onClick={() => toggleDateSelection(day)}
-                                                    className={`min-h-[90px] border-r border-b border-gray-200 last:border-r-0 p-2 cursor-pointer transition-all ${isSelected
-                                                        ? 'bg-blue-50 hover:bg-blue-100 ring-2 ring-inset ring-blue-500'
-                                                        : isToday
-                                                            ? 'bg-violet-50 hover:bg-violet-100'
-                                                            : isCurrentMonth
-                                                                ? 'bg-white hover:bg-gray-50'
-                                                                : 'bg-gray-50 hover:bg-gray-100'
-                                                        }`}
-                                                >
-                                                    {/* Day Number */}
-                                                    <div className="flex items-center justify-between mb-1">
-                                                        <div className={`text-sm font-semibold ${isSelected
-                                                            ? 'text-blue-700'
-                                                            : isToday
-                                                                ? 'bg-violet-600 text-white rounded-full w-6 h-6 flex items-center justify-center'
-                                                                : isCurrentMonth
-                                                                    ? 'text-gray-900'
-                                                                    : 'text-gray-400'
-                                                            }`}>
-                                                            {format(day, 'd')}
-                                                        </div>
-                                                        {isSelected && (
-                                                            <span className="text-blue-600 text-xs">✓</span>
-                                                        )}
-                                                    </div>
-
-                                                    {/* Jobs List */}
-                                                    <div className="space-y-1">
-                                                        {dayJobs.slice(0, 3).map(job => (
-                                                            <div
-                                                                key={job.id}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    setEditingJob(job);
-                                                                }}
-                                                                className={`text-xs px-2 py-1 rounded truncate cursor-pointer hover:shadow-md transition-shadow ${job.priority === 'critical' ? 'bg-red-100 text-red-800 border-l-2 border-red-600' :
-                                                                    job.priority === 'high' ? 'bg-orange-100 text-orange-800 border-l-2 border-orange-600' :
-                                                                        job.priority === 'medium' ? 'bg-yellow-100 text-yellow-800 border-l-2 border-yellow-600' :
-                                                                            'bg-green-100 text-green-800 border-l-2 border-green-600'
-                                                                    }`}
-                                                            >
-                                                                {job.scheduled_at && format((job.scheduled_at?.toDate?.() || new Date(job.scheduled_at)), 'h:mm a')} {job.customer.name}
-                                                            </div>
-                                                        ))}
-                                                        {dayJobs.length > 3 && (
-                                                            <div className="text-xs text-gray-500 px-2">
-                                                                +{dayJobs.length - 3} more
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                </div>
+                                                    day={day}
+                                                    viewDate={viewDate}
+                                                    isSelected={isSelected}
+                                                    dayJobs={dayJobs}
+                                                    unassignedJobs={unscheduledJobs}
+                                                    draggingJob={draggingJob}
+                                                    focusedJob={focusedJobObj}
+                                                    onToggleDateSelection={toggleDateSelection}
+                                                    onEditJob={setEditingJob}
+                                                    onDropJob={(droppedJob, targetDay) => {
+                                                        const targetTime = getPreferredDropDateTime(droppedJob, targetDay, 9);
+                                                        handleJobDrop(droppedJob, targetTime);
+                                                    }}
+                                                />
                                             );
                                         })}
                                     </div>
@@ -1229,27 +1309,47 @@ export const SoloCalendar: React.FC = () => {
                                         const isToday = isSameDay(day, new Date());
                                         const isSelected = selectedDates.has(formatDateKey(day));
                                         const dayJobs = jobs.filter(j => j.scheduled_at && isSameDay((j.scheduled_at?.toDate?.() || new Date(j.scheduled_at)), day));
+                                        const activeHeaderJob = draggingJob || (focusedJobId ? jobs.find(j => j.id === focusedJobId) : null) || null;
+                                        const headerMatch = activeHeaderJob
+                                            ? getMatchingAvailabilitySummaryForDate(activeHeaderJob, day, { start: START_HOUR, end: END_HOUR })
+                                            : null;
+                                        const idleHeaderAvailCount = !activeHeaderJob
+                                            ? unscheduledJobs.filter(uj => getMatchingAvailabilitySummaryForDate(uj, day, { start: START_HOUR, end: END_HOUR }).matched).length
+                                            : 0;
                                         return (
                                             <div
                                                 key={day.toISOString()}
                                                 onClick={() => toggleDateSelection(day)}
-                                                className={`flex-1 min-w-[180px] border-r border-gray-300 p-2 text-center cursor-pointer transition-all ${isSelected
-                                                    ? 'bg-blue-600 text-white'
-                                                    : isToday
-                                                        ? 'bg-violet-100 hover:bg-blue-100'
-                                                        : 'bg-gray-50 hover:bg-blue-50'
-                                                    }`}
+                                                className={`flex-1 min-w-[180px] border-r border-gray-300 p-2 text-center cursor-pointer transition-all ${
+                                                    headerMatch?.matched
+                                                        ? 'bg-emerald-100 border-b-2 border-b-emerald-500'
+                                                        : isSelected
+                                                            ? 'bg-blue-600 text-white'
+                                                            : isToday
+                                                                ? 'bg-violet-100 hover:bg-blue-100'
+                                                                : 'bg-gray-50 hover:bg-blue-50'
+                                                }`}
                                             >
-                                                <div className={`font-semibold ${isSelected ? 'text-white' : isToday ? 'text-violet-700' : 'text-gray-900'}`}>
+                                                <div className={`font-semibold ${headerMatch?.matched ? 'text-emerald-950' : isSelected ? 'text-white' : isToday ? 'text-violet-700' : 'text-gray-900'}`}>
                                                     {format(day, 'EEE')}
                                                 </div>
-                                                <div className={`text-sm ${isSelected ? 'text-white' : isToday ? 'text-violet-600' : 'text-gray-600'}`}>
+                                                <div className={`text-sm ${headerMatch?.matched ? 'text-emerald-800' : isSelected ? 'text-white' : isToday ? 'text-violet-600' : 'text-gray-600'}`}>
                                                     {format(day, 'MMM d')}
                                                 </div>
-                                                <div className={`text-xs mt-1 ${isSelected ? 'text-white' : 'text-gray-500'}`}>
-                                                    {isSelected && <span className="mr-1">✓</span>}
+                                                <div className={`text-xs mt-1 ${headerMatch?.matched ? 'text-emerald-800' : isSelected ? 'text-white' : 'text-gray-500'}`}>
+                                                    {isSelected && !headerMatch?.matched && <span className="mr-1">✓</span>}
                                                     {dayJobs.length} jobs
                                                 </div>
+                                                {headerMatch?.matched && (
+                                                    <div className="mt-1 inline-block bg-emerald-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                                        ✓ Preferred • {headerMatch.rangeLabel}
+                                                    </div>
+                                                )}
+                                                {!headerMatch?.matched && idleHeaderAvailCount > 0 && (
+                                                    <div className="mt-1 inline-block bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-1.5 py-0.5 rounded-full">
+                                                        {idleHeaderAvailCount} customer avail
+                                                    </div>
+                                                )}
                                             </div>
                                         );
                                     })}
@@ -1274,6 +1374,7 @@ export const SoloCalendar: React.FC = () => {
                                                     onDrop={handleJobDrop}
                                                     onJobClick={setEditingJob}
                                                     draggingJob={draggingJob}
+                                                    focusedJob={focusedJobId ? (jobs.find(j => j.id === focusedJobId) || null) : null}
                                                 />
                                             </div>
                                         ))}
@@ -1295,6 +1396,9 @@ export const SoloCalendar: React.FC = () => {
                 {editingJob && (
                     <EditJobModal
                         job={editingJob}
+                        focusSchedule={editingJob.id === focusedJobId}
+                        defaultTechId={userId}
+                        defaultTechName={user?.displayName || user?.email || undefined}
                         onClose={() => setEditingJob(null)}
                     />
                 )}

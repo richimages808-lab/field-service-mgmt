@@ -7,6 +7,7 @@ import { searchVendorsForMaterial } from '../portal';
 import { sanitizeForFirestore } from '../utils/sanitize';
 import { filterOutOfScopeParts, isInventoryMatchCompatible, buildScopeRelevancePromptRules, assessServiceScope, SERVICE_SCOPE_JSON_SCHEMA, ServiceScopeReview } from './scopeRelevance';
 import { resolveJobAutomation } from '../workflow/automationModes';
+import { computeLaborDurationMinutes, mergeRefinedLineItems, QuoteRefinementLineItem } from './quoteRefinement';
 
 const db = admin.firestore();
 
@@ -53,6 +54,7 @@ async function downloadJobPhotos(photoUrls: string[], maxPhotos: number = 5): Pr
 interface AIRecommendation {
     diagnosis: string;
     solution: string;
+    customerSummary?: string;
     partsNeeded: Array<{ name: string; estimatedCost?: number }>;
     toolsNeeded?: string[];
     estimatedDuration: number;
@@ -70,6 +72,10 @@ interface AIRecommendation {
     serviceScope?: { inScope?: boolean; reason?: string };
     /** Final scope decision (rules + AI) — 'needs_review' means a dispatcher must review. */
     scopeReview?: ServiceScopeReview & { assessedAt?: string };
+    revisedLineItems?: any[];
+    updatedScopeOfWork?: string;
+    modificationSummary?: string;
+    isAdditiveModification?: boolean;
 }
 
 /**
@@ -532,6 +538,109 @@ export const generateJobEstimate = functions.https.onCall(async (data, context) 
         // Final guard: strip any part that belongs to a trade unrelated to the request
         recommendation.partsNeeded = filterOutOfScopeParts(recommendation.partsNeeded || [], effectiveDesc, '[JobEstimate]');
 
+        // When modifying an existing quote, merge AI line-item revisions back onto the
+        // technician's baseline items so edited rates, custom prices, vendors, and
+        // unchanged/custom items are preserved and scaled cleanly.
+        if (
+            previousEstimate &&
+            Array.isArray(previousEstimate.existingLineItems) &&
+            previousEstimate.existingLineItems.length > 0 &&
+            Array.isArray(recommendation.revisedLineItems) &&
+            recommendation.revisedLineItems.length > 0
+        ) {
+            const defaultHourly = Number(previousEstimate.hourlyRate) || Number(orgProfile?.rateCard?.baseHourlyRate) || 100;
+            const defaultMarkup = Number(previousEstimate.materialMarkup) || Number(orgProfile?.rateCard?.materialMarkup) || 30;
+            const isAdditive = recommendation.isAdditiveModification !== false;
+            const existingIdsSet = new Set(previousEstimate.existingLineItems.map((i: any) => i.id).filter(Boolean));
+
+            const mergedResult = mergeRefinedLineItems({
+                existingLineItems: previousEstimate.existingLineItems as QuoteRefinementLineItem[],
+                aiItems: recommendation.revisedLineItems,
+                defaultHourlyRate: defaultHourly,
+                defaultMarkup,
+                isAdditive,
+            });
+
+            // Enrich any brand-new added material items with org inventory & vendor catalog pricing
+            let revVendorsSnap = await db.collection('vendors').where('organizationId', '==', resolvedOrgId).get().catch(() => null);
+            if (!revVendorsSnap || revVendorsSnap.empty) {
+                revVendorsSnap = await db.collection('vendors').where('org_id', '==', resolvedOrgId).get().catch(() => null);
+            }
+            const revVendors = revVendorsSnap ? revVendorsSnap.docs.map(d => ({ id: d.id, ...d.data() })) : [];
+
+            mergedResult.lineItems = await Promise.all(mergedResult.lineItems.map(async (li) => {
+                if (existingIdsSet.has(li.id) || li.type !== 'material') return li;
+
+                // Match against org inventory or catalog for newly added material
+                const rawMatMatch = findMaterialMatch(li.description, orgMaterials);
+                const matched = rawMatMatch && isInventoryMatchCompatible(li.description, rawMatMatch.name || '') ? rawMatMatch : null;
+                let baseCost = li.baseCost || li.estimatedCost || 0;
+                let vendorName = li.vendorName;
+                let vendorProductUrl = li.vendorProductUrl;
+                let alternateVendors = li.alternateVendors || [];
+                let priceSource = li.priceSource || 'ai_estimate';
+                let materialId = li.materialId;
+
+                if (matched) {
+                    materialId = matched.id;
+                    const invCost = Number(matched.unitCost) || 0;
+                    if (invCost > 0 && baseCost <= 0) {
+                        baseCost = invCost;
+                        priceSource = 'inventory';
+                    }
+                    if (Array.isArray(matched.vendors) && matched.vendors.length > 0) {
+                        const firstVendor = matched.vendors.find((v: any) => v.unitCost > 0);
+                        if (firstVendor) {
+                            baseCost = firstVendor.unitCost;
+                            vendorName = firstVendor.vendorName;
+                            vendorProductUrl = firstVendor.vendorProductUrl;
+                            priceSource = 'vendor';
+                        }
+                        alternateVendors = matched.vendors.filter((v: any) => v.unitCost > 0);
+                    }
+                } else if (revVendors.length > 0) {
+                    try {
+                        const searchRes = await Promise.race([
+                            searchVendorsForMaterial(li.description, revVendors),
+                            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000))
+                        ]);
+                        if (searchRes?.bestVendor) {
+                            baseCost = searchRes.bestVendor.price;
+                            vendorName = searchRes.bestVendor.vendorName;
+                            vendorProductUrl = searchRes.bestVendor.productUrl;
+                            priceSource = 'vendor';
+                            alternateVendors = searchRes.alternateVendors || [];
+                        }
+                    } catch {
+                        // non-fatal vendor lookup fallback
+                    }
+                }
+
+                const unitPrice = baseCost > 0
+                    ? Math.round(baseCost * (1 + defaultMarkup / 100) * 100) / 100
+                    : li.unitPrice;
+                const total = Math.round((Number(li.quantity) || 1) * unitPrice * 100) / 100;
+
+                return {
+                    ...li,
+                    ...(materialId ? { materialId } : {}),
+                    ...(baseCost > 0 ? { baseCost, markupPercentage: defaultMarkup } : {}),
+                    unitPrice,
+                    total,
+                    priceSource,
+                    ...(vendorName ? { vendorName } : {}),
+                    ...(vendorProductUrl ? { vendorProductUrl } : {}),
+                    ...(alternateVendors.length > 0 ? { alternateVendors } : {}),
+                };
+            }));
+
+            recommendation.revisedLineItems = mergedResult.lineItems;
+            const laborMins = mergedResult.updatedDurationMinutes || computeLaborDurationMinutes(mergedResult.lineItems);
+            if (laborMins > 0) {
+                recommendation.estimatedDuration = laborMins;
+            }
+        }
+
         // Service-scope check — flag requests outside the company's services for dispatcher review
         const scopeReview = buildScopeReview(description.trim(), orgProfile, recommendation, previousEstimate?.scopeReview);
         recommendation.scopeReview = scopeReview;
@@ -635,12 +744,17 @@ function buildEstimatePrompt(
     }
 
     let previousEstimateContext = '';
+    const hasExistingLineItems = Array.isArray(previousEstimate?.existingLineItems) && previousEstimate.existingLineItems.length > 0;
     if (previousEstimate) {
         const modReq = modificationRequest || previousEstimate.modificationRequest || '';
         let existingItemsText = '';
-        if (Array.isArray(previousEstimate.existingLineItems) && previousEstimate.existingLineItems.length > 0) {
+        let existingLaborHours = 0;
+        if (hasExistingLineItems) {
+            existingLaborHours = previousEstimate.existingLineItems
+                .filter((i: any) => i.type === 'labor')
+                .reduce((s: number, i: any) => s + (Number(i.quantity) || 0), 0);
             existingItemsText = previousEstimate.existingLineItems.map((item: any, idx: number) =>
-                `  ${idx + 1}. [${(item.type || 'MATERIAL').toUpperCase()}] ${item.description} (Qty: ${item.quantity || 1}, Rate/Price: $${item.unitPrice || item.baseCost || 0})`
+                `  ${idx + 1}. [id="${item.id || `item-${idx}`}"] [${(item.type || 'material').toUpperCase()}] "${item.description}" | Qty: ${item.quantity || 1} ${item.unit || 'each'} | Unit Price: $${Number(item.unitPrice || item.baseCost || 0).toFixed(2)} | Total: $${Number(item.total ?? ((item.quantity || 1) * (item.unitPrice || 0))).toFixed(2)}${item.vendorName ? ` | Vendor: ${item.vendorName}` : ''}`
             ).join('\n');
         } else if (Array.isArray(previousEstimate.partsNeeded) && previousEstimate.partsNeeded.length > 0) {
             existingItemsText = previousEstimate.partsNeeded.map((p: any, idx: number) =>
@@ -648,28 +762,32 @@ function buildEstimatePrompt(
             ).join('\n');
         }
 
-        previousEstimateContext = `\n\n**EXISTING BASELINE QUOTE BEING REFINED / MODIFIED:**
+        const effectiveDurationMins = existingLaborHours > 0
+            ? Math.round(existingLaborHours * 60)
+            : (previousEstimate.estimatedDuration || 60);
+
+        previousEstimateContext = `\n\n**EXISTING BASELINE QUOTE BEING REFINED / MODIFIED (INCLUDES TECHNICIAN EDITS):**
 - Baseline Diagnosis: ${previousEstimate.diagnosis || 'Standard service'}
 - Baseline Solution: ${previousEstimate.solution || 'Standard installation/repair'}
-- Baseline Duration: ${previousEstimate.estimatedDuration || 60} minutes
-- Current Line Items in Quote:
+- Baseline Labor on Quote: ${existingLaborHours > 0 ? `${existingLaborHours} hours (${effectiveDurationMins} minutes)` : `${effectiveDurationMins} minutes`}
+- Current Line Items in Quote (with exact IDs & technician-configured pricing):
 ${existingItemsText || '  (None listed)'}
 
-${modReq ? `**CUSTOMER / USER REQUESTED MODIFICATION:**\n"${modReq}"\n` : ''}
-**MANDATORY QUOTE REFINEMENT INSTRUCTIONS:**
-1. DO NOT discard or reset this quote! You are modifying the EXISTING baseline quote above.
-2. If the user asks to change the quantity or count of any item (e.g. "change from 2 shower heads to 1 shower head", "only 1 instead of 2", "change to 3 outlets", "half the quantity"):
-   - You MUST update the quantity of that item in partsNeeded to the EXACT requested count (e.g. quantity: 1).
-   - Adjust labor hours / estimatedDuration accordingly to match the new quantity.
-3. If the user asks for a larger or different unit/capacity/model (e.g. "larger ac unit", "12,000 BTU unit", "higher tonnage"):
-   - Replace the previous unit line item with the requested larger/upgraded unit and realistic retail cost.
-   - Retain all necessary installation materials, mounting brackets, electrical disconnects, whips, and weather seals (scaling them up if needed).
-4. If the user asks to add an item or service (e.g. "add surge protector", "include whip"):
-   - Keep all existing quote parts and ADD the newly requested item(s) to partsNeeded.
-5. If the user asks to remove an item or adjust hours:
-   - Remove the specified item, or adjust estimatedDuration to reflect the requested hours.
-6. Return the FULL, COMPLETE list of ALL parts needed (both retained parts and newly added/modified parts) in "partsNeeded".
-7. Update "diagnosis" and "solution" to reflect the refinement including the requested modification.`;
+${modReq ? `**CUSTOMER / TECHNICIAN MODIFICATION REQUEST:**\n"${modReq}"\n` : ''}
+**MANDATORY TECH-AWARE REFINEMENT RULES (READ CAREFULLY):**
+1. DO NOT discard, replace, or reset the technician's chosen fixtures, rates, vendors, or custom fees/discounts unless the request explicitly asks to change or remove them!
+2. **PROPORTIONAL SCALING RULE (CRITICAL):** Inspect the existing line items above first. Suppose the current quote covers 1 unit of work (e.g., 1 outlet at ${existingLaborHours > 0 ? `${existingLaborHours} hours` : '2 hours'} labor, 1 duplex outlet, 1 wall plate) and the request asks to add more of that same work (e.g., "add 1 more outlet in a separate room" -> 2 outlets total = 2x, OR "change to 3 outlets" = 3x, OR "reduce from 2 to 1" = 0.5x):
+   - Scale the EXISTING labor item's "quantity" proportionally (e.g., 2 hours * 2 = 4 hours) using its existing hourly rate ("unitPriceChanged": false).
+   - Scale the matching EXISTING fixture/material line items' "quantity" proportionally (e.g., Outlet Qty 1 -> 2, Wall Plate Qty 1 -> 2) keeping the technician's EXACT description and unitPrice ("descriptionChanged": false, "unitPriceChanged": false).
+   - Keep shared bulk consumables (like 1 roll of electrical tape or 1 tube of caulk) at quantity 1 unless more is strictly consumed, and keep unrelated/custom fees, travel, or discounts as "keep".
+   - DO NOT randomly invent extra hardware (like adding a Square D circuit breaker or upgrading a standard 15A duplex outlet to a GFCI receptacle) unless the request explicitly asks for a new circuit/breaker/GFCI upgrade!
+3. If the user asks to add a DIFFERENT new item/task (e.g., "also add a dimmer switch" or "add surge protector"):
+   - Keep all matching baseline items ("action": "keep"), add additional labor hours ONLY if extra work time is required (by updating the existing labor item's hours cleanly or adding a clear incremental labor line), and add the new material(s) with "action": "add".
+4. If the user asks for an exclusive scope replacement ("only X instead of Y", "change from X to Y"):
+   - Mark superseded items with "action": "remove" (referencing their "existingId"), adjust labor hours appropriately, and add only the requested replacement items.
+5. **EVERY existing line item ID from Current Line Items MUST appear in "revisedLineItems" with "action": "keep" | "update" | "remove"** (never omit an existing ID silently).
+6. Set "estimatedDuration" to match the total updated labor hours * 60 (for example, 4 total labor hours -> estimatedDuration: 240).
+7. Also return "partsNeeded" reflecting the updated materials, and update "diagnosis", "solution", "customerSummary", and "updatedScopeOfWork" to reflect the complete revised job cleanly.`;
     }
 
     const effectiveDescription = modificationRequest
@@ -749,6 +867,7 @@ ${buildScopeRelevancePromptRules(effectiveDescription, orgProfile?.industry)}
   },
   "diagnosis": "Brief diagnosis of the likely issue (2-3 sentences)",
   "solution": "Step-by-step recommended solution (3-5 steps)",
+  "customerSummary": "High-level 1-2 sentence customer-facing overview of what work will be performed and why (plain language, NO step-by-step tech instructions, NO tool/LOTO jargon)",
   "partsNeeded": [
     {"name": "Repair part or consumable name", "estimatedCost": 15.50, "quantity": 1}
   ],
@@ -756,6 +875,25 @@ ${buildScopeRelevancePromptRules(effectiveDescription, orgProfile?.industry)}
   "estimatedDuration": 90,
   "confidence": 0.85,
   "safetyWarnings": ["Warning 1", "Warning 2"],
+  ${hasExistingLineItems ? `"isAdditiveModification": true,
+  "modificationSummary": "1-sentence summary of what was adjusted from the baseline quote",
+  "updatedScopeOfWork": "Complete updated internal scope description incorporating the modification",
+  "revisedLineItems": [
+    {
+      "existingId": "exact id from Current Line Items above, or null if brand new item",
+      "action": "keep|update|add|remove",
+      "type": "labor|material|equipment|travel|fee|discount",
+      "description": "Item description (exact baseline description if keep/update)",
+      "descriptionChanged": false,
+      "quantity": 1,
+      "unit": "hours|each|kit|roll|flat",
+      "unitPrice": 100,
+      "unitPriceChanged": false,
+      "estimatedCost": 25.00,
+      "taxable": true,
+      "isOptional": false
+    }
+  ],` : ''}
   ${SERVICE_SCOPE_JSON_SCHEMA}
 }
 
@@ -965,13 +1103,14 @@ export const autoAnalyzeNewJob = functions.firestore
 
                 // Labor item (calibrated from company's configured hourly rate)
                 const durationMinutes = recommendation.estimatedDuration || 60;
-                const hours = durationMinutes / 60;
+                const hours = Math.round((durationMinutes / 60) * 100) / 100;
                 const laborRate = orgProfile?.rateCard?.baseHourlyRate || 120;
                 const laborTotal = Math.round(hours * laborRate * 100) / 100;
                 lineItems.push({
                     description: `${job.request?.type || 'Service'} Labor`,
-                    quantity: 1,
-                    unitPrice: laborTotal,
+                    quantity: hours,
+                    unit: 'hours',
+                    unitPrice: laborRate,
                     total: laborTotal,
                     type: 'labor'
                 });
@@ -1013,6 +1152,8 @@ export const autoAnalyzeNewJob = functions.firestore
                     org_id: orgId,
                     jobId: jobId,
                     status: 'approved',
+                    presentationMode: orgData?.settings?.defaultQuotePresentationMode || 'detailed',
+                    messageDetailMode: orgData?.settings?.defaultQuoteMessageDetailMode || 'link_only',
                     lineItems,
                     total: Math.round(total * 100) / 100,
                     tax: 0,
@@ -1295,6 +1436,7 @@ ${buildScopeRelevancePromptRules(job.request?.description || '', orgProfile?.ind
   },
   "diagnosis": "Brief diagnosis of the likely issue (2-3 sentences)",
   "solution": "Step-by-step recommended solution (3-5 steps)",
+  "customerSummary": "High-level 1-2 sentence customer-facing overview of what work will be performed and why (plain language, NO step-by-step tech instructions, NO tool/LOTO jargon)",
   "partsNeeded": [
     {"name": "Repair part or consumable name", "estimatedCost": 15.50, "quantity": 1, "essential": true}
   ],
@@ -1487,6 +1629,7 @@ function parseAIResponse(text: string, inventory: any[], jobDescription: string 
         return {
             diagnosis: parsed.diagnosis || 'Analysis pending',
             solution: parsed.solution || 'See job details for more information',
+            customerSummary: parsed.customerSummary ? String(parsed.customerSummary).trim() : undefined,
             partsNeeded,
             toolsNeeded: parsed.toolsNeeded || [],
             estimatedDuration: parsed.estimatedDuration || 60,
@@ -1496,6 +1639,16 @@ function parseAIResponse(text: string, inventory: any[], jobDescription: string 
             jobClassification: parsed.jobClassification || undefined,
             serviceScope: parsed.serviceScope && typeof parsed.serviceScope === 'object'
                 ? { inScope: parsed.serviceScope.inScope !== false, reason: String(parsed.serviceScope.reason || '') }
+                : undefined,
+            revisedLineItems: Array.isArray(parsed.revisedLineItems) ? parsed.revisedLineItems : undefined,
+            updatedScopeOfWork: typeof parsed.updatedScopeOfWork === 'string' && parsed.updatedScopeOfWork.trim()
+                ? parsed.updatedScopeOfWork.trim()
+                : undefined,
+            modificationSummary: typeof parsed.modificationSummary === 'string' && parsed.modificationSummary.trim()
+                ? parsed.modificationSummary.trim()
+                : undefined,
+            isAdditiveModification: typeof parsed.isAdditiveModification === 'boolean'
+                ? parsed.isAdditiveModification
                 : undefined,
         };
     } catch (error) {

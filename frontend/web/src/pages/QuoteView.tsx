@@ -4,8 +4,8 @@ import { useAuth } from '../auth/AuthProvider';
 import { doc, getDoc, updateDoc, serverTimestamp, addDoc, collection, onSnapshot } from 'firebase/firestore';
 import { db, functions } from '../firebase';
 import { httpsCallable } from 'firebase/functions';
-import { Quote } from '../types';
-import { formatCustomerScopeOfWork, generateQuoteTerms, isQuotePendingTechReview, isTermsAgreementRequired, OrgTermsConfig, resolveQuoteTerms } from '../lib/quoteTerms';
+import { Quote, QuotePresentationMode, QuoteMessageDetailMode } from '../types';
+import { buildCustomerQuoteBreakdown, buildCustomerQuoteSubmissionEntries, formatCustomerLineItemDescription, formatCustomerScopeOfWork, generateQuoteTerms, getQuoteModificationSummary, getVisibleCustomerMessages, isInternalOnlyLineItem, isQuotePendingTechReview, isTermsAgreementRequired, OrgTermsConfig, resolveQuoteTerms } from '../lib/quoteTerms';
 import { QuoteJobTimeline } from '../components/QuoteJobTimeline';
 import { getCachedJurisdictionTerms, applyQuoteSpecificValues } from '../lib/quoteTermsCache';
 import { InlineAIQuotePanel } from '../components/InlineAIQuotePanel';
@@ -13,6 +13,7 @@ import { ScopeReviewAccordion, ScopeVersionItem } from '../components/ScopeRevie
 import { ScopeReviewBanner } from '../components/ScopeReviewBanner';
 import { approveQuote, declineQuote, getCustomerPortalBaseUrl, proposeQuoteChanges } from '../lib/quoteService';
 import { formatSafeDateLabel } from '../lib/jobStage';
+import { fetchPublicPortalOrg } from '../lib/publicPortalLookup';
 import toast from 'react-hot-toast';
 import {
     FileText,
@@ -361,9 +362,10 @@ export const QuoteView: React.FC = () => {
                 customerNotes: updatedNotes
             });
             setNoteInput('');
+            toast.success(isInternal ? 'Note added to quote.' : 'Note sent to your technician!');
         } catch (err) {
             console.error('Error adding note:', err);
-            alert('Failed to add note. Please try again.');
+            toast.error('Failed to add note. Please try again.');
         } finally {
             setSubmittingNote(false);
         }
@@ -499,9 +501,9 @@ export const QuoteView: React.FC = () => {
 
             if (quoteData.org_id) {
                 try {
-                    const orgSnap = await withTimeout(getDoc(doc(db, 'organizations', quoteData.org_id)), 5000);
-                    if (orgSnap && orgSnap.exists()) {
-                        const orgData = orgSnap.data() as any;
+                    const orgRes = await withTimeout(fetchPublicPortalOrg({ orgId: quoteData.org_id }), 5000);
+                    const orgData = orgRes?.found ? orgRes.organization : null;
+                    if (orgData) {
                         if (orgData?.slug) {
                             setOrgSlug(orgData.slug);
                         } else if (orgData?.portalConfig?.slug) {
@@ -938,6 +940,9 @@ export const QuoteView: React.FC = () => {
         return { originalScopeItem: orig, modifiedScopeItems: modItems };
     }, [quote]);
 
+    const modificationSummary = useMemo(() => getQuoteModificationSummary(quote), [quote]);
+    const quoteBreakdown = useMemo(() => buildCustomerQuoteBreakdown(quote, { isInternal }), [quote, isInternal]);
+
     const isUrgent = linkedJob?.priority === 'critical' || linkedJob?.priority === 'high' || quote?.priority === 'critical' || quote?.priority === 'high';
 
     const getMinDate = () => {
@@ -1075,8 +1080,10 @@ export const QuoteView: React.FC = () => {
 
     const handleProposeChanges = async () => {
         if (!quote || !token) return;
-        if (!proposeMessage.trim()) {
-            alert('Please enter your proposed changes');
+        const proposedText = proposeMessage.trim();
+        const extraNoteText = noteInput.trim();
+        if (!proposedText) {
+            toast.error('Please enter your proposed changes');
             return;
         }
 
@@ -1085,23 +1092,32 @@ export const QuoteView: React.FC = () => {
             const { proposeQuoteChanges } = await import('../lib/quoteService');
             await proposeQuoteChanges({
                 quoteId: token,
-                customerNotes: proposeMessage.trim()
+                customerNotes: proposedText,
+                ...(extraNoteText ? { technicianNote: extraNoteText } : {}),
+            });
+
+            const submission = buildCustomerQuoteSubmissionEntries({
+                existingNotes: quote.customerNotes,
+                technicianNote: extraNoteText,
+                proposedChange: proposedText,
             });
 
             setQuote({
                 ...quote,
                 status: 'tech_review',
-                customerNotes: [...(quote.customerNotes || []), {
-                    text: proposeMessage.trim(),
-                    author: 'customer',
-                    createdAt: new Date().toISOString()
-                }]
+                customerNotes: submission.nextNotes,
             });
             setShowProposeForm(false);
             setProposeMessage('');
+            if (extraNoteText) {
+                setNoteInput('');
+                toast.success('Proposed changes and technician note sent! We will update your quote shortly.');
+            } else {
+                toast.success('Proposed changes sent! Our technician will review and send an updated quote.');
+            }
         } catch (err) {
             console.error('Error proposing changes:', err);
-            alert('Failed to submit proposed changes. Please try again.');
+            toast.error('Failed to submit proposed changes. Please try again.');
         } finally {
             setSubmitting(false);
         }
@@ -1248,23 +1264,11 @@ export const QuoteView: React.FC = () => {
                         {/* Scope of Work */}
                         <div className="p-6 border-b">
                             <h2 className="font-semibold text-gray-900 mb-2">Scope of Request</h2>
-                            <p className="text-gray-700 whitespace-pre-wrap">{(() => {
-                                const scope = quote.scopeOfWork || '';
-                                let requestText = '';
-                                const customerRequestMatch = scope.match(/Customer Request:\s*([\s\S]*?)$/i);
-                                if (customerRequestMatch) {
-                                    requestText = customerRequestMatch[1].trim();
-                                } else if (!scope.includes('Proposed Work:') && !scope.includes('Assessment:')) {
-                                    requestText = scope;
-                                } else {
-                                    requestText = scope
-                                        .replace(/Assessment:[\s\S]*?(?=\n\n|Customer Request:|$)/i, '')
-                                        .replace(/\nProposed Work:[\s\S]*?(?=\nCustomer Request:|$)/i, '')
-                                        .replace(/\nSafety Notes:[\s\S]*/i, '')
-                                        .trim();
-                                }
-                                return cleanDescription(requestText) || 'Service and repair as requested.';
-                            })()}</p>
+                            <p className="text-gray-700 whitespace-pre-wrap">
+                                {isInternal
+                                    ? (cleanDescription(quote.scopeOfWork || '') || 'Service and repair as requested.')
+                                    : formatCustomerScopeOfWork(quote, 'Service and repair as requested.')}
+                            </p>
                         </div>
 
 
@@ -1387,7 +1391,7 @@ export const QuoteView: React.FC = () => {
                                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                                     }`}
                             >
-                                <FileText className="w-4 h-4" /> 1. Review Quote & Details
+                                <FileText className="w-4 h-4" /> 1. Review Quote &amp; Details
                             </button>
                             <button
                                 onClick={() => setActiveTab('approve')}
@@ -1396,7 +1400,7 @@ export const QuoteView: React.FC = () => {
                                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                                     }`}
                             >
-                                <CheckCircle className="w-4 h-4" /> 2. Schedule & Sign
+                                <CheckCircle className="w-4 h-4" /> 2. Schedule &amp; Sign
                             </button>
                         </div>
                     )}
@@ -1409,6 +1413,28 @@ export const QuoteView: React.FC = () => {
                         <div className="flex-1">
                             <p className="font-semibold text-green-900">Quote Approved</p>
                             <p className="text-sm text-green-700">Thank you! Your technician has been notified and will confirm your schedule shortly.</p>
+                        </div>
+                    </div>
+                )}
+
+                {!isInternal && isInTechReview && (
+                    <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-center gap-3">
+                        <Clock className="w-6 h-6 text-amber-600 flex-shrink-0" />
+                        <div className="flex-1">
+                            <p className="font-semibold text-amber-900">Change Request Submitted — Under Technician Review</p>
+                            <p className="text-sm text-amber-800">We received your requested changes and will send back an updated quote shortly. You can still leave another note or question for the technician below.</p>
+                        </div>
+                    </div>
+                )}
+
+                {!isInternal && isDeclined && (
+                    <div className="mb-6 bg-red-50 border border-red-200 rounded-xl p-4 flex items-center gap-3">
+                        <XCircle className="w-6 h-6 text-red-600 flex-shrink-0" />
+                        <div className="flex-1">
+                            <p className="font-semibold text-red-900">Quote Declined</p>
+                            <p className="text-sm text-red-700">
+                                {quote.declineReason ? `Reason: "${quote.declineReason}"` : 'You have declined this quote.'}
+                            </p>
                         </div>
                     </div>
                 )}
@@ -1491,12 +1517,21 @@ export const QuoteView: React.FC = () => {
                     </div>
                 )}
 
+                {/* Short 1-2 line summary on top for modified quotes (customer view) */}
+                {!isInternal && modificationSummary.isModified && (
+                    <div className="mb-4 bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 text-xs text-blue-900">
+                        <span className="font-bold">Updated Quote:</span>{' '}
+                        Original quote #{modificationSummary.originalQuoteNumber} (${modificationSummary.originalTotal.toFixed(2)}) updated to{' '}
+                        <strong className="font-bold">${quote.total.toFixed(2)}</strong>.
+                    </div>
+                )}
+
                 {/* Main Content Layout: Responsive 2 Columns */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                     {/* Left Column: Quote Details & Scope */}
                     <div className={`lg:col-span-7 space-y-6 ${activeTab === 'details' || !canRespond ? 'block' : 'hidden lg:block'}`}>
-                        {/* Scope of Work & Change Order Accordion */}
-                        {originalScopeItem && modifiedScopeItems.length > 0 ? (
+                        {/* Scope of Work (Internal staff see full version history accordion; customers see clean updated quote only) */}
+                        {isInternal && originalScopeItem && modifiedScopeItems.length > 0 ? (
                             <ScopeReviewAccordion
                                 originalScope={originalScopeItem}
                                 modifiedScopes={modifiedScopeItems}
@@ -1504,6 +1539,7 @@ export const QuoteView: React.FC = () => {
                                 customerName={quote.customer?.name}
                                 customerPhone={quote.customer?.phone}
                                 customerEmail={quote.customer?.email}
+                                isInternal={isInternal}
                                 onApproveCustomerScope={handleApproveCustomerScope}
                             />
                         ) : (
@@ -1567,11 +1603,81 @@ export const QuoteView: React.FC = () => {
                                     </div>
                                     <p className="text-xs text-slate-500 mt-1">Includes all parts and labor as described in scope of work.</p>
                                 </div>
+                            ) : quote.presentationMode === 'labor_itemized_parts_total' ? (
+                                <div className="space-y-4 mb-4">
+                                    {quoteBreakdown.laborItems.length > 0 && (
+                                        <div>
+                                            <p className="text-xs font-bold uppercase tracking-wider text-blue-700 mb-2">
+                                                Labor (Hours &amp; Cost)
+                                            </p>
+                                            <div className="space-y-2">
+                                                {quoteBreakdown.laborItems.map(item => (
+                                                    <div key={item.id} className="flex justify-between py-2 border-b border-slate-100 last:border-0 text-sm">
+                                                        <div>
+                                                            <p className="text-slate-800 font-medium">{item.description}</p>
+                                                            <p className="text-xs text-slate-500">
+                                                                {item.qtyUnitLabel} × ${item.unitPrice.toFixed(2)}
+                                                            </p>
+                                                        </div>
+                                                        <p className="font-semibold text-slate-900">${item.total.toFixed(2)}</p>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {quoteBreakdown.partItems.length > 0 && (
+                                        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                                            <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-200">
+                                                <span className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                                                    <Package className="w-3.5 h-3.5 text-emerald-600" />
+                                                    Parts &amp; Materials Needed ({quoteBreakdown.partItems.length})
+                                                </span>
+                                                <span className="text-sm font-bold text-slate-900">
+                                                    Parts Total: ${quoteBreakdown.partsTotal.toFixed(2)}
+                                                </span>
+                                            </div>
+                                            <ul className="space-y-1.5 text-sm text-slate-700">
+                                                {quoteBreakdown.partItems.map(part => (
+                                                    <li key={part.id} className="flex items-center justify-between gap-2">
+                                                        <span className="font-medium text-slate-800">{part.description}</span>
+                                                        <span className="text-xs text-slate-500 shrink-0">{part.qtyUnitLabel}</span>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </div>
+                                    )}
+
+                                    {quoteBreakdown.otherItems.length > 0 && (
+                                        <div className="space-y-2">
+                                            {quoteBreakdown.otherItems.map(item => (
+                                                <div key={item.id} className="flex justify-between py-2 border-b border-slate-100 last:border-0 text-sm">
+                                                    <div>
+                                                        <div className="flex items-center gap-2 flex-wrap">
+                                                            <p className="text-slate-800 font-medium">{item.description}</p>
+                                                            {item.isCompanyFunded && (
+                                                                <span className="text-[10px] font-bold px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-full">
+                                                                    Complimentary Equipment
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <p className="text-xs text-slate-500">
+                                                            {item.isCompanyFunded ? `${item.qtyUnitLabel} • Provided by contractor ($0.00)` : `${item.qtyUnitLabel} × $${item.unitPrice.toFixed(2)}`}
+                                                        </p>
+                                                    </div>
+                                                    <p className={`font-semibold ${item.isCompanyFunded ? 'text-purple-700 font-bold' : 'text-slate-900'}`}>
+                                                        {item.isCompanyFunded ? 'Included' : `$${Math.abs(item.total).toFixed(2)}`}
+                                                    </p>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
                             ) : quote.presentationMode === 'category_rollup' ? (
                                 <div className="space-y-3 mb-4">
                                     {Object.entries(
                                         quote.lineItems
-                                            .filter(i => i.type !== 'discount')
+                                            .filter(i => i.type !== 'discount' && (isInternal || !isInternalOnlyLineItem(i)))
                                             .reduce((acc, item) => {
                                                 const label = item.type.charAt(0).toUpperCase() + item.type.slice(1);
                                                 acc[label] = (acc[label] || 0) + item.total;
@@ -1586,13 +1692,16 @@ export const QuoteView: React.FC = () => {
                                 </div>
                             ) : (
                                 <div className="space-y-3 mb-4">
-                                    {quote.lineItems.map(item => {
+                                    {quote.lineItems
+                                        .filter(item => isInternal || !isInternalOnlyLineItem(item))
+                                        .map(item => {
                                         const isCompanyFunded = item.type === 'equipment' && (item.equipmentBillingType === 'company_expense' || item.unitPrice === 0);
+                                        const displayDesc = isInternal ? item.description : formatCustomerLineItemDescription(item.description);
                                         return (
                                             <div key={item.id} className="flex justify-between py-2 border-b border-slate-100 last:border-0 text-sm">
                                                 <div>
                                                     <div className="flex items-center gap-2 flex-wrap">
-                                                        <p className="text-slate-800 font-medium">{item.description}</p>
+                                                        <p className="text-slate-800 font-medium">{displayDesc}</p>
                                                         {isCompanyFunded && (
                                                             <span className="text-[10px] font-bold px-2 py-0.5 bg-purple-50 text-purple-700 border border-purple-200 rounded-full">
                                                                 Complimentary Equipment
@@ -1653,6 +1762,17 @@ export const QuoteView: React.FC = () => {
                                 )}
                             </div>
                         </div>
+
+                        {/* Short 1-2 line change request note below the updated quote (customer view) */}
+                        {!isInternal && modificationSummary.isModified && modificationSummary.requestedChange && (
+                            <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-xs text-slate-700">
+                                <span className="font-bold text-slate-900">Requested change</span>
+                                {modificationSummary.requestedChange.requestedAtLabel
+                                    ? ` (${modificationSummary.requestedChange.requestedAtLabel})`
+                                    : ''}
+                                : &ldquo;{modificationSummary.requestedChange.text}&rdquo;
+                            </div>
+                        )}
 
                         {/* Collapsible Terms & Conditions Accordion */}
                         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
@@ -1727,38 +1847,224 @@ export const QuoteView: React.FC = () => {
                             )}
                         </div>
 
-                        {/* Customer Messages / Notes */}
-                        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-                            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3 flex items-center gap-1.5">
-                                <MessageSquare className="w-4 h-4 text-blue-600" />
-                                Add Message or Note for Technician
-                            </h3>
-                            <div className="flex gap-2">
-                                <textarea
-                                    value={noteInput}
-                                    onChange={(e) => setNoteInput(e.target.value)}
-                                    placeholder="Send a message or question to the technician..."
-                                    className="flex-1 border border-slate-200 rounded-xl p-3 text-sm focus:ring-2 focus:ring-blue-500 bg-slate-50 resize-none"
-                                    rows={2}
-                                />
-                                <button
-                                    onClick={handleAddNote}
-                                    disabled={submittingNote || !noteInput.trim()}
-                                    className="px-4 bg-blue-600 text-white rounded-xl font-semibold text-sm hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-1 transition"
-                                >
-                                    {submittingNote ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                                </button>
+                        {/* Customer Messages, Technician Notes & Quote Change Requests (Step 1) */}
+                        {isInternal ? (
+                            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+                                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3 flex items-center gap-1.5">
+                                    <MessageSquare className="w-4 h-4 text-blue-600" />
+                                    Add Message or Note for Technician
+                                </h3>
+                                <div className="flex gap-2">
+                                    <textarea
+                                        value={noteInput}
+                                        onChange={(e) => setNoteInput(e.target.value)}
+                                        placeholder="Add an internal or customer-visible quote note..."
+                                        className="flex-1 border border-slate-200 rounded-xl p-3 text-sm focus:ring-2 focus:ring-blue-500 bg-slate-50 resize-none"
+                                        rows={2}
+                                    />
+                                    <button
+                                        onClick={handleAddNote}
+                                        disabled={submittingNote || !noteInput.trim()}
+                                        className="px-4 bg-blue-600 text-white rounded-xl font-semibold text-sm hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-1 transition"
+                                    >
+                                        {submittingNote ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                                    </button>
+                                </div>
                             </div>
-                        </div>
+                        ) : (
+                            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
+                                <div>
+                                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                                        <MessageSquare className="w-4 h-4 text-blue-600" />
+                                        Notes &amp; Quote Adjustments
+                                    </h3>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Send a message or question for your technician, request changes to this quote, or do both.
+                                    </p>
+                                </div>
+
+                                {/* Recent customer/tech messages thread */}
+                                {(() => {
+                                    const visibleMsgs = getVisibleCustomerMessages(quote.customerNotes);
+                                    if (visibleMsgs.length === 0) return null;
+                                    return (
+                                        <div className="space-y-2 bg-slate-50 border border-slate-200/80 rounded-xl p-3 max-h-48 overflow-y-auto">
+                                            {visibleMsgs.map((msg, i) => (
+                                                <div key={`${msg.createdAt}-${i}`} className="text-xs">
+                                                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                                                        <span className={`font-bold ${msg.author === 'customer' ? 'text-blue-700' : 'text-emerald-700'}`}>
+                                                            {msg.author === 'customer' ? 'You' : 'Technician'}
+                                                        </span>
+                                                        <span>{formatSafeDateLabel(msg.createdAt, '')}</span>
+                                                    </div>
+                                                    <p className="text-slate-700 mt-0.5 whitespace-pre-wrap">{msg.text}</p>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    );
+                                })()}
+
+                                {/* Independent Note / Message for Technician */}
+                                <div className="space-y-2">
+                                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                                        Message or Note for Technician
+                                    </label>
+                                    <textarea
+                                        value={noteInput}
+                                        onChange={(e) => setNoteInput(e.target.value)}
+                                        placeholder="Leave gate/access instructions, ask a question, or send a note to the technician..."
+                                        className="w-full border border-slate-200 rounded-xl p-3 text-sm focus:ring-2 focus:ring-blue-500 bg-slate-50 resize-none"
+                                        rows={2}
+                                    />
+                                    <div className="flex justify-end">
+                                        <button
+                                            type="button"
+                                            onClick={handleAddNote}
+                                            disabled={submittingNote || !noteInput.trim()}
+                                            className="px-4 py-2 bg-blue-600 text-white rounded-xl font-semibold text-xs hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5 transition shadow-xs"
+                                        >
+                                            {submittingNote ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                                            Send Note / Message
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* Propose Changes & Decline moved to Step 1 (before Schedule & Sign) */}
+                                {canRespond && (
+                                    <div className="pt-4 border-t border-slate-200 space-y-3">
+                                        {!showProposeForm && !showDeclineForm && (
+                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                                <div className="text-xs text-slate-600">
+                                                    <span className="font-semibold text-slate-800">Want adjustments before approving?</span>{' '}
+                                                    Request scope or pricing changes without moving to signing.
+                                                </div>
+                                                <div className="flex items-center gap-2 shrink-0">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowDeclineForm(false);
+                                                            setShowProposeForm(true);
+                                                        }}
+                                                        className="py-2 px-3.5 border border-blue-200 bg-blue-50/70 text-blue-700 rounded-xl text-xs font-bold hover:bg-blue-100 transition inline-flex items-center gap-1.5"
+                                                    >
+                                                        <Edit className="w-3.5 h-3.5" />
+                                                        Propose Changes
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowProposeForm(false);
+                                                            setShowDeclineForm(true);
+                                                        }}
+                                                        className="py-2 px-3 border border-red-200 text-red-600 rounded-xl text-xs font-semibold hover:bg-red-50 transition"
+                                                    >
+                                                        Decline
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {showProposeForm && (
+                                            <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-3">
+                                                <div>
+                                                    <h4 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                                                        <Edit className="w-4 h-4 text-amber-600" />
+                                                        Propose Changes to Quote
+                                                    </h4>
+                                                    <p className="text-xs text-slate-600 mt-0.5">
+                                                        Describe what you would like adjusted (scope, materials, pricing, or timing). Submitting sends this back to your technician for an updated quote.
+                                                    </p>
+                                                </div>
+                                                <textarea
+                                                    value={proposeMessage}
+                                                    onChange={(e) => setProposeMessage(e.target.value)}
+                                                    rows={3}
+                                                    className="w-full border border-amber-300 rounded-xl p-3 text-sm bg-white focus:ring-2 focus:ring-amber-500"
+                                                    placeholder="e.g., Can we add another outlet, remove an item, or adjust the work described?"
+                                                />
+                                                {noteInput.trim().length > 0 && (
+                                                    <p className="text-[11px] text-amber-800 font-medium">
+                                                        Your note for the technician above will also be sent along with this request.
+                                                    </p>
+                                                )}
+                                                <div className="flex gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setShowProposeForm(false)}
+                                                        className="px-4 py-2 border border-slate-300 bg-white rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                                                    >
+                                                        Cancel
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleProposeChanges}
+                                                        disabled={submitting || !proposeMessage.trim()}
+                                                        className="flex-1 py-2 px-4 bg-blue-600 text-white rounded-xl text-xs font-bold hover:bg-blue-700 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                                                    >
+                                                        {submitting ? (
+                                                            <>
+                                                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                                Submitting...
+                                                            </>
+                                                        ) : noteInput.trim().length > 0 ? (
+                                                            'Submit Proposed Changes & Note'
+                                                        ) : (
+                                                            'Submit Proposed Changes'
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {showDeclineForm && (
+                                            <div className="bg-red-50/70 border border-red-200 rounded-xl p-4 space-y-3">
+                                                <div>
+                                                    <h4 className="font-bold text-slate-900 text-sm">Decline Quote</h4>
+                                                    <p className="text-xs text-slate-600 mt-0.5">Please provide a reason for declining (optional):</p>
+                                                </div>
+                                                <textarea
+                                                    value={declineReason}
+                                                    onChange={(e) => setDeclineReason(e.target.value)}
+                                                    rows={3}
+                                                    className="w-full border border-red-200 rounded-xl p-3 text-sm bg-white focus:ring-2 focus:ring-red-400"
+                                                    placeholder="Reason for declining..."
+                                                />
+                                                <div className="flex gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setShowDeclineForm(false)}
+                                                        className="px-4 py-2 border border-slate-300 bg-white rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                                                    >
+                                                        Back
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleDecline}
+                                                        disabled={submitting}
+                                                        className="flex-1 py-2 px-4 bg-red-600 text-white rounded-xl text-xs font-bold hover:bg-red-700 disabled:opacity-50"
+                                                    >
+                                                        {submitting ? 'Declining...' : 'Confirm Decline'}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         {/* Mobile Step Switcher CTA */}
-                        {canRespond && (
+                        {!isInternal && canRespond && (
                             <div className="lg:hidden pt-2">
                                 <button
-                                    onClick={() => setActiveTab('approve')}
+                                    type="button"
+                                    onClick={() => {
+                                        setActiveTab('approve');
+                                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    }}
                                     className="w-full py-4 bg-gradient-to-r from-green-600 to-emerald-600 text-white rounded-xl font-bold text-base shadow-lg hover:from-green-700 hover:to-emerald-700 transition flex items-center justify-center gap-2"
                                 >
-                                    Continue to Schedule & Sign <CheckCircle className="w-5 h-5" />
+                                    Continue to Schedule &amp; Sign <CheckCircle className="w-5 h-5" />
                                 </button>
                             </div>
                         )}
@@ -1918,14 +2224,23 @@ export const QuoteView: React.FC = () => {
                             </div>
                         ) : canRespond ? (
                             <div className="bg-white rounded-2xl shadow-lg border-2 border-blue-500/20 p-6 sticky top-6">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setActiveTab('details');
+                                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    }}
+                                    className="lg:hidden mb-4 text-xs font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1"
+                                >
+                                    &larr; Back to 1. Review Quote &amp; Request Changes
+                                </button>
                                 <h2 className="text-xl font-bold text-slate-900 mb-1 flex items-center gap-2">
                                     <CheckCircle className="w-6 h-6 text-green-600" />
-                                    Schedule & Sign
+                                    Schedule &amp; Sign
                                 </h2>
                                 <p className="text-xs text-slate-500 mb-5">Provide your information below to confirm agreement.</p>
 
-                                {!showDeclineForm && !showProposeForm ? (
-                                    <div className="space-y-4">
+                                <div className="space-y-4">
                                         {/* Full Name */}
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
@@ -2098,64 +2413,8 @@ export const QuoteView: React.FC = () => {
                                                     Approve Quote
                                                 </button>
                                             )}
-
-                                            <div className="grid grid-cols-2 gap-2 pt-2">
-                                                <button
-                                                    onClick={() => setShowProposeForm(true)}
-                                                    className="py-2 px-3 border border-slate-200 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-50"
-                                                >
-                                                    Propose Changes
-                                                </button>
-                                                <button
-                                                    onClick={() => setShowDeclineForm(true)}
-                                                    className="py-2 px-3 border border-red-200 text-red-600 rounded-xl text-xs font-semibold hover:bg-red-50"
-                                                >
-                                                    Decline
-                                                </button>
-                                            </div>
                                         </div>
                                     </div>
-                                ) : showDeclineForm ? (
-                                    <div className="space-y-4">
-                                        <h3 className="font-bold text-slate-900">Decline Quote</h3>
-                                        <p className="text-xs text-slate-600">Please provide a reason for declining (optional):</p>
-                                        <textarea
-                                            value={declineReason}
-                                            onChange={(e) => setDeclineReason(e.target.value)}
-                                            rows={3}
-                                            className="w-full border border-slate-300 rounded-xl p-3 text-xs bg-slate-50"
-                                            placeholder="Reason for declining..."
-                                        />
-                                        <div className="flex gap-2">
-                                            <button onClick={() => setShowDeclineForm(false)} className="flex-1 py-2 border rounded-xl text-xs font-semibold text-slate-600">
-                                                Back
-                                            </button>
-                                            <button onClick={handleDecline} disabled={submitting} className="flex-1 py-2 bg-red-600 text-white rounded-xl text-xs font-bold disabled:opacity-50">
-                                                {submitting ? 'Declining...' : 'Confirm Decline'}
-                                            </button>
-                                        </div>
-                                    </div>
-                                ) : (
-                                    <div className="space-y-4">
-                                        <h3 className="font-bold text-slate-900">Propose Changes</h3>
-                                        <p className="text-xs text-slate-600">What would you like to adjust?</p>
-                                        <textarea
-                                            value={proposeMessage}
-                                            onChange={(e) => setProposeMessage(e.target.value)}
-                                            rows={4}
-                                            className="w-full border border-slate-300 rounded-xl p-3 text-xs bg-slate-50"
-                                            placeholder="e.g., Can we adjust the appointment time or line item?"
-                                        />
-                                        <div className="flex gap-2">
-                                            <button onClick={() => setShowProposeForm(false)} className="flex-1 py-2 border rounded-xl text-xs font-semibold text-slate-600">
-                                                Cancel
-                                            </button>
-                                            <button onClick={handleProposeChanges} disabled={submitting} className="flex-1 py-2 bg-blue-600 text-white rounded-xl text-xs font-bold disabled:opacity-50">
-                                                {submitting ? 'Submitting...' : 'Submit Changes'}
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
                             </div>
                         ) : null}
                     </div>
@@ -2330,6 +2589,9 @@ export const QuoteView: React.FC = () => {
                     jobId={quote.job_id}
                     scopeOfWork={formatCustomerScopeOfWork(quote, 'Service and repair as requested.')}
                     initialTermsRequired={termsCheckboxRequired}
+                    quote={quote}
+                    initialPresentationMode={quote.presentationMode as QuotePresentationMode}
+                    initialMessageDetailMode={quote.messageDetailMode as QuoteMessageDetailMode}
                     onSuccess={() => {
                         setIsSendModalOpen(false);
                     }}

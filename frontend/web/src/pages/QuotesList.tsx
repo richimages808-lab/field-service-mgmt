@@ -7,7 +7,7 @@ import {
     Edit, MessageSquare, Send, ChevronDown, ChevronUp, ArrowRight, Plus,
     User, Wrench, Bot, History, Loader2, Search, MapPin, Calendar,
     Sparkles, Clipboard, ArrowRightCircle, CheckCircle2, TrendingUp,
-    Briefcase, AlertCircle
+    Briefcase, AlertCircle, ShoppingCart
 } from 'lucide-react';
 import { useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import { formatDistanceToNowStrict, format } from 'date-fns';
@@ -15,7 +15,40 @@ import { QuoteJobTimeline, buildTimeline } from '../components/QuoteJobTimeline'
 import { DeleteReasonModal } from '../components/DeleteReasonModal';
 import { canUserDelete, deleteQuoteWithAudit } from '../lib/deletionService';
 import { Trash2 } from 'lucide-react';
-import { Job } from '../types';
+import { Job, OrgWorkflowSettings } from '../types';
+import { useOrgWorkflow } from '../lib/workflowSettings';
+import { getApprovedQuoteProgress, type QuoteNextStepAction } from '../lib/jobStage';
+
+const APPROVED_TONE_STYLES = {
+    emerald: {
+        actionBtn: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+        nextContainer: 'bg-emerald-50/70 hover:bg-emerald-100/70 border-emerald-200 hover:border-emerald-300 text-emerald-950',
+        nextLabel: 'text-emerald-900',
+        nextText: 'text-emerald-950',
+        iconClass: 'text-emerald-600',
+    },
+    amber: {
+        actionBtn: 'bg-amber-600 hover:bg-amber-700 text-white',
+        nextContainer: 'bg-amber-50/80 hover:bg-amber-100/80 border-amber-200 hover:border-amber-300 text-amber-950',
+        nextLabel: 'text-amber-900',
+        nextText: 'text-amber-950',
+        iconClass: 'text-amber-600',
+    },
+    blue: {
+        actionBtn: 'bg-blue-600 hover:bg-blue-700 text-white',
+        nextContainer: 'bg-blue-50/70 hover:bg-blue-100/70 border-blue-200 hover:border-blue-300 text-blue-950',
+        nextLabel: 'text-blue-900',
+        nextText: 'text-blue-950',
+        iconClass: 'text-blue-600',
+    },
+    slate: {
+        actionBtn: 'bg-slate-600 hover:bg-slate-700 text-white',
+        nextContainer: 'bg-slate-50/80 hover:bg-slate-100/80 border-slate-200 hover:border-slate-300 text-slate-900',
+        nextLabel: 'text-slate-700',
+        nextText: 'text-slate-900',
+        iconClass: 'text-slate-600',
+    },
+} as const;
 
 interface QuoteNote {
     text: string;
@@ -43,6 +76,9 @@ interface Quote {
         unitPrice: number;
         total: number;
         type?: string;
+        isOptional?: boolean;
+        queuedForProcurement?: boolean;
+        equipmentBillingType?: string;
     }>;
     scopeOfWork?: string;
     subtotal: number;
@@ -56,6 +92,18 @@ interface Quote {
     validUntil?: Timestamp;
     sentAt?: Timestamp;
     approvedAt?: Timestamp;
+    declinedAt?: Timestamp;
+    depositCondition?: string;
+    agreement?: {
+        requiresDeposit?: boolean;
+        depositAmount?: number;
+        depositPercent?: number;
+        depositPaid?: boolean;
+        depositPaidAt?: Timestamp | any;
+        depositPaymentMethod?: string;
+        depositPaymentIntentId?: string;
+        depositCheckoutSessionId?: string;
+    };
     customerNotes?: QuoteNote[];
     createdBy?: string;
 }
@@ -155,13 +203,14 @@ const PRIORITY_STYLES: Record<string, { bg: string; text: string; border: string
 const QuoteCard: React.FC<{
     quote: Quote;
     job?: Job;
+    workflow?: OrgWorkflowSettings;
     isExpanded: boolean;
     onToggle: () => void;
     onNavigate: (path: string) => void;
     canDelete?: boolean;
     onDelete?: (quote: Quote) => void;
     orgSlug?: string;
-}> = ({ quote, job, isExpanded, onToggle, onNavigate, canDelete, onDelete, orgSlug }) => {
+}> = ({ quote, job, workflow, isExpanded, onToggle, onNavigate, canDelete, onDelete, orgSlug }) => {
     const basePath = orgSlug ? `/${orgSlug}` : '';
     const config = STATUS_CONFIG[quote.status] || STATUS_CONFIG.draft;
     const [invoicesData, setInvoicesData] = useState<any[]>([]);
@@ -196,6 +245,11 @@ const QuoteCard: React.FC<{
         }
     }, [quote, job, invoicesData]);
     const isReview = quote.status === 'tech_review';
+    const approvedProgress = useMemo(() => {
+        if (quote.status !== 'approved') return null;
+        const invoiceStatus = invoicesData?.[0]?.status || (job as any)?.invoice_status || (job as any)?.invoiceStatus;
+        return getApprovedQuoteProgress(quote, job, { workflow, invoiceStatus });
+    }, [quote, job, workflow, invoicesData]);
     const messageCount = timeline.filter(e => e.type === 'message').length;
     const lastCustomerMsg = [...timeline].reverse().find(e => e.type === 'message' && e.author === 'customer');
     const lastTechMsg = [...timeline].reverse().find(e => e.type === 'message' && e.author === 'tech');
@@ -258,6 +312,27 @@ const QuoteCard: React.FC<{
         let nextTextStyle = 'text-blue-950';
         let nextTooltip = 'Open quote editor to finalize line items and pricing';
         let showAutoRefineQuickAction = false;
+        let secondaryAction: {
+            label: string;
+            url: string;
+            style: string;
+            tooltip: string;
+            icon?: React.ReactNode;
+        } | undefined = undefined;
+
+        const resolveActionUrl = (act: QuoteNextStepAction, linkedJobId?: string): string => {
+            if (act.destination === 'purchase_orders' && linkedJobId) {
+                const tab = act.id === 'order_parts' ? 'materials' : 'active';
+                return `${basePath}/purchase-orders?tab=${tab}&jobId=${linkedJobId}${quote.id ? `&quoteId=${quote.id}` : ''}`;
+            }
+            if (act.destination === 'calendar' && linkedJobId) {
+                return `${basePath}/calendar?scheduleJobId=${linkedJobId}`;
+            }
+            if (act.destination === 'job' && linkedJobId) {
+                return `${basePath}/jobs/${linkedJobId}`;
+            }
+            return `${basePath}/quotes/${quote.id}`;
+        };
 
         if (quote.status === 'tech_review') {
             lastAction = lastCustomerMsg
@@ -299,20 +374,43 @@ const QuoteCard: React.FC<{
             nextTooltip = 'View quote details and delivery status';
             lastIcon = <Send className="w-3.5 h-3.5 text-blue-600" />;
             nextIcon = <Clock className="w-3.5 h-3.5 text-blue-600" />;
-        } else if (quote.status === 'approved') {
-            lastAction = quote.approvedAt ? `Customer approved on ${format(quote.approvedAt.toDate ? quote.approvedAt.toDate() : new Date(), 'MMM d')}` : 'Customer approved proposal';
-            nextStep = job?.status === 'scheduled'
-                ? 'Job is scheduled on timeline'
-                : 'Collect deposit & auto-schedule technician';
-            nextUrl = (job?.id || quote.job_id || quote.jobId) ? `${basePath}/jobs/${job?.id || quote.job_id || quote.jobId}` : `${basePath}/quotes/${quote.id}`;
-            actionBtnText = (job?.id || quote.job_id || quote.jobId) ? 'Open Job' : 'View Quote';
-            actionBtnStyle = 'bg-emerald-600 hover:bg-emerald-700 text-white';
-            nextContainerStyle = 'bg-emerald-50/70 hover:bg-emerald-100/70 border-emerald-200 hover:border-emerald-300 text-emerald-950';
-            nextLabelStyle = 'text-emerald-900';
-            nextTextStyle = 'text-emerald-950';
-            nextTooltip = (job?.id || quote.job_id || quote.jobId) ? 'Open linked job dispatch and scheduling' : 'View approved quote';
+        } else if (quote.status === 'approved' && approvedProgress) {
+            const linkedJobId = job?.id || quote.job_id || quote.jobId;
+            const toneStyle = APPROVED_TONE_STYLES[approvedProgress.tone];
+            const actions = approvedProgress.actions;
+            const primaryAction = actions[actions.length - 1];
+            const secAction = actions.length > 1 ? actions[0] : undefined;
+
+            lastAction = approvedProgress.lastAction;
+            nextStep = approvedProgress.nextStep;
+            nextUrl = resolveActionUrl(primaryAction, linkedJobId);
+            actionBtnText = primaryAction.label;
+            actionBtnStyle = APPROVED_TONE_STYLES[primaryAction.tone].actionBtn;
+            nextContainerStyle = toneStyle.nextContainer;
+            nextLabelStyle = toneStyle.nextLabel;
+            nextTextStyle = toneStyle.nextText;
+            nextTooltip = primaryAction.tooltip;
+            if (secAction) {
+                secondaryAction = {
+                    label: secAction.label,
+                    url: resolveActionUrl(secAction, linkedJobId),
+                    style: APPROVED_TONE_STYLES[secAction.tone].actionBtn,
+                    tooltip: secAction.tooltip,
+                    icon: secAction.destination === 'purchase_orders'
+                        ? <ShoppingCart className="w-3 h-3" />
+                        : undefined,
+                };
+            }
             lastIcon = <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />;
-            nextIcon = <Calendar className="w-3.5 h-3.5 text-emerald-600" />;
+            nextIcon = approvedProgress.deposit.pending
+                ? <DollarSign className={`w-3.5 h-3.5 ${toneStyle.iconClass}`} />
+                : approvedProgress.stageKey === 'waiting'
+                    ? <AlertTriangle className={`w-3.5 h-3.5 ${toneStyle.iconClass}`} />
+                    : (approvedProgress.stageKey === 'dispatched' || approvedProgress.stageKey === 'en_route' || approvedProgress.stageKey === 'on_site')
+                        ? <Wrench className={`w-3.5 h-3.5 ${toneStyle.iconClass}`} />
+                        : approvedProgress.stageKey === 'paid'
+                            ? <CheckCircle2 className={`w-3.5 h-3.5 ${toneStyle.iconClass}`} />
+                            : <Calendar className={`w-3.5 h-3.5 ${toneStyle.iconClass}`} />;
         } else if (quote.status === 'declined' || quote.status === 'rejected') {
             lastAction = 'Customer declined quote';
             nextStep = 'Follow up with customer or archive record';
@@ -340,9 +438,10 @@ const QuoteCard: React.FC<{
             nextLabelStyle,
             nextTextStyle,
             nextTooltip,
-            showAutoRefineQuickAction
+            showAutoRefineQuickAction,
+            secondaryAction
         };
-    }, [quote, job, lastCustomerMsg, lastTechMsg, basePath]);
+    }, [quote, job, lastCustomerMsg, lastTechMsg, basePath, approvedProgress]);
 
     const priority = quote.priority || job?.priority;
     const priorityStyle = priority ? PRIORITY_STYLES[priority] : null;
@@ -447,6 +546,46 @@ const QuoteCard: React.FC<{
                             {config.label}
                         </span>
 
+                        {/* Deposit Status Pill */}
+                        {approvedProgress?.deposit.required && (
+                            <span
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold border shadow-xs ${
+                                    approvedProgress.deposit.paid
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                                title={
+                                    approvedProgress.deposit.paid
+                                        ? `Deposit collected${approvedProgress.deposit.paymentMethod ? ` via ${approvedProgress.deposit.paymentMethod}` : ''}`
+                                        : 'Deposit payment required before scheduling'
+                                }
+                            >
+                                {approvedProgress.deposit.paid ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                    <DollarSign className="w-3.5 h-3.5 text-amber-600" />
+                                )}
+                                {approvedProgress.deposit.paid
+                                    ? `${approvedProgress.deposit.amount > 0 ? `$${approvedProgress.deposit.amount.toFixed(2)} ` : ''}${approvedProgress.deposit.isPaidEstimate ? 'Fee Paid' : 'Deposit Paid'}`
+                                    : `${approvedProgress.deposit.amount > 0 ? `$${approvedProgress.deposit.amount.toFixed(2)} ` : ''}${approvedProgress.deposit.isPaidEstimate ? 'Fee Due' : 'Deposit Due'}`}
+                            </span>
+                        )}
+
+                        {/* Direct Edit Quote (Job Scope & Quote Studio) Button */}
+                        <button
+                            type="button"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                const linkedJobId = job?.id || quote.job_id || quote.jobId;
+                                onNavigate(linkedJobId ? `${basePath}/jobs/${linkedJobId}` : `${basePath}/quotes/${quote.id}/edit`);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-blue-700 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200 rounded-lg transition-all shadow-2xs cursor-pointer"
+                            title={job?.id || quote.job_id || quote.jobId ? 'Open Job & Scope Quote Studio' : 'Edit quote details'}
+                        >
+                            <Edit className="w-3.5 h-3.5" />
+                            <span>Edit Quote</span>
+                        </button>
+
                         {/* Direct View Full Quote Button */}
                         <button
                             type="button"
@@ -493,21 +632,21 @@ const QuoteCard: React.FC<{
                         </div>
                     </div>
 
-                    {/* Next Step Action Button */}
+                    {/* Next Step Action Button(s) */}
                     <div
                         onClick={(e) => {
                             e.stopPropagation();
-                            if (workflowSteps.nextUrl) {
+                            if (!workflowSteps.secondaryAction && workflowSteps.nextUrl) {
                                 onNavigate(workflowSteps.nextUrl);
                             }
                         }}
                         className={`flex items-center justify-between gap-2 p-2 rounded-lg border transition-all duration-150 select-none ${
                             workflowSteps.nextUrl
-                                ? 'cursor-pointer hover:shadow-xs ' + workflowSteps.nextContainerStyle
+                                ? `${workflowSteps.secondaryAction ? '' : 'cursor-pointer '}hover:shadow-xs ` + workflowSteps.nextContainerStyle
                                 : 'bg-blue-50/60 border-blue-100'
                         }`}
-                        title={workflowSteps.nextTooltip || 'Click to open next action'}
-                        role={workflowSteps.nextUrl ? 'button' : undefined}
+                        title={workflowSteps.secondaryAction ? 'Choose the next step for this order' : (workflowSteps.nextTooltip || 'Click to open next action')}
+                        role={!workflowSteps.secondaryAction && workflowSteps.nextUrl ? 'button' : undefined}
                     >
                         <div className="flex items-center gap-2 min-w-0 flex-1">
                             <span className="flex-shrink-0">{workflowSteps.nextIcon}</span>
@@ -522,7 +661,7 @@ const QuoteCard: React.FC<{
                         </div>
 
                         {workflowSteps.nextUrl && (
-                            <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <div className="flex items-center gap-1.5 flex-shrink-0 flex-wrap justify-end">
                                 {workflowSteps.showAutoRefineQuickAction && workflowSteps.autoRefineUrl && (
                                     <button
                                         type="button"
@@ -537,6 +676,21 @@ const QuoteCard: React.FC<{
                                         <span>Auto-Refine</span>
                                     </button>
                                 )}
+                                {workflowSteps.secondaryAction && (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            onNavigate(workflowSteps.secondaryAction!.url);
+                                        }}
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold shadow-xs transition-colors cursor-pointer ${workflowSteps.secondaryAction.style}`}
+                                        title={workflowSteps.secondaryAction.tooltip}
+                                    >
+                                        {workflowSteps.secondaryAction.icon}
+                                        <span>{workflowSteps.secondaryAction.label}</span>
+                                        <ArrowRight className="w-3 h-3" />
+                                    </button>
+                                )}
                                 <button
                                     type="button"
                                     onClick={(e) => {
@@ -544,6 +698,7 @@ const QuoteCard: React.FC<{
                                         onNavigate(workflowSteps.nextUrl);
                                     }}
                                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold shadow-xs transition-colors cursor-pointer ${workflowSteps.actionBtnStyle}`}
+                                    title={workflowSteps.nextTooltip}
                                 >
                                     <span>{workflowSteps.actionBtnText}</span>
                                     <ArrowRight className="w-3 h-3" />
@@ -566,6 +721,13 @@ const QuoteCard: React.FC<{
                                 <span className="text-gray-500">• Status: <strong className="text-gray-700 capitalize">{job.status}</strong></span>
                                 {job.assigned_tech_name && (
                                     <span className="text-gray-500">• Tech: <strong className="text-indigo-600">{job.assigned_tech_name}</strong></span>
+                                )}
+                                {approvedProgress?.deposit.required && (
+                                    <span className={`font-semibold ${approvedProgress.deposit.paid ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                        • {approvedProgress.deposit.paid
+                                            ? `${approvedProgress.deposit.isPaidEstimate ? 'Estimate Fee Paid' : 'Deposit Paid'}${approvedProgress.deposit.amount > 0 ? ` ($${approvedProgress.deposit.amount.toFixed(2)})` : ''}`
+                                            : `${approvedProgress.deposit.isPaidEstimate ? 'Estimate Fee Due' : 'Deposit Due'}${approvedProgress.deposit.amount > 0 ? ` ($${approvedProgress.deposit.amount.toFixed(2)})` : ''}`}
+                                    </span>
                                 )}
                             </div>
                             <button
@@ -657,6 +819,7 @@ const QuoteCard: React.FC<{
 // ── Main QuotesList Component ─────────────────────────────────────────────────
 export const QuotesList: React.FC = () => {
     const { user, organization } = useAuth();
+    const { workflow } = useOrgWorkflow();
     const { orgSlug: routeOrgSlug } = useParams<{ orgSlug?: string }>();
     const effectiveOrgSlug = routeOrgSlug || organization?.slug;
     const canDelete = canUserDelete(user, organization, 'quote');
@@ -1097,6 +1260,7 @@ export const QuotesList: React.FC = () => {
                             key={quote.id}
                             quote={quote}
                             job={jobsMap[quote.job_id || quote.jobId || '']}
+                            workflow={workflow}
                             isExpanded={expandedIds.has(quote.id)}
                             onToggle={() => toggleExpand(quote.id)}
                             onNavigate={navigate}

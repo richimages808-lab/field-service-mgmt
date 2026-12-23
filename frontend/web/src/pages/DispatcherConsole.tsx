@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { DndProvider } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import { collection, query, where, onSnapshot, doc, updateDoc, Timestamp, deleteField, collectionGroup, deleteDoc, getDocs } from 'firebase/firestore';
@@ -31,6 +31,7 @@ import { DispatchQueuePanel } from '../components/dispatcher/DispatchQueuePanel'
 import { SchedulingApprovalsPanel } from '../components/dispatcher/SchedulingApprovalsPanel';
 import { useOrgWorkflow } from '../lib/workflowSettings';
 import { isOnCalendar } from '../lib/dispatchService';
+import { getPreferredScheduleFocusDate } from '../lib/jobStage';
 
 // ============================================================================
 // Robust Timestamp Helper
@@ -66,6 +67,9 @@ export const DispatcherConsole: React.FC = () => {
     const { user, organization } = useAuth();
     const { workflow } = useOrgWorkflow();
     const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+    const scheduleJobId = searchParams.get('scheduleJobId');
+    const autoFocusedScheduleRef = React.useRef<string | null>(null);
     const dispatchMode = (organization?.settings?.dispatchMode as 'assign_only' | 'assign_and_schedule') || 'assign_and_schedule';
     const [jobs, setJobs] = useState<Job[]>([]);
     const [technicians, setTechnicians] = useState<UserProfile[]>([]);
@@ -221,6 +225,24 @@ export const DispatcherConsole: React.FC = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [technicians]);
 
+    // Focus requested order from Dashboard / Quotes (?scheduleJobId=...)
+    useEffect(() => {
+        if (!scheduleJobId) return;
+        const target = jobs.find(j => j.id === scheduleJobId);
+        if (!target) return;
+
+        setIsJobsPanelCollapsed(false);
+        setSelectedJob(target);
+        const focusDate = getPreferredScheduleFocusDate(target);
+        if (focusDate) {
+            setViewDate(focusDate);
+        }
+        if (autoFocusedScheduleRef.current !== scheduleJobId) {
+            autoFocusedScheduleRef.current = scheduleJobId;
+            setEditingJob(target);
+        }
+    }, [scheduleJobId, jobs]);
+
     // ========================================================================
     // Keyboard Shortcuts
     // ========================================================================
@@ -303,13 +325,13 @@ export const DispatcherConsole: React.FC = () => {
         try {
             const jobRef = doc(db, 'jobs', request.jobId);
 
-        if (request.requestedNewTime) {
-            const newTime = parseFirestoreTimestamp(request.requestedNewTime) || new Date();
-            await updateDoc(jobRef, {
-                scheduled_at: Timestamp.fromDate(newTime),
-                status: 'scheduled'
-            });
-        }
+            if (request.requestedNewTime) {
+                const newTime = parseFirestoreTimestamp(request.requestedNewTime) || new Date();
+                await updateDoc(jobRef, {
+                    scheduled_at: Timestamp.fromDate(newTime),
+                    status: 'scheduled'
+                });
+            }
 
             // Delete the request
             const reqRef = doc(db, 'jobs', request.jobId, 'rescheduleRequests', request.id);
@@ -463,9 +485,9 @@ export const DispatcherConsole: React.FC = () => {
         const techJobsToday = jobs.filter(j => {
             const schedDate = parseFirestoreTimestamp(j.scheduled_at);
             return j.assigned_tech_id === techId &&
-                   j.id !== jobId &&
-                   schedDate &&
-                   isSameDay(schedDate, startTime);
+                j.id !== jobId &&
+                schedDate &&
+                isSameDay(schedDate, startTime);
         });
         const maxJobs = tech.schedulingPreferences?.jobPreferences?.maxJobsPerDay || 6;
         if (techJobsToday.length + 1 > maxJobs) {
@@ -627,7 +649,7 @@ export const DispatcherConsole: React.FC = () => {
         } else {
             toast.error('No available time slots for this technician today');
         }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [jobs, technicians, viewDate]);
 
     const handleAssignFromModal = async (techId: string, techName: string, scheduledTime?: Date, sendSmsAlert?: boolean) => {
@@ -758,9 +780,8 @@ export const DispatcherConsole: React.FC = () => {
                         </button>
                         <button
                             onClick={() => setViewDate(new Date())}
-                            className={`px-3 py-1 text-sm font-medium rounded transition-all ${
-                                isToday(viewDate) ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-white'
-                            }`}
+                            className={`px-3 py-1 text-sm font-medium rounded transition-all ${isToday(viewDate) ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-white'
+                                }`}
                         >
                             {viewMode === 'day' ? 'Go to Today' : viewMode === 'week' ? 'This Week' : 'This Month'}
                         </button>
@@ -777,36 +798,32 @@ export const DispatcherConsole: React.FC = () => {
                         <div className="flex bg-gray-100 p-0.5 rounded-lg">
                             <button
                                 onClick={() => { setViewMode('day'); setShowMap(false); }}
-                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                                    viewMode === 'day' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
-                                }`}
+                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${viewMode === 'day' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
+                                    }`}
                             >
                                 <Sun className="w-3.5 h-3.5" />
                                 Day
                             </button>
                             <button
                                 onClick={() => { setViewMode('week'); setShowMap(false); }}
-                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                                    viewMode === 'week' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
-                                }`}
+                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${viewMode === 'week' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
+                                    }`}
                             >
                                 <CalendarDays className="w-3.5 h-3.5" />
                                 Week
                             </button>
                             <button
                                 onClick={() => { setViewMode('month'); setShowMap(false); }}
-                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                                    viewMode === 'month' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
-                                }`}
+                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${viewMode === 'month' && !showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
+                                    }`}
                             >
                                 <LayoutGrid className="w-3.5 h-3.5" />
                                 Month
                             </button>
                             <button
                                 onClick={() => setShowMap(true)}
-                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${
-                                    showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
-                                }`}
+                                className={`px-3 py-1 text-sm font-medium rounded-md transition-all flex items-center gap-1.5 ${showMap ? 'bg-white shadow text-blue-600' : 'text-gray-500 hover:text-gray-700'
+                                    }`}
                                 title="Map view (T key)"
                             >
                                 <MapIcon className="w-3.5 h-3.5" />
@@ -888,9 +905,9 @@ export const DispatcherConsole: React.FC = () => {
                                                 const techJobCount = jobs.filter(j => {
                                                     const schedDate = parseFirestoreTimestamp(j.scheduled_at);
                                                     return j.assigned_tech_id === tech.id &&
-                                                           isOnCalendar(j.status) &&
-                                                           schedDate &&
-                                                           isSameDay(schedDate, viewDate);
+                                                        isOnCalendar(j.status) &&
+                                                        schedDate &&
+                                                        isSameDay(schedDate, viewDate);
                                                 }).length;
                                                 const isActive = tech.status !== 'inactive';
 
@@ -1140,9 +1157,8 @@ export const DispatcherConsole: React.FC = () => {
                 {/* Main Content */}
                 <div className="flex-1 flex overflow-hidden">
                     {/* Left Panel: Unscheduled Jobs */}
-                    <div className={`flex-shrink-0 z-10 shadow-lg bg-white border-r border-gray-200 transition-all duration-300 ease-in-out ${
-                        isJobsPanelCollapsed ? 'w-12' : 'w-64'
-                    }`}>
+                    <div className={`flex-shrink-0 z-10 shadow-lg bg-white border-r border-gray-200 transition-all duration-300 ease-in-out ${isJobsPanelCollapsed ? 'w-12' : 'w-64'
+                        }`}>
                         <UnscheduledList
                             jobs={unscheduledJobs}
                             onQuickAssign={handleQuickAssign}
@@ -1217,153 +1233,151 @@ export const DispatcherConsole: React.FC = () => {
                 {editingJob && (
                     <EditJobModal
                         job={editingJob}
+                        focusSchedule={editingJob.id === scheduleJobId}
                         onClose={() => setEditingJob(null)}
                     />
                 )}
             </div>
 
-                {/* Drop Warning Modal */}
-                {dropWarning && (
-                    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={() => setDropWarning(null)}>
-                        <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden" onClick={e => e.stopPropagation()}>
-                            {/* Header */}
-                            <div className="bg-amber-50 px-6 py-4 border-b border-amber-200">
-                                <div className="flex items-center gap-3">
-                                    <div className="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center">
-                                        <AlertTriangle className="w-5 h-5 text-amber-600" />
-                                    </div>
-                                    <div>
-                                        <h3 className="font-bold text-gray-900">Schedule Warning</h3>
-                                        <p className="text-sm text-gray-600">
-                                            {dropWarning.jobName} → {dropWarning.techName}
-                                        </p>
-                                    </div>
-                                    <button onClick={() => setDropWarning(null)} className="ml-auto p-1 text-gray-400 hover:text-gray-600 rounded">
-                                        <X className="w-4 h-4" />
-                                    </button>
+            {/* Drop Warning Modal */}
+            {dropWarning && (
+                <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={() => setDropWarning(null)}>
+                    <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden" onClick={e => e.stopPropagation()}>
+                        {/* Header */}
+                        <div className="bg-amber-50 px-6 py-4 border-b border-amber-200">
+                            <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center">
+                                    <AlertTriangle className="w-5 h-5 text-amber-600" />
                                 </div>
-                            </div>
-
-                            {/* Warnings */}
-                            <div className="px-6 py-4 space-y-3 max-h-[60vh] overflow-y-auto">
-                                {dropWarning.warnings.map((w, i) => (
-                                    <div key={i} className={`flex items-start gap-3 p-3 rounded-lg ${
-                                        w.type === 'travel' ? 'bg-rose-50 border border-rose-200' :
-                                        w.type === 'skills' ? 'bg-red-50 border border-red-200' :
-                                        w.type === 'overload' ? 'bg-amber-50 border border-amber-200' :
-                                        'bg-orange-50 border border-orange-200'
-                                    }`}>
-                                        <div className={`mt-0.5 flex-shrink-0 ${
-                                            w.type === 'travel' ? 'text-rose-500' :
-                                            w.type === 'skills' ? 'text-red-500' :
-                                            w.type === 'overload' ? 'text-amber-500' :
-                                            'text-orange-500'
-                                        }`}>
-                                            {w.type === 'travel' ? <Car className="w-5 h-5" /> :
-                                             w.type === 'skills' ? <ShieldAlert className="w-5 h-5" /> :
-                                             w.type === 'overload' ? <Users className="w-5 h-5" /> :
-                                             <Clock className="w-5 h-5" />}
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                            <div className="font-semibold text-sm text-gray-900">{w.message}</div>
-                                            {w.detail && (
-                                                <div className="text-xs text-gray-600 mt-0.5 leading-relaxed">{w.detail}</div>
-                                            )}
-
-                                            {/* Route & Traffic Breakdown Card */}
-                                            {w.transitDetail && (
-                                                <div className="mt-2.5 pt-2 border-t border-rose-200/80 text-[11px] text-gray-700 bg-white/80 rounded-md p-2 border">
-                                                    <div className="flex items-center gap-1.5 font-medium text-gray-800 mb-1 truncate">
-                                                        <span className="truncate max-w-[130px] font-semibold">{w.transitDetail.from}</span>
-                                                        <ArrowRight className="w-3 h-3 text-gray-400 flex-shrink-0" />
-                                                        <span className="truncate max-w-[130px] font-semibold">{w.transitDetail.to}</span>
-                                                    </div>
-                                                    <div className="flex items-center gap-2 mt-1">
-                                                        <span className="bg-slate-100 text-slate-700 font-bold px-1.5 py-0.5 rounded text-[10px]">
-                                                            {w.transitDetail.miles} mi
-                                                        </span>
-                                                        <span className="bg-rose-100 text-rose-800 font-bold px-1.5 py-0.5 rounded text-[10px]">
-                                                            ~{w.transitDetail.durationMinutes}m drive
-                                                        </span>
-                                                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                                            w.transitDetail.trafficLevel === 'severe' ? 'bg-red-100 text-red-800' :
-                                                            w.transitDetail.trafficLevel === 'heavy' ? 'bg-orange-100 text-orange-800' :
-                                                            'bg-amber-100 text-amber-800'
-                                                        }`}>
-                                                            {w.transitDetail.trafficLevel.toUpperCase()} traffic
-                                                        </span>
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-
-                            {/* Time Info */}
-                            <div className="px-6 pb-3">
-                                <div className="flex items-center justify-between text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
-                                    <div className="flex items-center gap-1.5">
-                                        <Clock className="w-3.5 h-3.5" />
-                                        <span>Target: <strong>{format(dropWarning.startTime, 'h:mm a')}</strong></span>
-                                    </div>
-                                    {dropWarning.suggestedAdjustTime && (
-                                        <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                            Recommended: {format(dropWarning.suggestedAdjustTime, 'h:mm a')}
-                                        </span>
-                                    )}
+                                <div>
+                                    <h3 className="font-bold text-gray-900">Schedule Warning</h3>
+                                    <p className="text-sm text-gray-600">
+                                        {dropWarning.jobName} → {dropWarning.techName}
+                                    </p>
                                 </div>
-                            </div>
-
-                            {/* Actions */}
-                            <div className="px-6 py-4 bg-gray-50 border-t border-gray-200 flex flex-wrap items-center justify-end gap-2.5">
-                                <button
-                                    onClick={() => setDropWarning(null)}
-                                    className="px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
-                                >
-                                    Cancel
-                                </button>
-
-                                {dropWarning.suggestedAdjustTime && (
-                                    <button
-                                        onClick={async () => {
-                                            if (!dropWarning.suggestedAdjustTime) return;
-                                            await executeSchedule(dropWarning.jobId, dropWarning.techId, dropWarning.suggestedAdjustTime);
-                                            setDropWarning(null);
-                                        }}
-                                        className="px-3.5 py-2 text-sm font-bold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors shadow-sm flex items-center gap-1.5"
-                                    >
-                                        <CheckCircle className="w-4 h-4" />
-                                        Auto-Adjust to {format(dropWarning.suggestedAdjustTime, 'h:mm a')}
-                                    </button>
-                                )}
-
-                                <button
-                                    onClick={handleConfirmDrop}
-                                    className="px-3.5 py-2 text-sm font-bold text-white bg-amber-500 rounded-lg hover:bg-amber-600 transition-colors shadow-sm"
-                                >
-                                    Override & Schedule
+                                <button onClick={() => setDropWarning(null)} className="ml-auto p-1 text-gray-400 hover:text-gray-600 rounded">
+                                    <X className="w-4 h-4" />
                                 </button>
                             </div>
                         </div>
-                    </div>
-                )}
 
-                {/* Auto-Schedule Modal */}
-                <AutoScheduleModal
-                    isOpen={isAutoScheduleModalOpen}
-                    onClose={() => setIsAutoScheduleModalOpen(false)}
-                    currentDate={viewDate}
-                    jobs={jobs}
-                    technicians={technicians}
-                    materials={materials}
-                    tools={tools}
-                    orgSettings={{
-                        materialSchedulingMode: (organization as any)?.materialSchedulingMode as any,
-                        materialBufferDays: (organization as any)?.materialBufferDays || 0
-                    }}
-                    onApplySchedule={handleApplyAutoSchedule}
-                />
+                        {/* Warnings */}
+                        <div className="px-6 py-4 space-y-3 max-h-[60vh] overflow-y-auto">
+                            {dropWarning.warnings.map((w, i) => (
+                                <div key={i} className={`flex items-start gap-3 p-3 rounded-lg ${w.type === 'travel' ? 'bg-rose-50 border border-rose-200' :
+                                        w.type === 'skills' ? 'bg-red-50 border border-red-200' :
+                                            w.type === 'overload' ? 'bg-amber-50 border border-amber-200' :
+                                                'bg-orange-50 border border-orange-200'
+                                    }`}>
+                                    <div className={`mt-0.5 flex-shrink-0 ${w.type === 'travel' ? 'text-rose-500' :
+                                            w.type === 'skills' ? 'text-red-500' :
+                                                w.type === 'overload' ? 'text-amber-500' :
+                                                    'text-orange-500'
+                                        }`}>
+                                        {w.type === 'travel' ? <Car className="w-5 h-5" /> :
+                                            w.type === 'skills' ? <ShieldAlert className="w-5 h-5" /> :
+                                                w.type === 'overload' ? <Users className="w-5 h-5" /> :
+                                                    <Clock className="w-5 h-5" />}
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                        <div className="font-semibold text-sm text-gray-900">{w.message}</div>
+                                        {w.detail && (
+                                            <div className="text-xs text-gray-600 mt-0.5 leading-relaxed">{w.detail}</div>
+                                        )}
+
+                                        {/* Route & Traffic Breakdown Card */}
+                                        {w.transitDetail && (
+                                            <div className="mt-2.5 pt-2 border-t border-rose-200/80 text-[11px] text-gray-700 bg-white/80 rounded-md p-2 border">
+                                                <div className="flex items-center gap-1.5 font-medium text-gray-800 mb-1 truncate">
+                                                    <span className="truncate max-w-[130px] font-semibold">{w.transitDetail.from}</span>
+                                                    <ArrowRight className="w-3 h-3 text-gray-400 flex-shrink-0" />
+                                                    <span className="truncate max-w-[130px] font-semibold">{w.transitDetail.to}</span>
+                                                </div>
+                                                <div className="flex items-center gap-2 mt-1">
+                                                    <span className="bg-slate-100 text-slate-700 font-bold px-1.5 py-0.5 rounded text-[10px]">
+                                                        {w.transitDetail.miles} mi
+                                                    </span>
+                                                    <span className="bg-rose-100 text-rose-800 font-bold px-1.5 py-0.5 rounded text-[10px]">
+                                                        ~{w.transitDetail.durationMinutes}m drive
+                                                    </span>
+                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${w.transitDetail.trafficLevel === 'severe' ? 'bg-red-100 text-red-800' :
+                                                            w.transitDetail.trafficLevel === 'heavy' ? 'bg-orange-100 text-orange-800' :
+                                                                'bg-amber-100 text-amber-800'
+                                                        }`}>
+                                                        {w.transitDetail.trafficLevel.toUpperCase()} traffic
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+
+                        {/* Time Info */}
+                        <div className="px-6 pb-3">
+                            <div className="flex items-center justify-between text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
+                                <div className="flex items-center gap-1.5">
+                                    <Clock className="w-3.5 h-3.5" />
+                                    <span>Target: <strong>{format(dropWarning.startTime, 'h:mm a')}</strong></span>
+                                </div>
+                                {dropWarning.suggestedAdjustTime && (
+                                    <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                                        Recommended: {format(dropWarning.suggestedAdjustTime, 'h:mm a')}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Actions */}
+                        <div className="px-6 py-4 bg-gray-50 border-t border-gray-200 flex flex-wrap items-center justify-end gap-2.5">
+                            <button
+                                onClick={() => setDropWarning(null)}
+                                className="px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
+                            >
+                                Cancel
+                            </button>
+
+                            {dropWarning.suggestedAdjustTime && (
+                                <button
+                                    onClick={async () => {
+                                        if (!dropWarning.suggestedAdjustTime) return;
+                                        await executeSchedule(dropWarning.jobId, dropWarning.techId, dropWarning.suggestedAdjustTime);
+                                        setDropWarning(null);
+                                    }}
+                                    className="px-3.5 py-2 text-sm font-bold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors shadow-sm flex items-center gap-1.5"
+                                >
+                                    <CheckCircle className="w-4 h-4" />
+                                    Auto-Adjust to {format(dropWarning.suggestedAdjustTime, 'h:mm a')}
+                                </button>
+                            )}
+
+                            <button
+                                onClick={handleConfirmDrop}
+                                className="px-3.5 py-2 text-sm font-bold text-white bg-amber-500 rounded-lg hover:bg-amber-600 transition-colors shadow-sm"
+                            >
+                                Override & Schedule
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Auto-Schedule Modal */}
+            <AutoScheduleModal
+                isOpen={isAutoScheduleModalOpen}
+                onClose={() => setIsAutoScheduleModalOpen(false)}
+                currentDate={viewDate}
+                jobs={jobs}
+                technicians={technicians}
+                materials={materials}
+                tools={tools}
+                orgSettings={{
+                    materialSchedulingMode: (organization as any)?.materialSchedulingMode as any,
+                    materialBufferDays: (organization as any)?.materialBufferDays || 0
+                }}
+                onApplySchedule={handleApplyAutoSchedule}
+            />
         </DndProvider>
     );
 };

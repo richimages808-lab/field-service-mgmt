@@ -1,10 +1,12 @@
 import React, { useMemo } from 'react';
+import { useDrop } from 'react-dnd';
 import { Job } from '../types';
 import {
     format, startOfMonth, endOfMonth, eachDayOfInterval,
     getDay, isSameDay, isToday, addMonths
 } from 'date-fns';
 import { getSmartDuration } from '../lib/scheduler';
+import { getMatchingAvailabilitySummaryForDate } from '../lib/jobStage';
 import { ChevronLeft, ChevronRight, Calendar, Clock, MapPin } from 'lucide-react';
 
 interface TechMonthViewProps {
@@ -12,20 +14,163 @@ interface TechMonthViewProps {
     techName: string;
     jobs: Job[];
     viewDate: Date;
+    focusedJob?: Job | null;
+    unassignedJobs?: Job[];
     onDateChange: (date: Date) => void;
     onDayClick: (day: Date) => void;
     onJobClick: (job: Job) => void;
+    onDropJobOnDay?: (job: Job, day: Date) => void;
     onSlotClick?: (day: Date, hour: number) => void;
 }
+
+interface TechMonthDayCellProps {
+    day: Date;
+    dayJobs: Job[];
+    totalMinutes: number;
+    focusedJob?: Job | null;
+    unassignedJobs?: Job[];
+    priorityDot: Record<string, string>;
+    onDayClick: (day: Date) => void;
+    onJobClick: (job: Job) => void;
+    onDropJobOnDay?: (job: Job, day: Date) => void;
+}
+
+const TechMonthDayCell: React.FC<TechMonthDayCellProps> = ({
+    day,
+    dayJobs,
+    totalMinutes,
+    focusedJob,
+    unassignedJobs,
+    priorityDot,
+    onDayClick,
+    onJobClick,
+    onDropJobOnDay,
+}) => {
+    const [{ isOver, draggedItem }, drop] = useDrop(() => ({
+        accept: 'JOB',
+        drop: (item: { job?: Job }) => {
+            if (item?.job && onDropJobOnDay) {
+                onDropJobOnDay(item.job, day);
+            }
+        },
+        collect: (monitor) => ({
+            isOver: monitor.isOver(),
+            draggedItem: monitor.getItem() as { job?: Job } | null,
+        }),
+    }), [day.getTime(), onDropJobOnDay]);
+
+    const isCurrentDay = isToday(day);
+    const hasJobs = dayJobs.length > 0;
+    const isWeekend = day.getDay() === 0 || day.getDay() === 6;
+    const activeJob = draggedItem?.job || focusedJob || null;
+    const activeMatch = useMemo(
+        () => (activeJob ? getMatchingAvailabilitySummaryForDate(activeJob, day, { start: 6, end: 20 }) : null),
+        [activeJob, day]
+    );
+    const idleAvailCount = useMemo(
+        () => (!activeJob && unassignedJobs
+            ? unassignedJobs.filter(j => getMatchingAvailabilitySummaryForDate(j, day, { start: 6, end: 20 }).matched).length
+            : 0),
+        [activeJob, unassignedJobs, day]
+    );
+    const isAvail = Boolean(activeMatch?.matched);
+
+    return (
+        <div
+            ref={drop}
+            className={`border-b border-r border-gray-200 p-1.5 cursor-pointer transition-all group relative ${
+                isOver && isAvail
+                    ? 'bg-emerald-200 ring-2 ring-inset ring-emerald-600'
+                    : isOver
+                        ? 'bg-blue-100 ring-2 ring-inset ring-blue-500'
+                        : isAvail
+                            ? 'bg-emerald-100 ring-2 ring-inset ring-emerald-500'
+                            : idleAvailCount > 0
+                                ? 'bg-emerald-50/70 border-l-4 border-l-emerald-400'
+                                : isCurrentDay
+                                    ? 'bg-violet-50/50 ring-2 ring-inset ring-violet-300'
+                                    : isWeekend
+                                        ? 'bg-gray-50/80'
+                                        : 'bg-white hover:bg-violet-50'
+            }`}
+            onClick={() => onDayClick(day)}
+        >
+            {/* Day Number */}
+            <div className="flex items-center justify-between mb-1">
+                <span className={`text-sm font-bold w-7 h-7 flex items-center justify-center rounded-full ${
+                    isCurrentDay
+                        ? 'bg-violet-600 text-white'
+                        : isAvail
+                            ? 'text-emerald-950'
+                            : 'text-gray-700 group-hover:bg-violet-100'
+                }`}>
+                    {format(day, 'd')}
+                </span>
+                {idleAvailCount > 0 && !isAvail && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                        {idleAvailCount} avail
+                    </span>
+                )}
+                {hasJobs && (
+                    <span className="text-[10px] font-bold text-gray-400 flex items-center gap-0.5">
+                        <Clock className="w-3 h-3" />
+                        {Math.round(totalMinutes / 60 * 10) / 10}h
+                    </span>
+                )}
+            </div>
+
+            {isAvail && activeMatch && (
+                <div className="mb-1 inline-block px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold leading-tight">
+                    ✓ Preferred {activeMatch.rangeLabel ? `• ${activeMatch.rangeLabel}` : ''}
+                </div>
+            )}
+
+            {/* Job Pills */}
+            <div className="space-y-0.5">
+                {dayJobs.slice(0, 3).map(job => {
+                    const jobTime = job.scheduled_at?.toDate?.() || new Date(job.scheduled_at);
+                    return (
+                        <div
+                            key={job.id}
+                            onClick={e => { e.stopPropagation(); onJobClick(job); }}
+                            className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 border border-blue-200 cursor-pointer transition-colors"
+                            title={`${job.customer.name} — ${job.request?.description || ''}`}
+                        >
+                            <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${priorityDot[job.priority]}`} />
+                            <span className="text-[10px] font-medium text-gray-700 truncate">
+                                {format(jobTime, 'h:mm')} {job.customer.name}
+                            </span>
+                        </div>
+                    );
+                })}
+                {dayJobs.length > 3 && (
+                    <div className="text-[10px] text-gray-500 font-medium pl-1">
+                        +{dayJobs.length - 3} more
+                    </div>
+                )}
+            </div>
+
+            {/* Empty day — add job CTA on hover */}
+            {!hasJobs && !isWeekend && !isAvail && (
+                <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
+                    <span className="text-xs text-violet-400 font-medium">+ Add Job</span>
+                </div>
+            )}
+        </div>
+    );
+};
 
 export const TechMonthView: React.FC<TechMonthViewProps> = ({
     techId,
     techName,
     jobs,
     viewDate,
+    focusedJob,
+    unassignedJobs,
     onDateChange,
     onDayClick,
     onJobClick,
+    onDropJobOnDay,
     onSlotClick
 }) => {
     // Build month grid
@@ -140,68 +285,20 @@ export const TechMonthView: React.FC<TechMonthViewProps> = ({
                         const dateKey = format(day, 'yyyy-MM-dd');
                         const dayJobs = jobsByDay.get(dateKey) || [];
                         const totalMinutes = dayHours.get(dateKey) || 0;
-                        const isCurrentDay = isToday(day);
-                        const hasJobs = dayJobs.length > 0;
-                        const isWeekend = day.getDay() === 0 || day.getDay() === 6;
 
                         return (
-                            <div
+                            <TechMonthDayCell
                                 key={dateKey}
-                                className={`border-b border-r border-gray-200 p-1.5 cursor-pointer transition-all hover:bg-violet-50 group relative ${
-                                    isCurrentDay ? 'bg-violet-50/50 ring-2 ring-inset ring-violet-300' :
-                                    isWeekend ? 'bg-gray-50/80' : 'bg-white'
-                                }`}
-                                onClick={() => onDayClick(day)}
-                            >
-                                {/* Day Number */}
-                                <div className="flex items-center justify-between mb-1">
-                                    <span className={`text-sm font-bold w-7 h-7 flex items-center justify-center rounded-full ${
-                                        isCurrentDay
-                                            ? 'bg-violet-600 text-white'
-                                            : 'text-gray-700 group-hover:bg-violet-100'
-                                    }`}>
-                                        {format(day, 'd')}
-                                    </span>
-                                    {hasJobs && (
-                                        <span className="text-[10px] font-bold text-gray-400 flex items-center gap-0.5">
-                                            <Clock className="w-3 h-3" />
-                                            {Math.round(totalMinutes / 60 * 10) / 10}h
-                                        </span>
-                                    )}
-                                </div>
-
-                                {/* Job Pills */}
-                                <div className="space-y-0.5">
-                                    {dayJobs.slice(0, 3).map(job => {
-                                        const jobTime = job.scheduled_at?.toDate?.() || new Date(job.scheduled_at);
-                                        return (
-                                            <div
-                                                key={job.id}
-                                                onClick={e => { e.stopPropagation(); onJobClick(job); }}
-                                                className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 border border-blue-200 cursor-pointer transition-colors"
-                                                title={`${job.customer.name} — ${job.request?.description || ''}`}
-                                            >
-                                                <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${priorityDot[job.priority]}`} />
-                                                <span className="text-[10px] font-medium text-gray-700 truncate">
-                                                    {format(jobTime, 'h:mm')} {job.customer.name}
-                                                </span>
-                                            </div>
-                                        );
-                                    })}
-                                    {dayJobs.length > 3 && (
-                                        <div className="text-[10px] text-gray-500 font-medium pl-1">
-                                            +{dayJobs.length - 3} more
-                                        </div>
-                                    )}
-                                </div>
-
-                                {/* Empty day — add job CTA on hover */}
-                                {!hasJobs && !isWeekend && (
-                                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                                        <span className="text-xs text-violet-400 font-medium">+ Add Job</span>
-                                    </div>
-                                )}
-                            </div>
+                                day={day}
+                                dayJobs={dayJobs}
+                                totalMinutes={totalMinutes}
+                                focusedJob={focusedJob}
+                                unassignedJobs={unassignedJobs}
+                                priorityDot={priorityDot}
+                                onDayClick={onDayClick}
+                                onJobClick={onJobClick}
+                                onDropJobOnDay={onDropJobOnDay}
+                            />
                         );
                     })}
                 </div>

@@ -3159,6 +3159,7 @@ export const handleQuoteCallbackGather = functions.https.onRequest(async (req, r
                     type: item.type || "labor",
                     description: item.description || "",
                     quantity: item.quantity || 1,
+                    unit: item.unit || (item.type === "labor" ? "hours" : "each"),
                     unitPrice: item.unitPrice || 0,
                     total: item.total || 0
                 }));

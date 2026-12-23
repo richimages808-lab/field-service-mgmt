@@ -21,8 +21,8 @@ function load(name) {
 }
 
 const { buildInvoice, normalizeTaxRate, actualLaborMinutes } = load('invoiceBuilder');
-const { getJobStage, isAwaitingSchedule, isPendingIntakeOrQuoteJob, formatSafeDateLabel } = load('jobStage');
-const { isTermsAgreementRequired, isQuotePendingTechReview, formatCustomerScopeOfWork, getConfiguredRegions, appendRegionVersionSnapshot } = load('quoteTerms');
+const { getJobStage, isAwaitingSchedule, isPendingIntakeOrQuoteJob, formatSafeDateLabel, getQuoteDepositState, getQuotePartsState, getApprovedQuoteProgress, resolveAvailabilityWindowDatetime, getPreferredScheduleFocusDate, getJobAvailabilityWindows, isAvailabilityMatchForHour, getMatchingAvailabilitySummaryForDate, getPreferredDropDateTime, getJobAvailabilityBadgeList } = load('jobStage');
+const { isTermsAgreementRequired, isQuotePendingTechReview, formatCustomerScopeOfWork, formatCustomerLineItemDescription, isInternalOnlyLineItem, getQuoteModificationSummary, buildCustomerQuoteBreakdown, buildQuoteSmsBody, buildCustomerQuoteSubmissionEntries, getVisibleCustomerMessages, getConfiguredRegions, appendRegionVersionSnapshot } = load('quoteTerms');
 const { buildLegalDocxBytes, buildLegalDocumentFilename, sanitizePdfText, buildLegalDocumentMailtoUrl } = load('legalDocExport');
 const { resolveAutomationSettings, buildAutomationUpdatePayload } = load('automationModes');
 const { resolveOrgHourlyRate, resolveOrgMaterialMarkup, resolveOrgTravelFee, getTradeAutoFillPresets } = load('rateResolution');
@@ -30,6 +30,7 @@ const { formatServiceEmailAddress, extractAliasLabel, formatAliasEmailAddress, b
 const { normalizeHostnameInput, extractApexDomain, isValidHostnameInput, extractCustomDomainString, isPlatformHost, buildPortalUrlFromOrg, REGISTRAR_TIPS, resolvePortalLoginButtonText, formatPortalAuthError, buildBindZoneFile } = load('customDomainHelper');
 const { isSoloTechnicianAccount, canAccessOrgSetup, getTechProfileFeatureLocks, resolveSoloOrgSyncedProfile } = load('techProfileMode');
 const { normalizeTotpCode, isValidTotpCode, normalizeMfaDisplayName, normalizePhoneE164, isValidPhoneE164, getPreferredMfaHintIndex, formatMfaHintLabel, formatMfaError } = load('mfaHelper');
+const { generateAIScopeModification } = load('aiScopeModifier');
 
 // ── invoiceBuilder ─────────────────────────────────────────
 test('fixed: quote lines, skip unselected optional + company expense, discount, tax, deposit', () => {
@@ -123,6 +124,219 @@ test('completed → invoice states', () => {
     assert.equal(getJobStage({ status: 'completed' }, { invoiceStatus: 'paid' }).key, 'paid');
 });
 
+test('approved quote progress reflects collected deposit vs unpaid deposit and linked job stage', () => {
+    // 1. Test 8 scenario: deposit paid + unscheduled + autoScheduleFailed
+    const test8Quote = {
+        id: 'tmkKqmPTHFvEaGWbqySt',
+        status: 'approved',
+        job_id: 'fNoM4U6oDN0r89VYTyCa',
+        approvedAt: '2026-12-22T23:55:27.366Z',
+        agreement: {
+            requiresDeposit: true,
+            depositAmount: 10,
+            depositPaid: true,
+            depositPaidAt: '2026-12-22T23:55:57.196Z',
+            depositPaymentMethod: 'card',
+        },
+    };
+    const test8Job = {
+        id: 'fNoM4U6oDN0r89VYTyCa',
+        status: 'unscheduled',
+        deposit_required: true,
+        deposit_amount: 10,
+        deposit_paid: true,
+        blockers: [],
+        ready_to_schedule: true,
+        autoScheduleFailed: true,
+    };
+    const test8Progress = getApprovedQuoteProgress(test8Quote, test8Job, { workflow: solo });
+    assert.equal(test8Progress.deposit.paid, true);
+    assert.equal(test8Progress.deposit.pending, false);
+    assert.equal(test8Progress.deposit.amount, 10);
+    assert.match(test8Progress.lastAction, /\$10\.00 deposit paid/i);
+    assert.doesNotMatch(test8Progress.nextStep, /collect deposit/i);
+    assert.match(test8Progress.nextStep, /auto-schedule found no slot/i);
+    assert.equal(test8Progress.buttonLabel, 'Schedule Job');
+    assert.equal(test8Progress.destination, 'calendar');
+    assert.equal(test8Progress.tone, 'emerald');
+
+    // 1b. Test 8 with required parts -> 2-part next step buttons (Order Parts + Schedule Job)
+    const test8WithPartsQuote = {
+        ...test8Quote,
+        lineItems: [
+            { type: 'labor', description: 'Installation — Labor' },
+            { type: 'material', description: '20-Amp 125V Duplex Receptacle' },
+            { type: 'material', description: '12/2 Non-Metallic Sheathed Cable' },
+        ],
+    };
+    const test8WithPartsJob = {
+        ...test8Job,
+        parts_procurement_status: 'needed',
+        parts_ready: false,
+        materials_needed: [{ name: '20-Amp 125V Duplex Receptacle', received: false }],
+    };
+    const dualProgress = getApprovedQuoteProgress(test8WithPartsQuote, test8WithPartsJob, { workflow: solo });
+    assert.equal(dualProgress.parts.required, true);
+    assert.equal(dualProgress.parts.pendingOrder, true);
+    assert.equal(dualProgress.actions.length, 2);
+    assert.equal(dualProgress.actions[0].id, 'order_parts');
+    assert.equal(dualProgress.actions[0].label, 'Order Parts');
+    assert.equal(dualProgress.actions[0].destination, 'purchase_orders');
+    assert.equal(dualProgress.actions[1].id, 'schedule');
+    assert.equal(dualProgress.actions[1].label, 'Schedule Job');
+    assert.equal(dualProgress.actions[1].destination, 'calendar');
+    assert.match(dualProgress.nextStep, /order parts/i);
+
+    // 1c. PO already created -> View PO + Schedule Job; once parts_ready -> Schedule Job only
+    const orderedPartsProgress = getApprovedQuoteProgress(test8WithPartsQuote, {
+        ...test8WithPartsJob,
+        parts_procurement_status: 'ordered',
+        active_po_id: 'po-123',
+    }, { workflow: solo });
+    assert.equal(orderedPartsProgress.parts.ordered, true);
+    assert.equal(orderedPartsProgress.actions.length, 2);
+    assert.equal(orderedPartsProgress.actions[0].id, 'view_po');
+    assert.equal(orderedPartsProgress.actions[0].label, 'View PO');
+    assert.equal(orderedPartsProgress.actions[1].destination, 'calendar');
+
+    const readyPartsProgress = getApprovedQuoteProgress(test8WithPartsQuote, {
+        ...test8WithPartsJob,
+        parts_procurement_status: 'ready',
+        parts_ready: true,
+    }, { workflow: solo });
+    assert.equal(readyPartsProgress.parts.ready, true);
+    assert.equal(readyPartsProgress.actions.length, 1);
+    assert.equal(readyPartsProgress.actions[0].destination, 'calendar');
+
+    // 1d. Availability window resolution & preferred calendar date focus
+    assert.equal(
+        resolveAvailabilityWindowDatetime({ day: '2026-12-28', startTime: '08:00', preferredTime: 'morning' }),
+        '2026-12-28T08:00'
+    );
+    const preferredFocusDate = getPreferredScheduleFocusDate({
+        request: {
+            availabilityWindows: [
+                { day: '2026-12-29', startTime: '12:00', endTime: '17:00' },
+                { day: '2026-12-28', startTime: '08:00', endTime: '12:00' },
+            ],
+        },
+    });
+    assert.equal(preferredFocusDate?.getFullYear(), 2026);
+    assert.equal(preferredFocusDate?.getMonth(), 11);
+    assert.equal(preferredFocusDate?.getDate(), 28);
+    assert.equal(getQuotePartsState({ lineItems: [{ type: 'labor' }] }, null).required, false);
+
+    // 2. Stale 'deposit' blocker on job never hides verified quote.agreement.depositPaid
+    const staleBlockerProgress = getApprovedQuoteProgress(test8Quote, {
+        ...test8Job,
+        deposit_paid: false,
+        blockers: ['deposit'],
+        autoScheduleFailed: false,
+    }, { workflow: solo });
+    assert.equal(staleBlockerProgress.deposit.paid, true);
+    assert.equal(staleBlockerProgress.stageKey, 'ready');
+    assert.equal(staleBlockerProgress.buttonLabel, 'Schedule Job');
+
+    // 3. Unpaid deposit shows amber deposit-due next step
+    const unpaidProgress = getApprovedQuoteProgress({
+        id: 'q2',
+        status: 'approved',
+        job_id: 'j2',
+        approvedAt: '2026-12-22T12:00:00.000Z',
+        agreement: { requiresDeposit: true, depositAmount: 50, depositPaid: false },
+    }, {
+        id: 'j2',
+        status: 'unscheduled',
+        deposit_required: true,
+        deposit_paid: false,
+        blockers: ['deposit'],
+    }, { workflow: team });
+    assert.equal(unpaidProgress.deposit.pending, true);
+    assert.equal(unpaidProgress.tone, 'amber');
+    assert.match(unpaidProgress.nextStep, /Awaiting \$50\.00 deposit before scheduling/);
+    assert.equal(unpaidProgress.buttonLabel, 'Open Job');
+
+    // 4. Deposit paid + waiting on parts
+    const partsProgress = getApprovedQuoteProgress(test8Quote, {
+        id: 'j3',
+        status: 'unscheduled',
+        deposit_paid: true,
+        blockers: ['parts'],
+    }, { workflow: team });
+    assert.equal(partsProgress.tone, 'amber');
+    assert.match(partsProgress.nextStep, /waiting on required parts/i);
+
+    // 5. Scheduled (team vs solo), in-progress, invoiced, paid, and no linked job
+    const schedTeam = getApprovedQuoteProgress(test8Quote, {
+        id: 'j4',
+        status: 'scheduled',
+        assigned_tech_name: 'Alex',
+        scheduled_start: '2026-12-24T19:00:00.000Z',
+    }, { workflow: team });
+    assert.match(schedTeam.nextStep, /Scheduled for Alex/);
+    assert.equal(schedTeam.buttonLabel, 'Open Job');
+
+    const schedSolo = getApprovedQuoteProgress(test8Quote, {
+        id: 'j5',
+        status: 'scheduled',
+    }, { workflow: solo });
+    assert.match(schedSolo.nextStep, /start driving/i);
+
+    const paidDone = getApprovedQuoteProgress(test8Quote, {
+        id: 'j6',
+        status: 'completed',
+    }, { workflow: solo, invoiceStatus: 'paid' });
+    assert.equal(paidDone.stageKey, 'paid');
+    assert.equal(paidDone.tone, 'slate');
+    assert.match(paidDone.nextStep, /paid in full/i);
+
+    const noJob = getApprovedQuoteProgress({
+        id: 'q-nojob',
+        status: 'approved',
+        agreement: { requiresDeposit: false },
+    }, null, { workflow: solo });
+    assert.equal(noJob.destination, 'quote');
+    assert.equal(noJob.buttonLabel, 'View Quote');
+    assert.equal(getQuoteDepositState({ agreement: { requiresDeposit: false } }, null).required, false);
+});
+
+test('jobStage: calendar drag-highlight availability matching across Day, Week, and Month', () => {
+    const nowRef = new Date(2026, 11, 22, 14, 0, 0);
+    const dec28 = new Date(2026, 11, 28);
+    const dec29 = new Date(2026, 11, 29);
+    const dec30 = new Date(2026, 11, 30);
+    const availJob = {
+        request: {
+            availabilityWindows: [
+                { day: '2026-12-28', startTime: '08:00', endTime: '12:00', preferredTime: 'morning' },
+                { day: '2026-12-29', startTime: '12:00', endTime: '17:00', preferredTime: 'afternoon' },
+            ],
+        },
+    };
+
+    const dec28Summary = getMatchingAvailabilitySummaryForDate(availJob, dec28, { start: 6, end: 20 }, nowRef);
+    assert.equal(dec28Summary.matched, true);
+    assert.equal(dec28Summary.firstHour, 8);
+    assert.equal(dec28Summary.rangeLabel, '8AM–12PM');
+
+    const dec29Summary = getMatchingAvailabilitySummaryForDate(availJob, dec29, { start: 6, end: 20 }, nowRef);
+    assert.equal(dec29Summary.matched, true);
+    assert.equal(dec29Summary.firstHour, 12);
+    assert.equal(dec29Summary.rangeLabel, '12PM–5PM');
+
+    const dec30Summary = getMatchingAvailabilitySummaryForDate(availJob, dec30, { start: 6, end: 20 }, nowRef);
+    assert.equal(dec30Summary.matched, false);
+
+    // Fallback when only preferredTime or agreement.availabilityWindows is populated
+    const fallbackJob = { agreement: { availabilityWindows: [{ day: '2026-12-29', preferredTime: 'afternoon' }] } };
+    assert.equal(getJobAvailabilityWindows(fallbackJob).length, 1);
+    assert.equal(isAvailabilityMatchForHour(getJobAvailabilityWindows(fallbackJob)[0], dec29, 13, nowRef), true);
+    assert.equal(getPreferredDropDateTime(availJob, dec28, 9, nowRef).getHours(), 8);
+    assert.equal(getPreferredDropDateTime(availJob, dec29, 9, nowRef).getHours(), 12);
+    assert.equal(getPreferredDropDateTime(availJob, dec30, 9, nowRef).getHours(), 9);
+    assert.deepEqual(getJobAvailabilityBadgeList(availJob), ['Dec 28 (8AM–12PM)', 'Dec 29 (12PM–5PM)']);
+});
+
 // ── quoteTerms ─────────────────────────────────────────────
 test('isTermsAgreementRequired honors per-quote override and org default', () => {
     assert.equal(isTermsAgreementRequired(undefined, undefined), true);
@@ -145,6 +359,23 @@ test('formatCustomerScopeOfWork extracts high-level summary and strips detailed 
     assert.doesNotMatch(customerText, /Step 1|Proposed Work|Survey cable path/i);
     assert.equal(customerText, 'Installation of 2 new dedicated Ethernet drops.');
     assert.equal(formatCustomerScopeOfWork({ customerScopeSummary: 'Install 2 Ethernet drops to your network panel.', scopeOfWork: scope }), 'Install 2 Ethernet drops to your network panel.');
+
+    // Strips Diagnosis + Recommended Solution LOTO steps even when polluted into customerScopeSummary
+    const diagScope = 'Can you fix my outlet for the oven? It is shocking me\n\nDiagnosis: The customer reports receiving an electric shock...\n\nRecommended Solution: 1. Perform LOTO (Lockout/Tagout) and de-energize the breaker.\n2. Use a True RMS Multimeter to confirm zero voltage.';
+    const cleanDiag = formatCustomerScopeOfWork({ customerScopeSummary: diagScope, scopeOfWork: diagScope });
+    assert.doesNotMatch(cleanDiag, /Diagnosis|Recommended Solution|LOTO|Multimeter|Perform LOTO/i);
+    assert.equal(cleanDiag, 'Can you fix my outlet for the oven? It is shocking me');
+
+    assert.equal(isInternalOnlyLineItem({ type: 'equipment', equipmentBillingType: 'company_expense', unitPrice: 0 }), true);
+    assert.equal(isInternalOnlyLineItem({ type: 'material', unitPrice: 24.05 }), false);
+    assert.equal(
+        formatCustomerLineItemDescription('Service & Repair — Labor — Step 1: Turn off main breaker'),
+        'Service & Repair — Labor'
+    );
+    assert.equal(
+        formatCustomerLineItemDescription('50-Amp Range Receptacle (Home Depot)'),
+        '50-Amp Range Receptacle'
+    );
 });
 
 // ── separated automation modes ──────────────────────────────
@@ -481,4 +712,149 @@ test('jobStage: treats quote_pending as pending intake/quote request and formats
     assert.equal(formatSafeDateLabel({}, ''), '');
     assert.equal(formatSafeDateLabel(undefined, 'Unknown'), 'Unknown');
     assert.equal(formatSafeDateLabel({ seconds: 1797457600 }, ''), new Date(1797457600 * 1000).toLocaleDateString());
+});
+
+test('aiScopeModifier: additive outlet scaling doubles matching tech labor & materials instead of fabricating breakers', async () => {
+    const res = await generateAIScopeModification({
+        originalScope: 'Install 1 duplex wall outlet and wall plate',
+        changeDiscovery: 'Add 1 more outlet to a seperate room to the quote please',
+        hourlyRate: 100,
+        markup: 30,
+        currentLineItems: [
+            { id: 'lab-1', type: 'labor', description: 'Installation — Labor', quantity: 2, unit: 'hours', unitPrice: 100, total: 200, taxable: false, isOptional: false },
+            { id: 'mat-outlet', type: 'material', description: 'Standard 15-Amp Duplex Outlet (White)', quantity: 1, unit: 'each', unitPrice: 3.25, total: 3.25, taxable: true, isOptional: false },
+            { id: 'mat-plate', type: 'material', description: '1-Gang Standard Duplex Wall Plate (White Nylon)', quantity: 1, unit: 'each', unitPrice: 1.56, total: 1.56, taxable: true, isOptional: false },
+            { id: 'mat-tape', type: 'material', description: 'Vinyl Electrical Tape Roll', quantity: 1, unit: 'each', unitPrice: 3.25, total: 3.25, taxable: true, isOptional: false },
+        ],
+    });
+
+    assert.equal(res.combinedLineItems.length, 4);
+    assert.equal(res.combinedLineItems.some(i => /circuit breaker|gfci/i.test(i.description)), false);
+    assert.equal(res.combinedLineItems.find(i => i.id === 'lab-1')?.quantity, 4);
+    assert.equal(res.combinedLineItems.find(i => i.id === 'lab-1')?.total, 400);
+    assert.equal(res.combinedLineItems.find(i => i.id === 'mat-outlet')?.quantity, 2);
+    assert.equal(res.combinedLineItems.find(i => i.id === 'mat-plate')?.quantity, 2);
+    assert.equal(res.combinedLineItems.find(i => i.id === 'mat-tape')?.quantity, 1);
+});
+
+test('getQuoteModificationSummary builds concise original quote and requested-change summary', () => {
+    const unmodified = getQuoteModificationSummary({ quoteNumber: 'Q-2026-1000', total: 250 });
+    assert.equal(unmodified.isModified, false);
+
+    const modified = getQuoteModificationSummary({
+        quoteNumber: 'Q-2026-8197',
+        total: 792.23,
+        previousVersions: [
+            { quoteNumber: 'Q-2026-8197', total: 556.47, version: 2 },
+        ],
+        customerNotes: [
+            { author: 'customer', type: 'message', text: 'Lets also add a 120 volt 30 foot run', createdAt: '2026-12-22T22:10:46.975Z' },
+            { author: 'system', type: 'status_change', text: 'Quote revised and resent', createdAt: '2026-12-22T22:27:13.798Z' },
+        ],
+    }, 'Pacific/Honolulu');
+
+    assert.equal(modified.isModified, true);
+    assert.equal(modified.originalQuoteNumber, 'Q-2026-8197');
+    assert.equal(modified.originalTotal, 556.47);
+    assert.ok(modified.requestedChange);
+    assert.equal(modified.requestedChange.text, 'Lets also add a 120 volt 30 foot run');
+    assert.match(modified.requestedChange.requestedAtLabel, /Dec 22, 2026.*12:10 PM/);
+});
+
+test('quoteTerms: labor_itemized_parts_total exposes labor hours/cost and parts grand total while hiding per-part prices', () => {
+    const sampleQuote = {
+        quoteNumber: 'Q-2026-9001',
+        presentationMode: 'labor_itemized_parts_total',
+        messageDetailMode: 'email_and_sms',
+        subtotal: 776.83,
+        taxRate: 4.712,
+        taxAmount: 15.40,
+        discount: 0,
+        total: 792.23,
+        lineItems: [
+            { id: 'lab-1', type: 'labor', description: 'Diagnostic & Testing', quantity: 0.5, unit: 'hours', unitPrice: 100, total: 50 },
+            { id: 'lab-2', type: 'labor', description: 'Circuit Installation — Labor', quantity: 3.75, unit: 'hours', unitPrice: 100, total: 375 },
+            { id: 'mat-1', type: 'material', description: '30-Amp Double-Pole Circuit Breaker (Amazon Business)', quantity: 1, unit: 'each', unitPrice: 29.25, total: 29.25 },
+            { id: 'mat-2', type: 'material', description: '10/3 Non-Metallic Sheathed Cable (50 ft Roll)', quantity: 2, unit: 'roll', unitPrice: 127.40, total: 254.80 },
+            { id: 'eq-int', type: 'equipment', description: 'Multimeter (Shop Tool)', quantity: 1, unit: 'day', unitPrice: 0, total: 0, equipmentBillingType: 'company_expense' },
+        ],
+    };
+
+    const breakdown = buildCustomerQuoteBreakdown(sampleQuote, { isInternal: false });
+    assert.equal(breakdown.hidePartPrices, true);
+    assert.equal(breakdown.laborItems.length, 2);
+    assert.equal(breakdown.laborItems[0].qtyUnitLabel, '0.5 hrs');
+    assert.equal(breakdown.laborItems[1].total, 375);
+    assert.equal(breakdown.partItems.length, 2);
+    assert.equal('unitPrice' in breakdown.partItems[0], false);
+    assert.equal('total' in breakdown.partItems[0], false);
+    assert.equal(breakdown.partsTotal, 284.05);
+    assert.equal(breakdown.otherItems.length, 0); // internal $0 shop tool stripped
+
+    const sms = buildQuoteSmsBody({
+        orgName: 'Techwire Solutions',
+        quoteNumber: 'Q-2026-9001',
+        total: 792.23,
+        quoteUrl: 'https://sb.dispatch-box.com/t/ABC123',
+        quote: sampleQuote,
+    });
+    assert.match(sms, /Diagnostic & Testing \(0\.5 hrs @ \$100\.00\): \$50\.00/);
+    assert.match(sms, /Circuit Installation — Labor \(3\.75 hrs @ \$100\.00\): \$375\.00/);
+    assert.match(sms, /Parts Needed \(Parts Total: \$284\.05\):/);
+    assert.match(sms, /30-Amp Double-Pole Circuit Breaker/);
+    assert.match(sms, /10\/3 Non-Metallic Sheathed Cable \(50 ft Roll\) \(2 roll\)/);
+    assert.doesNotMatch(sms, /\$29\.25|\$127\.40|\$254\.80|Amazon Business|Multimeter/);
+    assert.match(sms, /https:\/\/sb\.dispatch-box\.com\/t\/ABC123/);
+    assert.match(sms, /Reply STOP to opt out\./);
+});
+
+test('quoteTerms: customer submission helper supports note only, change request only, or both together', () => {
+    const baseNotes = [
+        { author: 'system', type: 'status_change', text: 'Quote sent', createdAt: '2026-12-22T20:00:00.000Z' },
+    ];
+
+    // 1. Note / message only (does NOT lock quote into tech_review)
+    const noteOnly = buildCustomerQuoteSubmissionEntries({
+        existingNotes: baseNotes,
+        technicianNote: 'Gate code is #4421.',
+        nowIso: '2026-12-22T21:00:00.000Z',
+    });
+    assert.equal(noteOnly.hasTechnicianNote, true);
+    assert.equal(noteOnly.hasProposedChange, false);
+    assert.equal(noteOnly.nextStatus, undefined);
+    assert.equal(getVisibleCustomerMessages(noteOnly.nextNotes).length, 1);
+
+    // 2. Propose changes only (moves quote to tech_review)
+    const changeOnly = buildCustomerQuoteSubmissionEntries({
+        existingNotes: baseNotes,
+        proposedChange: 'Can we add a surge protector?',
+        nowIso: '2026-12-22T21:05:00.000Z',
+    });
+    assert.equal(changeOnly.hasTechnicianNote, false);
+    assert.equal(changeOnly.hasProposedChange, true);
+    assert.equal(changeOnly.nextStatus, 'tech_review');
+    assert.equal(getVisibleCustomerMessages(changeOnly.nextNotes).length, 1);
+
+    // 3. Both technician note AND proposed change together
+    const both = buildCustomerQuoteSubmissionEntries({
+        existingNotes: baseNotes,
+        technicianNote: 'Gate code is #4421.',
+        proposedChange: 'Can we add a surge protector?',
+        nowIso: '2026-12-22T21:10:00.000Z',
+    });
+    assert.equal(both.hasTechnicianNote, true);
+    assert.equal(both.hasProposedChange, true);
+    assert.equal(both.nextStatus, 'tech_review');
+    const visibleBoth = getVisibleCustomerMessages(both.nextNotes);
+    assert.equal(visibleBoth.length, 2);
+    assert.equal(visibleBoth[0].text, 'Gate code is #4421.');
+    assert.equal(visibleBoth[1].text, 'Can we add a surge protector?');
+    // And modification summary picks the proposed change as latest customer message
+    const summary = getQuoteModificationSummary({
+        quoteNumber: 'Q-2026-8197',
+        total: 850,
+        previousVersions: [{ quoteNumber: 'Q-2026-8197', total: 792.23 }],
+        customerNotes: both.nextNotes,
+    }, 'Pacific/Honolulu');
+    assert.equal(summary.requestedChange?.text, 'Can we add a surge protector?');
 });

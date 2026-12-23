@@ -25,6 +25,7 @@ import {
     resolveCustomDomainTenant,
     resolvePortalLoginButtonText
 } from '../../lib/customDomainHelper';
+import { fetchPublicPortalOrg } from '../../lib/publicPortalLookup';
 import toast from 'react-hot-toast';
 import { Globe, Facebook, Instagram } from 'lucide-react';
 
@@ -121,14 +122,9 @@ export const CustomerPortalLogin: React.FC<Props> = ({ previewOverride, override
                 }
 
                 if (effectiveSlug) {
-                    const { collection, query, where, getDocs } = await import('firebase/firestore');
-                    const orgsRef = collection(db, 'organizations');
-                    const q = query(orgsRef, where('slug', '==', effectiveSlug));
-                    const snapshot = await getDocs(q);
-
-                    if (!snapshot.empty) {
-                        const orgDoc = snapshot.docs[0];
-                        setOrganization({ id: orgDoc.id, ...orgDoc.data() } as Organization);
+                    const lookupRes = await fetchPublicPortalOrg({ slug: effectiveSlug });
+                    if (lookupRes.found && lookupRes.organization) {
+                        setOrganization(lookupRes.organization as Organization);
                         return;
                     }
                 }

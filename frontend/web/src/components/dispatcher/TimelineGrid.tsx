@@ -1,11 +1,17 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useDrop, useDrag } from 'react-dnd';
 import { Job, UserProfile } from '../../types';
-import { format, addMinutes, startOfDay, setHours, setMinutes, differenceInMinutes, isSameDay, addDays, startOfWeek, startOfMonth, endOfMonth, eachDayOfInterval, differenceInDays } from 'date-fns';
+import { format, addMinutes, startOfDay, setHours, setMinutes, differenceInMinutes, isSameDay, addDays, startOfWeek, startOfMonth, endOfMonth, eachDayOfInterval } from 'date-fns';
 import { X, User, Users, Plus, Clock, MapPin, Wrench, AlertTriangle, ChevronRight, Star, Shield, CheckCircle, XCircle, Car, Navigation, AlertCircle, ExternalLink, Edit } from 'lucide-react';
 import { rankTechnicians, TechRecommendation } from '../../lib/techMatchingEngine';
 import { evaluateSlotViability, estimateDriveTime, SlotViabilityResult } from '../../lib/travelEstimator';
 import { getJobScheduleAlerts, evaluateDropSlotAlerts, ScheduleAlert, parseFirestoreDate } from '../../lib/scheduleAlerts';
+import {
+    getJobAvailabilityWindows,
+    isAvailabilityMatchForHour,
+    getMatchingAvailabilitySummaryForDate,
+    getPreferredDropDateTime,
+} from '../../lib/jobStage';
 
 export type ViewMode = 'day' | 'week' | 'month';
 
@@ -62,88 +68,25 @@ const parseFirestoreTimestamp = (ts: any): Date | null => {
 };
 
 // ============================================================================
-// Availability Matching Helper
+// Availability Matching Helper (shared across Day, Week, and Month views)
 // ============================================================================
-const isAvailabilityMatch = (
-    window: { day: string; startTime: string; endTime: string },
-    slotDate: Date,
-    slotHour: number
-): boolean => {
-    try {
-        const [startHour, startMin = 0] = window.startTime.split(':').map(Number);
-        const [endHour, endMin = 0] = window.endTime.split(':').map(Number);
+const isAvailabilityMatch = isAvailabilityMatchForHour;
 
-        // 1. Only match time slots in the future
-        const now = new Date();
-        const slotEnd = new Date(slotDate.getFullYear(), slotDate.getMonth(), slotDate.getDate(), slotHour + 1, 0, 0, 0);
-        if (slotEnd <= now) {
-            return false;
-        }
-
-        // 2. Check Date Match
-        const dayOfWeek = format(slotDate, 'EEEE').toLowerCase();
-        const dateStr = format(slotDate, 'yyyy-MM-dd');
-        const windowDay = (window.day || '').trim().toLowerCase();
-
-        let isDateMatch = false;
-        if (windowDay === dateStr) {
-            // Exact date match (e.g. "2026-08-21")
-            isDateMatch = true;
-        } else if (windowDay === dayOfWeek || (windowDay.length >= 3 && dayOfWeek.startsWith(windowDay))) {
-            // Generic recurring day of week match (e.g. "monday" or "mon")
-            // Only match if within next 14 days and not in the past
-            const daysDiff = differenceInDays(slotDate, now);
-            if (daysDiff >= 0 && daysDiff <= 14) {
-                isDateMatch = true;
-            }
-        }
-
-        if (!isDateMatch) return false;
-
-        // 3. Check Time Window Overlap
-        const slotStartMinutes = slotHour * 60;
-        const slotEndMinutes = (slotHour + 1) * 60;
-        const windowStartMinutes = startHour * 60 + startMin;
-        const windowEndMinutes = endHour * 60 + endMin;
-
-        return slotStartMinutes < windowEndMinutes && slotEndMinutes > windowStartMinutes;
-    } catch {
-        return false;
-    }
-};
-
-// Check if a date has any availability match for the focused job
 const dateHasAvailability = (
     job: Job | null | undefined,
     date: Date
-): boolean => {
-    if (!job?.request?.availabilityWindows?.length) return false;
-    for (let hour = TIME_SLOTS_START; hour < TIME_SLOTS_END; hour++) {
-        for (const w of job.request.availabilityWindows) {
-            if (isAvailabilityMatch(w, date, hour)) return true;
-        }
-    }
-    return false;
-};
+): boolean => getMatchingAvailabilitySummaryForDate(job, date, { start: TIME_SLOTS_START, end: TIME_SLOTS_END }).matched;
 
-// Compute which hours match for a given day and return compact labels
 const getMatchingHoursForDay = (
     job: Job | null | undefined,
     date: Date
 ): string[] => {
-    const hours: string[] = [];
-    if (!job?.request?.availabilityWindows?.length) return hours;
-    for (let hour = TIME_SLOTS_START; hour < TIME_SLOTS_END; hour++) {
-        for (const w of job.request.availabilityWindows) {
-            if (isAvailabilityMatch(w, date, hour)) {
-                const h = hour > 12 ? hour - 12 : hour;
-                const ampm = hour >= 12 ? 'PM' : 'AM';
-                hours.push(`${h}${ampm}`);
-                break;
-            }
-        }
-    }
-    return hours;
+    const summary = getMatchingAvailabilitySummaryForDate(job, date, { start: TIME_SLOTS_START, end: TIME_SLOTS_END });
+    return summary.hours.map((hour) => {
+        const h = hour > 12 ? hour - 12 : hour;
+        const ampm = hour >= 12 ? 'PM' : 'AM';
+        return `${h}${ampm}`;
+    });
 };
 
 // Convert matching hours array into a readable time range label
@@ -427,6 +370,7 @@ export const TimelineGrid: React.FC<TimelineGridProps> = ({
                 jobs={jobs}
                 focusedJob={focusedJob}
                 onDayClick={onDayClick}
+                onJobDrop={onJobDrop}
                 techMatchScores={techMatchScores}
             />
         );
@@ -519,8 +463,8 @@ const DayView = ({
                     {timeSlots.map((slot, index) => {
                         const hour = slot.getHours();
                         const isHourMark = slot.getMinutes() === 0;
-                        const hasAvailability = focusedJob && isHourMark &&
-                            focusedJob.request?.availabilityWindows?.some(w =>
+                        const hasAvailability = Boolean(focusedJob) && isHourMark &&
+                            getJobAvailabilityWindows(focusedJob).some(w =>
                                 isAvailabilityMatch(w, viewDate, hour)
                             );
 
@@ -811,18 +755,8 @@ const WeekDayCell = ({
 
     const [{ isOver }, drop] = useDrop(() => ({
         accept: 'JOB',
-        drop: (item: { id: string }) => {
-            let dropTime = setMinutes(setHours(date, 9), 0);
-            if (focusedJob?.request?.availabilityWindows) {
-                for (const w of focusedJob.request.availabilityWindows) {
-                    for (let hour = TIME_SLOTS_START; hour < TIME_SLOTS_END; hour++) {
-                        if (isAvailabilityMatch(w, date, hour)) {
-                            dropTime = setMinutes(setHours(date, hour), 0);
-                            break;
-                        }
-                    }
-                }
-            }
+        drop: (item: { id: string; job?: Job }) => {
+            const dropTime = getPreferredDropDateTime(item.job || focusedJob, date, 9);
             onJobDrop(item.id, tech.id, dropTime);
         },
         collect: (monitor) => ({
@@ -902,14 +836,139 @@ const WeekDayCell = ({
 };
 
 // ============================================================================
-// MONTH VIEW
+// MONTH VIEW (Drop-enabled + customer requested days/times highlighted)
 // ============================================================================
-const MonthView = ({ viewDate, technicians, jobs, focusedJob, onDayClick, techMatchScores }: {
+const DispatcherMonthDayCell = ({
+    day,
+    isCurrentMonth,
+    dayJobs,
+    focusedJob,
+    allJobs,
+    technicians,
+    techMatchScores,
+    onDayClick,
+    onJobDrop,
+}: {
+    day: Date;
+    isCurrentMonth: boolean;
+    dayJobs: Job[];
+    focusedJob?: Job | null;
+    allJobs: Job[];
+    technicians: UserProfile[];
+    techMatchScores?: Map<string, TechRecommendation>;
+    onDayClick?: (date: Date) => void;
+    onJobDrop?: (jobId: string, techId: string, startTime: Date) => void;
+}) => {
+    const [{ isOver, draggedItem }, drop] = useDrop(() => ({
+        accept: 'JOB',
+        drop: (item: { id: string; job?: Job }) => {
+            if (!onJobDrop || technicians.length === 0) return;
+            const droppedJob = item.job || allJobs.find(j => j.id === item.id) || focusedJob;
+            const dropTime = getPreferredDropDateTime(droppedJob, day, 9);
+            let bestTechId = technicians[0].id;
+            if (techMatchScores && techMatchScores.size > 0) {
+                const ranked = Array.from(techMatchScores.values()).sort((a, b) => b.compositeScore - a.compositeScore);
+                const visibleBest = ranked.find(r => technicians.some(t => t.id === r.tech.id));
+                if (visibleBest) bestTechId = visibleBest.tech.id;
+            }
+            onJobDrop(item.id, bestTechId, dropTime);
+        },
+        collect: (monitor) => ({
+            isOver: !!monitor.isOver(),
+            draggedItem: monitor.getItem() as { id?: string; job?: Job } | null,
+        }),
+    }), [day.getTime(), onJobDrop, technicians, allJobs, focusedJob, techMatchScores]);
+
+    const dayIsToday = isSameDay(day, new Date());
+    const activeJob = draggedItem?.job || focusedJob || (draggedItem?.id ? allJobs.find(j => j.id === draggedItem.id) : null) || null;
+    const availSummary = activeJob
+        ? getMatchingAvailabilitySummaryForDate(activeJob, day, { start: TIME_SLOTS_START, end: TIME_SLOTS_END })
+        : null;
+    const hasAvail = Boolean(availSummary?.matched);
+
+    return (
+        <div
+            ref={drop}
+            className={`min-h-[100px] p-2 cursor-pointer transition-colors ${
+                isOver && hasAvail
+                    ? 'bg-emerald-200 ring-2 ring-inset ring-emerald-600'
+                    : isOver
+                        ? 'bg-blue-100 ring-2 ring-inset ring-blue-500'
+                        : hasAvail
+                            ? 'bg-emerald-100/90 ring-2 ring-inset ring-emerald-500'
+                            : !isCurrentMonth
+                                ? 'bg-gray-50 opacity-50'
+                                : dayIsToday
+                                    ? 'bg-blue-50'
+                                    : 'bg-white hover:bg-blue-50'
+            }`}
+            onClick={() => onDayClick?.(day)}
+        >
+            {/* Day number */}
+            <div className="flex items-center justify-between mb-1">
+                <div className={`text-sm font-bold ${
+                    dayIsToday ? 'text-white bg-blue-600 w-6 h-6 rounded-full flex items-center justify-center text-xs' :
+                    hasAvail ? 'text-emerald-950' :
+                    isCurrentMonth ? 'text-gray-800' : 'text-gray-400'
+                }`}>
+                    {format(day, 'd')}
+                </div>
+                {isOver && (
+                    <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-700 text-white">
+                        Drop
+                    </span>
+                )}
+            </div>
+
+            {/* Availability indicator */}
+            {hasAvail && availSummary && (
+                <div className="customer-request-badge bg-emerald-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded mb-1 inline-block tracking-wide uppercase leading-tight">
+                    <div>✓ Requested</div>
+                    {availSummary.rangeLabel && <div className="text-[8px] font-bold opacity-95">{availSummary.rangeLabel}</div>}
+                </div>
+            )}
+
+            {/* Available techs count when job selected */}
+            {hasAvail && isCurrentMonth && activeJob && techMatchScores && (
+                <div className="text-[9px] text-blue-700 font-semibold mb-0.5">
+                    {Array.from(techMatchScores.values()).filter(r => r.compositeScore >= 40).length} techs qualified
+                </div>
+            )}
+
+            {/* Job chips */}
+            {isCurrentMonth && dayJobs.length > 0 && (
+                <div className="space-y-0.5">
+                    {dayJobs.slice(0, 3).map(job => (
+                        <div
+                            key={job.id}
+                            className={`text-[9px] rounded px-1 py-0.5 text-white truncate ${
+                                job.status === 'in_progress' ? 'bg-green-500' :
+                                job.priority === 'critical' ? 'bg-red-500' :
+                                job.priority === 'high' ? 'bg-orange-500' :
+                                'bg-blue-500'
+                            }`}
+                        >
+                            {job.customer.name}
+                        </div>
+                    ))}
+                    {dayJobs.length > 3 && (
+                        <div className="text-[9px] text-gray-500 font-medium">
+                            +{dayJobs.length - 3} more
+                        </div>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+};
+
+const MonthView = ({ viewDate, technicians, jobs, focusedJob, onDayClick, onJobDrop, techMatchScores }: {
     viewDate: Date;
     technicians: UserProfile[];
     jobs: Job[];
     focusedJob?: Job | null;
     onDayClick?: (date: Date) => void;
+    onJobDrop?: (jobId: string, techId: string, startTime: Date) => void;
     techMatchScores?: Map<string, TechRecommendation>;
 }) => {
     const monthStart = startOfMonth(viewDate);
@@ -935,73 +994,24 @@ const MonthView = ({ viewDate, technicians, jobs, focusedJob, onDayClick, techMa
             <div className="grid grid-cols-7 gap-px flex-1 bg-gray-200 rounded-lg overflow-hidden">
                 {allDays.map(day => {
                     const isCurrentMonth = day.getMonth() === viewDate.getMonth();
-                    const dayIsToday = isSameDay(day, new Date());
                     const dayJobs = jobs.filter(j => {
                         const schedDate = parseFirestoreTimestamp(j.scheduled_at);
                         return schedDate && isSameDay(schedDate, day);
                     });
-                    const hasAvail = dateHasAvailability(focusedJob, day);
-                    const monthMatchHours = hasAvail ? getMatchingHoursForDay(focusedJob, day) : [];
-                    const monthTimeLabel = getTimeRangeLabel(monthMatchHours);
 
                     return (
-                        <div
+                        <DispatcherMonthDayCell
                             key={day.toISOString()}
-                            className={`min-h-[100px] p-2 cursor-pointer hover:bg-blue-50 transition-colors ${
-                                !isCurrentMonth ? 'bg-gray-50 opacity-50' :
-                                dayIsToday ? 'bg-blue-50' :
-                                hasAvail ? 'bg-green-50' :
-                                'bg-white'
-                            }`}
-                            onClick={() => onDayClick?.(day)}
-                        >
-                            {/* Day number */}
-                            <div className={`text-sm font-bold mb-1 ${
-                                dayIsToday ? 'text-white bg-blue-600 w-6 h-6 rounded-full flex items-center justify-center text-xs' :
-                                isCurrentMonth ? 'text-gray-800' : 'text-gray-400'
-                            }`}>
-                                {format(day, 'd')}
-                            </div>
-
-                            {/* Availability indicator */}
-                            {hasAvail && isCurrentMonth && (
-                                <div className="customer-request-badge bg-green-500 text-white text-[8px] font-extrabold px-1.5 py-0.5 rounded mb-1 inline-block tracking-wide uppercase leading-tight">
-                                    <div>Requested</div>
-                                    {monthTimeLabel && <div className="text-[7px] font-bold opacity-90">{monthTimeLabel}</div>}
-                                </div>
-                            )}
-
-                            {/* Available techs count when job selected */}
-                            {hasAvail && isCurrentMonth && focusedJob && techMatchScores && (
-                                <div className="text-[8px] text-blue-600 font-medium mb-0.5">
-                                    {Array.from(techMatchScores.values()).filter(r => r.compositeScore >= 40).length} techs available
-                                </div>
-                            )}
-
-                            {/* Job chips */}
-                            {isCurrentMonth && dayJobs.length > 0 && (
-                                <div className="space-y-0.5">
-                                    {dayJobs.slice(0, 3).map(job => (
-                                        <div
-                                            key={job.id}
-                                            className={`text-[9px] rounded px-1 py-0.5 text-white truncate ${
-                                                job.status === 'in_progress' ? 'bg-green-500' :
-                                                job.priority === 'critical' ? 'bg-red-500' :
-                                                job.priority === 'high' ? 'bg-orange-500' :
-                                                'bg-blue-500'
-                                            }`}
-                                        >
-                                            {job.customer.name}
-                                        </div>
-                                    ))}
-                                    {dayJobs.length > 3 && (
-                                        <div className="text-[9px] text-gray-500 font-medium">
-                                            +{dayJobs.length - 3} more
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
+                            day={day}
+                            isCurrentMonth={isCurrentMonth}
+                            dayJobs={dayJobs}
+                            focusedJob={focusedJob}
+                            allJobs={jobs}
+                            technicians={technicians}
+                            techMatchScores={techMatchScores}
+                            onDayClick={onDayClick}
+                            onJobDrop={onJobDrop}
+                        />
                     );
                 })}
             </div>
@@ -1172,9 +1182,9 @@ const TechnicianRow = ({
 
                 {timeSlots.map((slot, index) => {
                     const slotHour = slot.getHours();
-                    const hasCustomerAvailability = focusedJob?.request?.availabilityWindows?.some(w =>
+                    const hasCustomerAvailability = getJobAvailabilityWindows(focusedJob).some(w =>
                         isAvailabilityMatch(w, viewDate, slotHour)
-                    ) || false;
+                    );
 
                     const viability = focusedJob
                         ? evaluateSlotViability(focusedJob, tech, jobs, slot, focusedJob.estimated_duration || 60)

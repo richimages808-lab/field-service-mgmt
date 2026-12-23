@@ -620,7 +620,8 @@ function buildSafeResourceView(type: TokenResourceType, data: any, id: string): 
                 scopeOfWork: data.scopeOfWork || "",
                 validUntil: data.validUntil,
                 customer: data.customer || {},
-                presentationMode: data.presentationMode || "full",
+                presentationMode: data.presentationMode || "detailed",
+                messageDetailMode: data.messageDetailMode || "link_only",
             };
 
         case "invoice":

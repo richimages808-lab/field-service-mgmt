@@ -160,6 +160,11 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
         return <Navigate to="/login" replace />;
     }
 
+    // Never allow customer portal accounts onto internal business staff routes
+    if (user.role === 'customer') {
+        return <Navigate to="/portal" replace />;
+    }
+
     return <Layout>{children}</Layout>;
 };
 

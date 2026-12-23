@@ -20,6 +20,7 @@ const {
     buildCustomerDnsRecords,
     buildDomainConnectVariables,
     buildDomainConnectApplyQuery,
+    pickPublicPortalOrgFields,
 } = require("../lib/customDomainHelper");
 
 test("customDomainHelper: normalizes URLs, validates hostnames, and extracts apex/relative hosts", () => {
@@ -211,4 +212,35 @@ test("customDomainHelper: builds Domain Connect template variables and apply que
         ),
         "https://dispatch-box.com"
     );
+});
+
+test("customDomainHelper: pickPublicPortalOrgFields returns safe public branding and strips private org fields", () => {
+    const out = pickPublicPortalOrgFields("org_123", {
+        name: "TechWire Solutions",
+        slug: "techwire-solutions",
+        stripeAccountId: "acct_secret",
+        stripeChargesEnabled: true,
+        twilioPhoneNumber: "+18084684677",
+        branding: { companyName: "TechWire Solutions", primaryColor: "#2563eb" },
+        portalConfig: { isActive: true, slug: "techwire-solutions" },
+        address: { street: "123 Private St", city: "Honolulu", state: "HI" },
+        settings: {
+            stripeEnabled: true,
+            termsConfig: { defaultRegion: "HI" },
+            upfrontPaymentPolicy: { disclaimerText: "24h notice" },
+        },
+        automation: { quotes: "partial" },
+    });
+
+    assert.equal(out.id, "org_123");
+    assert.equal(out.slug, "techwire-solutions");
+    assert.equal(out.branding.primaryColor, "#2563eb");
+    assert.equal(out.portalConfig.isActive, true);
+    assert.equal(out.communicationChannels.contactPhone, "+18084684677");
+    assert.deepEqual(out.address, { city: "Honolulu", state: "HI" });
+    assert.deepEqual(out.settings.termsConfig, { defaultRegion: "HI" });
+    assert.equal(out.settings.upfrontPaymentPolicy.disclaimerText, "24h notice");
+    assert.equal("stripeAccountId" in out, false);
+    assert.equal("automation" in out, false);
+    assert.equal("stripeEnabled" in out.settings, false);
 });

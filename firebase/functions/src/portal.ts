@@ -4,6 +4,7 @@ import { getFlashModel, getLatestFlashModelName, getSyncFlashModel } from './ai/
 import { logGeminiUsage } from './billing';
 import { createAccessTokenBatch } from './accessTokens';
 import { sanitizeForFirestore } from './utils/sanitize';
+import { pickPublicPortalOrgFields } from './customDomainHelper';
 import { filterOutOfScopeParts, isInventoryMatchCompatible, isItemRelevantToRequest, buildScopeRelevancePromptRules, assessServiceScope, SERVICE_SCOPE_JSON_SCHEMA, ServiceScopeReview } from './ai/scopeRelevance';
 
 const db = admin.firestore();
@@ -1572,6 +1573,8 @@ async function generateServerSideQuote(
         version: 1,
         scopeOfWork: fullScopeOfWork,
         customerScopeSummary,
+        presentationMode: orgSettings?.defaultQuotePresentationMode || 'detailed',
+        messageDetailMode: orgSettings?.defaultQuoteMessageDetailMode || 'link_only',
         lineItems: cleanLineItems,
         subtotal,
         taxRate,
@@ -2401,5 +2404,63 @@ export const ensureCustomerPortalSession = functions.https.onCall(async (data, c
         role: 'customer',
         orgId: resolvedOrgId,
         customerId,
+    };
+});
+
+/**
+ * Public read-only organization branding & portal configuration lookup (no auth required).
+ * Returns only non-sensitive customer-facing fields so public portals, login pages,
+ * quote views, and deposit checkouts work without exposing raw `organizations` docs in Firestore rules.
+ */
+export const getPublicPortalOrg = functions.https.onCall(async (data) => {
+    const rawSlug = typeof data?.slug === 'string' ? data.slug.trim() : '';
+    const rawOrgId = typeof data?.orgId === 'string' ? data.orgId.trim() : '';
+    const requireActivePortal = Boolean(data?.requireActivePortal);
+
+    if (!rawSlug && !rawOrgId) {
+        throw new functions.https.HttpsError('invalid-argument', 'slug or orgId is required');
+    }
+
+    let orgDoc: FirebaseFirestore.DocumentSnapshot | null = null;
+
+    if (rawOrgId) {
+        const directSnap = await db.collection('organizations').doc(rawOrgId).get();
+        if (directSnap.exists) {
+            orgDoc = directSnap;
+        }
+    }
+
+    if (!orgDoc && rawSlug) {
+        const candidates = Array.from(new Set([rawSlug, rawSlug.toLowerCase()].filter(Boolean)));
+        for (const candidateSlug of candidates) {
+            let orgSnap = await db.collection('organizations')
+                .where('slug', '==', candidateSlug)
+                .limit(1)
+                .get();
+            if (orgSnap.empty) {
+                orgSnap = await db.collection('organizations')
+                    .where('portalConfig.slug', '==', candidateSlug)
+                    .limit(1)
+                    .get();
+            }
+            if (!orgSnap.empty) {
+                orgDoc = orgSnap.docs[0];
+                break;
+            }
+        }
+    }
+
+    if (!orgDoc || !orgDoc.exists) {
+        return { found: false };
+    }
+
+    const orgData = orgDoc.data() || {};
+    if (requireActivePortal && orgData.portalConfig?.isActive === false) {
+        return { found: false, inactive: true };
+    }
+
+    return {
+        found: true,
+        organization: pickPublicPortalOrgFields(orgDoc.id, orgData),
     };
 });

@@ -16,7 +16,17 @@ import {
     Layers,
     Info
 } from 'lucide-react';
-import { dispatchQuoteDelivery } from '../../lib/quoteService';
+import { dispatchQuoteDelivery, getCustomerPortalBaseUrl } from '../../lib/quoteService';
+import { useAuth } from '../../auth/AuthProvider';
+import {
+    buildQuoteSmsBody,
+    normalizeQuoteMessageDetailMode,
+    normalizeQuotePresentationMode,
+    QUOTE_MESSAGE_DETAIL_OPTIONS,
+    QUOTE_PRESENTATION_MODE_OPTIONS,
+    type QuoteMessageDetailModeValue,
+    type QuotePresentationModeValue,
+} from '../../lib/quoteTerms';
 import toast from 'react-hot-toast';
 
 export interface SendQuoteDeliveryModalProps {
@@ -32,6 +42,9 @@ export interface SendQuoteDeliveryModalProps {
     jobId?: string;
     scopeOfWork?: string;
     initialTermsRequired?: boolean;
+    quote?: any;
+    initialPresentationMode?: QuotePresentationModeValue;
+    initialMessageDetailMode?: QuoteMessageDetailModeValue;
     onSuccess?: (quoteId: string, channels: string[]) => void;
 }
 
@@ -57,8 +70,12 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
     jobId,
     scopeOfWork,
     initialTermsRequired = true,
+    quote,
+    initialPresentationMode,
+    initialMessageDetailMode,
     onSuccess
 }) => {
+    const { organization } = useAuth();
     // Channel selection state
     const [emailEnabled, setEmailEnabled] = useState(true);
     const [smsEnabled, setSmsEnabled] = useState(false);
@@ -70,6 +87,12 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
     const [name, setName] = useState(customerName);
     const [termsRequired, setTermsRequired] = useState(initialTermsRequired);
     const [termsChanged, setTermsChanged] = useState(false);
+    const [presentationMode, setPresentationMode] = useState<QuotePresentationModeValue>(() =>
+        normalizeQuotePresentationMode(initialPresentationMode || (organization?.settings as any)?.defaultQuotePresentationMode)
+    );
+    const [messageDetailMode, setMessageDetailMode] = useState<QuoteMessageDetailModeValue>(() =>
+        normalizeQuoteMessageDetailMode(initialMessageDetailMode || (organization?.settings as any)?.defaultQuoteMessageDetailMode)
+    );
 
     const [isSending, setIsSending] = useState(false);
     const [validationError, setValidationError] = useState<string | null>(null);
@@ -82,6 +105,16 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
             setName(customerName || '');
             setTermsRequired(initialTermsRequired);
             setTermsChanged(false);
+            setPresentationMode(
+                normalizeQuotePresentationMode(
+                    initialPresentationMode || quote?.presentationMode || (organization?.settings as any)?.defaultQuotePresentationMode
+                )
+            );
+            setMessageDetailMode(
+                normalizeQuoteMessageDetailMode(
+                    initialMessageDetailMode || quote?.messageDetailMode || (organization?.settings as any)?.defaultQuoteMessageDetailMode
+                )
+            );
             setValidationError(null);
             // Default to Email if available; if only phone, default to SMS
             if (initialEmail) {
@@ -91,7 +124,7 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
                 setSmsEnabled(true);
             }
         }
-    }, [isOpen, initialEmail, initialPhone, customerName]);
+    }, [isOpen, initialEmail, initialPhone, customerName, initialPresentationMode, initialMessageDetailMode, quote?.presentationMode, quote?.messageDetailMode, organization?.settings]);
 
     if (!isOpen) return null;
 
@@ -188,6 +221,8 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
                     sms: smsEnabled,
                     call: callEnabled
                 },
+                presentationMode,
+                messageDetailMode,
                 ...(termsChanged ? { termsRequired, termsOverridden: true } : {})
             });
 
@@ -528,6 +563,70 @@ export const SendQuoteDeliveryModal: React.FC<SendQuoteDeliveryModalProps> = ({
                                 </div>
                             </div>
                         </div>
+                    </div>
+
+                    {/* Quote Display & Email/Text Details */}
+                    <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wider">
+                            <Layers className="w-3.5 h-3.5 text-blue-600" />
+                            Quote Format &amp; Messaging Details
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                    Presentation Format
+                                </label>
+                                <select
+                                    value={presentationMode}
+                                    onChange={(e) => setPresentationMode(e.target.value as QuotePresentationModeValue)}
+                                    className="w-full text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                                >
+                                    {QUOTE_PRESENTATION_MODE_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>{opt.shortLabel}</option>
+                                    ))}
+                                </select>
+                                <p className="text-[11px] text-slate-500 mt-1 leading-snug">
+                                    {QUOTE_PRESENTATION_MODE_OPTIONS.find(o => o.value === presentationMode)?.description}
+                                </p>
+                            </div>
+                            <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                    Text &amp; Email Details
+                                </label>
+                                <select
+                                    value={messageDetailMode}
+                                    onChange={(e) => setMessageDetailMode(e.target.value as QuoteMessageDetailModeValue)}
+                                    className="w-full text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                                >
+                                    {QUOTE_MESSAGE_DETAIL_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                    ))}
+                                </select>
+                                <p className="text-[11px] text-slate-500 mt-1 leading-snug">
+                                    {QUOTE_MESSAGE_DETAIL_OPTIONS.find(o => o.value === messageDetailMode)?.description}
+                                </p>
+                            </div>
+                        </div>
+
+                        {(smsEnabled || emailEnabled) && messageDetailMode !== 'link_only' && quote?.lineItems?.length > 0 && presentationMode !== 'single_price' && (
+                            <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-1">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                                    <Info className="w-3 h-3 text-blue-600" />
+                                    Customer Breakdown Preview ({presentationMode === 'labor_itemized_parts_total' ? 'Labor Hours & Cost + Parts List Only' : QUOTE_PRESENTATION_MODE_OPTIONS.find(o => o.value === presentationMode)?.shortLabel})
+                                </p>
+                                <pre className="text-[11px] text-slate-700 whitespace-pre-wrap font-sans leading-relaxed max-h-36 overflow-y-auto">
+                                    {buildQuoteSmsBody({
+                                        orgName: (organization as any)?.branding?.companyName || organization?.name || 'DispatchBox',
+                                        quoteNumber,
+                                        total,
+                                        quoteUrl: `${getCustomerPortalBaseUrl()}/t/${quote?.accessToken || '...'}`,
+                                        quote,
+                                        presentationMode,
+                                        messageDetailMode: 'email_and_sms',
+                                    })}
+                                </pre>
+                            </div>
+                        )}
                     </div>
 
                     {/* Customer Name Confirmation */}

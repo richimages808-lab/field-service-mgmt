@@ -20,7 +20,16 @@ import { sanitizeForFirestore } from '../lib/aiQuoteGenerator';
 import { getCanonicalMaterialKey } from '../lib/materialUtils';
 import { getVendorStockDetails, isLocalVendor } from '../utils/vendorStock';
 import { getCustomerPortalBaseUrl } from '../lib/quoteService';
-import { formatCustomerScopeOfWork } from '../lib/quoteTerms';
+import {
+  buildCustomerQuoteBreakdown,
+  formatCustomerScopeOfWork,
+  normalizeQuoteMessageDetailMode,
+  normalizeQuotePresentationMode,
+  QUOTE_MESSAGE_DETAIL_OPTIONS,
+  QUOTE_PRESENTATION_MODE_OPTIONS,
+  type QuoteMessageDetailModeValue,
+  type QuotePresentationModeValue,
+} from '../lib/quoteTerms';
 import { RichVendorDropdown } from './RichVendorDropdown';
 import { ScopeReviewAccordion, ScopeVersionItem } from './ScopeReviewAccordion';
 import { RecordScopeChangeModal } from './RecordScopeChangeModal';
@@ -56,7 +65,7 @@ interface EditableLineItem extends QuoteLineItem {
 function extractStateOrArea(address: string): string | null {
   if (!address) return null;
   const upperAddress = address.toUpperCase();
-  
+
   // Look for standard 2-letter state abbreviations at the end before zip
   const stateRegex = /\b([A-Z]{2})\b\s+\d{5}(-\d{4})?$/;
   const match = address.match(stateRegex);
@@ -64,25 +73,25 @@ function extractStateOrArea(address: string): string | null {
 
   // Check full state names
   const states = [
-    'ALABAMA','ALASKA','ARIZONA','ARKANSAS','CALIFORNIA','COLORADO','CONNECTICUT','DELAWARE','FLORIDA','GEORGIA',
-    'HAWAII','IDAHO','ILLINOIS','INDIANA','IOWA','KANSAS','KENTUCKY','LOUISIANA','MAINE','MARYLAND',
-    'MASSACHUSETTS','MICHIGAN','MINNESOTA','MISSISSIPPI','MISSOURI','MONTANA','NEBRASKA','NEVADA',
-    'NEW HAMPSHIRE','NEW JERSEY','NEW MEXICO','NEW YORK','NORTH CAROLINA','NORTH DAKOTA','OHIO','OKLAHOMA',
-    'OREGON','PENNSYLVANIA','RHODE ISLAND','SOUTH CAROLINA','SOUTH DAKOTA','TENNESSEE','TEXAS','UTAH',
-    'VERMONT','VIRGINIA','WASHINGTON','WEST VIRGINIA','WISCONSIN','WYOMING'
+    'ALABAMA', 'ALASKA', 'ARIZONA', 'ARKANSAS', 'CALIFORNIA', 'COLORADO', 'CONNECTICUT', 'DELAWARE', 'FLORIDA', 'GEORGIA',
+    'HAWAII', 'IDAHO', 'ILLINOIS', 'INDIANA', 'IOWA', 'KANSAS', 'KENTUCKY', 'LOUISIANA', 'MAINE', 'MARYLAND',
+    'MASSACHUSETTS', 'MICHIGAN', 'MINNESOTA', 'MISSISSIPPI', 'MISSOURI', 'MONTANA', 'NEBRASKA', 'NEVADA',
+    'NEW HAMPSHIRE', 'NEW JERSEY', 'NEW MEXICO', 'NEW YORK', 'NORTH CAROLINA', 'NORTH DAKOTA', 'OHIO', 'OKLAHOMA',
+    'OREGON', 'PENNSYLVANIA', 'RHODE ISLAND', 'SOUTH CAROLINA', 'SOUTH DAKOTA', 'TENNESSEE', 'TEXAS', 'UTAH',
+    'VERMONT', 'VIRGINIA', 'WASHINGTON', 'WEST VIRGINIA', 'WISCONSIN', 'WYOMING'
   ];
-  
+
   for (const state of states) {
     if (upperAddress.includes(state)) {
       return state;
     }
   }
-  
+
   // Check general state abbreviation surrounded by word boundaries
   const stateAbbrs = [
-    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA','HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-    'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ','NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-    'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY'
+    'AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'FL', 'GA', 'HI', 'ID', 'IL', 'IN', 'IA', 'KS', 'KY', 'LA', 'ME', 'MD',
+    'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ', 'NM', 'NY', 'NC', 'ND', 'OH', 'OK', 'OR', 'PA', 'RI', 'SC',
+    'SD', 'TN', 'TX', 'UT', 'VT', 'VA', 'WA', 'WV', 'WI', 'WY'
   ];
   for (const abbr of stateAbbrs) {
     const regex = new RegExp(`\\b${abbr}\\b`);
@@ -133,7 +142,12 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
   const [customerAddress, setCustomerAddress] = useState('');
 
   // Quote Display Settings State
-  const [presentationMode, setPresentationMode] = useState<'detailed' | 'category_rollup' | 'single_price'>('detailed');
+  const [presentationMode, setPresentationMode] = useState<QuotePresentationModeValue>(() =>
+    normalizeQuotePresentationMode((organization?.settings as any)?.defaultQuotePresentationMode)
+  );
+  const [messageDetailMode, setMessageDetailMode] = useState<QuoteMessageDetailModeValue>(() =>
+    normalizeQuoteMessageDetailMode((organization?.settings as any)?.defaultQuoteMessageDetailMode)
+  );
   const [displayTax, setDisplayTax] = useState(true);
   const [taxRate, setTaxRate] = useState<number>(0);
   const [discountType, setDiscountType] = useState<'percentage' | 'fixed'>('fixed');
@@ -332,7 +346,8 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
   // Load AI analysis + quote data
   const loadData = useCallback(async () => {
     const targetJobId = ticket?.autoJobId || job?.id;
-    const targetQuoteId = ticket?.autoQuoteId || job?.active_quote_id || job?.latestQuoteId;
+    let targetQuoteId = ticket?.autoQuoteId || job?.active_quote_id || job?.latestQuoteId;
+    if (targetQuoteId === 'skipped') targetQuoteId = undefined;
 
     if (!targetJobId && !targetQuoteId) {
       setLoading(false);
@@ -348,6 +363,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
         if (jobSnap.exists()) {
           const j = jobSnap.data();
           currentJob = j;
+          const jobLinkedId = j.active_quote_id || j.latestQuoteId;
+          if (!targetQuoteId && jobLinkedId && jobLinkedId !== 'skipped') {
+            targetQuoteId = jobLinkedId;
+          }
           setJobData({ id: jobSnap.id, ...j });
           // Initialize editable customer fields from job data
           setCustomerName(j.customer?.name || ticket?.requestorName || '');
@@ -357,6 +376,24 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           if (j.aiRecommendation) {
             setAiRec(j.aiRecommendation);
             setEditableAiRec(j.aiRecommendation);
+          }
+        }
+      }
+
+      if (!targetQuoteId && targetJobId && user?.org_id) {
+        const jobQuotesSnap = await getDocs(query(
+          collection(db, 'quotes'),
+          where('org_id', '==', user.org_id),
+          where('job_id', '==', targetJobId)
+        )).catch(() => null);
+        if (jobQuotesSnap && !jobQuotesSnap.empty) {
+          const toMs = (raw: any) => raw?.toMillis?.() ?? (typeof raw?.seconds === 'number' ? raw.seconds * 1000 : new Date(raw || 0).getTime()) ?? 0;
+          const candidates = jobQuotesSnap.docs
+            .map(d => ({ id: d.id, ...(d.data() as any) }))
+            .filter(q => q.status !== 'declined' && q.status !== 'rejected')
+            .sort((a, b) => (toMs(b.updatedAt || b.createdAt) || 0) - (toMs(a.updatedAt || a.createdAt) || 0));
+          if (candidates.length > 0) {
+            targetQuoteId = candidates[0].id;
           }
         }
       }
@@ -409,9 +446,9 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               }
             }
           }
-          
+
           const rawItems = (itemsToLoad || []).map((li: any) => ({ ...li, _editing: false }));
-          
+
           // Consolidate duplicate or synonym material line items by canonical key
           const consolidatedItems: any[] = [];
           const materialKeyMap = new Map<string, any>();
@@ -465,7 +502,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               const existing = materialKeyMap.get(cKey);
               existing.quantity = Math.max(Number(existing.quantity) || 1, Number(item.quantity) || 1);
               existing.total = Math.round(existing.unitPrice * existing.quantity * 100) / 100;
-              
+
               // Merge alternateVendors
               const existingAlts = existing.alternateVendors || [];
               const newAlts = item.alternateVendors || [];
@@ -542,12 +579,21 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           }
 
           setScopeOfWork(scopeToLoad || '');
-          setPresentationMode(q.presentationMode || 'detailed');
+          setPresentationMode(
+            q.presentationMode
+              ? normalizeQuotePresentationMode(q.presentationMode)
+              : normalizeQuotePresentationMode((organization?.settings as any)?.defaultQuotePresentationMode)
+          );
+          setMessageDetailMode(
+            q.messageDetailMode
+              ? normalizeQuoteMessageDetailMode(q.messageDetailMode)
+              : normalizeQuoteMessageDetailMode((organization?.settings as any)?.defaultQuoteMessageDetailMode)
+          );
           setDisplayTax(q.displayTax !== false);
           setDiscountType(q.discountType || 'fixed');
           setDiscountValue(q.discountValue || 0);
           setDiscountReason(q.discountReason || '');
-          
+
           if (q.taxRate !== undefined) {
             setTaxRate(q.taxRate);
             if (q.taxSourceInfo) {
@@ -638,7 +684,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           source: ticket.source || 'WEBSITE_PORTAL'
         };
         if (ticket.address) jobDataPayload.location = { address: ticket.address };
-        
+
         if ((ticket.metadata as any)?.aiRecommendation) {
           jobDataPayload.aiRecommendation = (ticket.metadata as any).aiRecommendation;
         } else if ((ticket as any).aiRecommendation) {
@@ -796,13 +842,13 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           discountAmount = discountValue;
         }
       }
-      
+
       const discountedSubtotal = Math.max(0, subtotal - discountAmount);
-      
+
       // Calculate tax only if displayTax is true (optional business logic, but typical for simplicity in this flow)
       const taxableAmount = nonOptional.filter(i => i.taxable).reduce((sum, i) => sum + i.total, 0);
       const taxAmount = displayTax ? Math.round(taxableAmount * (taxRate / 100) * 100) / 100 : 0;
-      
+
       const total = Math.round((discountedSubtotal + taxAmount) * 100) / 100;
 
       const isRevision = quoteData?.status === 'tech_review';
@@ -827,6 +873,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
         discountValue,
         discountReason,
         presentationMode,
+        messageDetailMode,
         displayTax,
         taxSourceInfo: taxSourceInfo || null,
         total,
@@ -966,6 +1013,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
 
       const updatePayload: any = {
         scopeOfWork: data.newScopeDescription,
+        customerScopeSummary: formatCustomerScopeOfWork(data.newScopeDescription),
         lineItems: combinedItems,
         subtotal,
         taxAmount,
@@ -1112,7 +1160,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           discountAmount = discountValue;
         }
       }
-      
+
       const discountedSubtotal = Math.max(0, subtotal - discountAmount);
       const taxableAmount = nonOptional.filter(i => i.taxable).reduce((sum, i) => sum + i.total, 0);
       const taxAmount = displayTax ? Math.round(taxableAmount * (taxRate / 100) * 100) / 100 : 0;
@@ -1132,6 +1180,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
         discountValue,
         discountReason,
         presentationMode,
+        messageDetailMode,
         displayTax,
         taxSourceInfo: taxSourceInfo || null,
         total,
@@ -1183,65 +1232,69 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
       const finalTotal = (quoteData?.total || 0).toFixed(2);
 
       if (method === 'voice') {
-          // Queue AI Voice Callback — this writes directly to Firestore
-          if (!custPhone) {
-            toast.error('No phone number available for callback');
+        // Queue AI Voice Callback — this writes directly to Firestore
+        if (!custPhone) {
+          toast.error('No phone number available for callback');
+          setSending(false);
+          return;
+        }
+        const jobDesc = jobData?.request?.description || job?.request?.description || ticket?.description || '';
+        const callbackData = {
+          orgId: user?.org_id || 'demo-org',
+          customerPhone: custPhone,
+          customerName: custName,
+          quoteId: targetQuoteId,
+          jobId: targetJobId,
+          jobDescription: jobDesc,
+          status: 'pending',
+          createdAt: serverTimestamp(),
+          requestedBy: user?.uid
+        };
+        requests.push(addDoc(collection(db, 'pending_callbacks'), callbackData));
+      } else {
+        // Email — use branded sendQuoteEmail cloud function for professional template
+        const portalBase = getCustomerPortalBaseUrl();
+        if (method === 'email' || method === 'both') {
+          if (!custEmail) {
+            toast.error('No email address available. Try SMS or Voice Callback instead.');
             setSending(false);
             return;
           }
-          const jobDesc = jobData?.request?.description || job?.request?.description || ticket?.description || '';
-          const callbackData = {
-              orgId: user?.org_id || 'demo-org',
-              customerPhone: custPhone,
-              customerName: custName,
-              quoteId: targetQuoteId,
-              jobId: targetJobId,
-              jobDescription: jobDesc,
-              status: 'pending',
-              createdAt: serverTimestamp(),
-              requestedBy: user?.uid
-          };
-          requests.push(addDoc(collection(db, 'pending_callbacks'), callbackData));
-      } else {
-          // Email — use branded sendQuoteEmail cloud function for professional template
-          const portalBase = getCustomerPortalBaseUrl();
-          if (method === 'email' || method === 'both') {
-            if (!custEmail) {
-              toast.error('No email address available. Try SMS or Voice Callback instead.');
-              setSending(false);
-              return;
-            }
-            // Ensure the quote has customer email before calling the cloud function
-            await updateDoc(doc(db, 'quotes', targetQuoteId), {
-              'customer.email': custEmail,
-              'customer.name': custName,
-            });
-            const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
-            requests.push(sendQuoteEmailFn({ 
-              quoteId: targetQuoteId,
-              baseUrl: portalBase
-            }));
+          // Ensure the quote has customer email before calling the cloud function
+          await updateDoc(doc(db, 'quotes', targetQuoteId), {
+            'customer.email': custEmail,
+            'customer.name': custName,
+          });
+          const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
+          requests.push(sendQuoteEmailFn({
+            quoteId: targetQuoteId,
+            baseUrl: portalBase,
+            presentationMode,
+            messageDetailMode,
+          }));
+        }
+        if (method === 'sms' || method === 'both') {
+          if (!custPhone) {
+            toast.error('No phone number available for SMS.');
+            setSending(false);
+            return;
           }
-          if (method === 'sms' || method === 'both') {
-            if (!custPhone) {
-              toast.error('No phone number available for SMS.');
-              setSending(false);
-              return;
-            }
-            const sendDirectSMSFn = httpsCallable(functions, 'sendDirectSMS');
-            requests.push(sendDirectSMSFn({
-              to: custPhone,
-              orgId: user?.org_id || 'demo-org',
-              customerId: quoteData?.customer_id || job?.customer_id || '',
-              customerName: custName,
-              jobId: targetJobId || '',
-              quoteId: targetQuoteId,
-              quoteNumber: quoteData?.quoteNumber,
-              total: Number(finalTotal),
-              isRevision: quoteData?.status === 'tech_review',
-              baseUrl: portalBase
-            }));
-          }
+          const sendDirectSMSFn = httpsCallable(functions, 'sendDirectSMS');
+          requests.push(sendDirectSMSFn({
+            to: custPhone,
+            orgId: user?.org_id || 'demo-org',
+            customerId: quoteData?.customer_id || job?.customer_id || '',
+            customerName: custName,
+            jobId: targetJobId || '',
+            quoteId: targetQuoteId,
+            quoteNumber: quoteData?.quoteNumber,
+            total: Number(finalTotal),
+            isRevision: quoteData?.status === 'tech_review',
+            baseUrl: portalBase,
+            presentationMode,
+            messageDetailMode,
+          }));
+        }
       }
 
       await Promise.all(requests);
@@ -1430,7 +1483,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
   const calcTotals = () => {
     const nonOptional = lineItems.filter(i => !i.isOptional);
     const subtotal = lineItems.reduce((sum, i) => sum + (i.total || 0), 0);
-    
+
     // Calculate discount
     let discountAmount = 0;
     if (discountValue > 0) {
@@ -1440,7 +1493,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
         discountAmount = discountValue;
       }
     }
-    
+
     const discountedSubtotal = Math.max(0, subtotal - discountAmount);
 
     const taxableAmount = nonOptional.filter(i => i.taxable).reduce((sum, i) => sum + (i.total || 0), 0);
@@ -1711,7 +1764,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
 
   // ──── No auto-quote yet — show generate button ────
   const hasTargetJobOrQuote = (ticket && (ticket.autoJobId || ticket.autoQuoteId)) || (job && (job.id && job.active_quote_id));
-  
+
   if (!hasTargetJobOrQuote) {
     return (
       <div className="mt-3 bg-gradient-to-r from-indigo-50 via-purple-50 to-blue-50 border border-indigo-200 rounded-xl p-4">
@@ -1799,11 +1852,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                           <span className="text-[10px] font-medium text-gray-600">{note.text}</span>
                         </div>
                         {note.waitingFor && (
-                          <span className={`mt-0.5 text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                            note.waitingFor === 'customer'
+                          <span className={`mt-0.5 text-[9px] font-bold px-2 py-0.5 rounded-full ${note.waitingFor === 'customer'
                               ? 'bg-blue-100 text-blue-700'
                               : 'bg-amber-100 text-amber-700'
-                          }`}>
+                            }`}>
                             ⏳ Waiting for {note.waitingFor === 'customer' ? 'Customer' : 'Technician'}
                           </span>
                         )}
@@ -1817,11 +1869,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                   const isCustomer = note.author === 'customer';
                   return (
                     <div key={idx} className={`flex flex-col ${isCustomer ? 'items-end' : 'items-start'}`}>
-                      <div className={`p-2.5 rounded-lg max-w-[85%] text-xs ${
-                        isCustomer 
-                          ? 'bg-blue-100 text-blue-900 rounded-tr-sm' 
+                      <div className={`p-2.5 rounded-lg max-w-[85%] text-xs ${isCustomer
+                          ? 'bg-blue-100 text-blue-900 rounded-tr-sm'
                           : 'bg-white border text-gray-800 rounded-tl-sm shadow-sm'
-                      }`}>
+                        }`}>
                         <p className="leading-relaxed">{note.text}</p>
                       </div>
                       <span className="text-[9px] text-gray-400 mt-1 px-1">
@@ -1857,7 +1908,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                     </div>
                   </div>
                 </div>
-                
+
                 <div className="flex flex-row md:flex-col items-center md:items-end justify-between md:justify-center gap-3 bg-white/40 border border-amber-200/40 rounded-xl p-3 md:min-w-[200px] shrink-0">
                   <div className="text-left md:text-right">
                     <span className="text-[10px] uppercase font-bold text-gray-400 block">Total Comparison</span>
@@ -1911,13 +1962,12 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           )}
           {/* ═══════════ CONTACT PREFERENCE BANNER ═══════════ */}
           {!hideContactPreference && (jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) && (
-            <div className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border ${
-              (jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) === 'call'
+            <div className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border ${(jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) === 'call'
                 ? 'bg-purple-50 border-purple-200'
                 : (jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) === 'text'
                   ? 'bg-blue-50 border-blue-200'
                   : 'bg-emerald-50 border-emerald-200'
-            }`}>
+              }`}>
               {(jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) === 'call' ? (
                 <Phone className="w-4 h-4 text-purple-600" />
               ) : (jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference) === 'text' ? (
@@ -2026,11 +2076,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                         if (!text) return null;
                         return (
                           <div key={idx} className={`flex ${isAssistant ? 'justify-start' : 'justify-end'}`}>
-                            <div className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
-                              isAssistant
+                            <div className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${isAssistant
                                 ? 'bg-purple-100 text-purple-900 rounded-tl-sm'
                                 : 'bg-blue-600 text-white rounded-tr-sm'
-                            }`}>
+                              }`}>
                               <div className="flex items-center gap-1.5 mb-0.5">
                                 <span className="text-[10px] font-bold opacity-60 uppercase tracking-wider">
                                   {isAssistant ? 'AI Agent' : 'Caller'}
@@ -2275,6 +2324,65 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                     </button>
                   </div>
                 </>
+              ) : presentationMode === 'labor_itemized_parts_total' && !editingItemId ? (
+                (() => {
+                  const previewBreakdown = buildCustomerQuoteBreakdown({ lineItems, presentationMode, messageDetailMode }, { isInternal: false });
+                  return (
+                    <div className="p-3 space-y-3 text-xs">
+                      {previewBreakdown.laborItems.length > 0 && (
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-blue-700 mb-1.5">
+                            Labor (Hours &amp; Cost Shown to Customer)
+                          </div>
+                          <div className="space-y-1.5">
+                            {previewBreakdown.laborItems.map(item => (
+                              <div key={item.id} className="flex items-center justify-between py-1 border-b border-gray-100">
+                                <div>
+                                  <div className="font-medium text-gray-800">{item.description}</div>
+                                  <div className="text-[11px] text-gray-500">{item.qtyUnitLabel} × ${item.unitPrice.toFixed(2)}</div>
+                                </div>
+                                <span className="font-bold text-gray-800">${item.total.toFixed(2)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {previewBreakdown.partItems.length > 0 && (
+                        <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                          <div className="flex items-center justify-between mb-1.5">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-700">
+                              Parts Needed ({previewBreakdown.partItems.length})
+                            </span>
+                            <span className="text-xs font-bold text-slate-900">
+                              Parts Total: ${previewBreakdown.partsTotal.toFixed(2)}
+                            </span>
+                          </div>
+                          <ul className="space-y-0.5 text-[11px] text-slate-600 list-disc pl-4">
+                            {previewBreakdown.partItems.map(part => (
+                              <li key={part.id}>{part.description} ({part.qtyUnitLabel})</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {previewBreakdown.otherItems.length > 0 && (
+                        <div className="space-y-1">
+                          {previewBreakdown.otherItems.map(item => (
+                            <div key={item.id} className="flex items-center justify-between py-1 border-b border-gray-100">
+                              <span className="font-medium text-gray-800">{item.description}</span>
+                              <span className="font-bold text-gray-800">{item.isCompanyFunded ? 'Included' : `$${item.total.toFixed(2)}`}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="text-center pt-1">
+                        <button onClick={() => setPresentationMode('detailed')}
+                          className="text-[10px] text-blue-600 hover:text-blue-800 font-medium">
+                          Show editable line items →
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
               ) : presentationMode === 'single_price' && !editingItemId ? (
                 <div className="px-3 py-4 text-center">
                   <div className="text-xs text-gray-500 mb-1">Customer will see a single total price</div>
@@ -2285,254 +2393,252 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                   </button>
                 </div>
               ) : (
-              <>
-              {lineItems.map(item => {
-                const isEditing = editingItemId === item.id;
-                const productLink = getProductLinkUrl(item);
-                const priceBadge = getPriceSourceBadge(item);
-                const stockBadge = getStockBadge(item);
-                const hasMarkup = item.type === 'material' && item.baseCost != null && item.markupPercentage != null && item.markupPercentage > 0;
+                <>
+                  {lineItems.map(item => {
+                    const isEditing = editingItemId === item.id;
+                    const productLink = getProductLinkUrl(item);
+                    const priceBadge = getPriceSourceBadge(item);
+                    const stockBadge = getStockBadge(item);
+                    const hasMarkup = item.type === 'material' && item.baseCost != null && item.markupPercentage != null && item.markupPercentage > 0;
 
-                return (
-                  <div
-                    key={item.id}
-                    onMouseEnter={() => setHoveredItemId(item.id)}
-                    onMouseLeave={() => setHoveredItemId(null)}
-                    className={`px-3 py-2.5 group relative hover:bg-gray-50/60 transition-colors ${item.isOptional ? 'opacity-70' : ''}`}
-                  >
-                    {/* Hover Flyout Card for Material Items */}
-                    {hoveredItemId === item.id && item.type === 'material' && !isEditing && (() => {
-                      const activeVendorInfo = getVendorStockDetails(item.vendorName || 'Active Supplier', item.stockQuantity);
+                    return (
+                      <div
+                        key={item.id}
+                        onMouseEnter={() => setHoveredItemId(item.id)}
+                        onMouseLeave={() => setHoveredItemId(null)}
+                        className={`px-3 py-2.5 group relative hover:bg-gray-50/60 transition-colors ${item.isOptional ? 'opacity-70' : ''}`}
+                      >
+                        {/* Hover Flyout Card for Material Items */}
+                        {hoveredItemId === item.id && item.type === 'material' && !isEditing && (() => {
+                          const activeVendorInfo = getVendorStockDetails(item.vendorName || 'Active Supplier', item.stockQuantity);
 
-                      return (
-                        <div className="absolute left-1/4 top-full mt-1 z-50 w-84 bg-white/95 backdrop-blur-md rounded-xl shadow-2xl border border-blue-200 p-3.5 animate-in fade-in zoom-in-95 duration-150 pointer-events-none">
-                          <div className="flex items-start gap-3 border-b border-gray-100 pb-2.5 mb-2.5">
-                            <div className="w-10 h-10 rounded-lg bg-blue-50 border border-blue-100 flex items-center justify-center shrink-0">
-                              <Package className="w-5 h-5 text-blue-600" />
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <div className="text-xs font-bold text-gray-900 truncate">{item.description}</div>
-                              <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                                <span className="inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 bg-blue-50 text-blue-800 rounded border border-blue-200">
-                                  <Store className="w-2.5 h-2.5 mr-0.5" /> {item.vendorName || 'Active Supplier'}
-                                </span>
-                                {activeVendorInfo.isLocal && (
-                                  <span className="inline-flex items-center text-[9px] font-extrabold px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300">
-                                    <MapPin className="w-2.5 h-2.5 mr-0.5" /> Local Store
-                                  </span>
-                                )}
-                                <span className={`text-[10px] font-bold ${activeVendorInfo.stockStatus === 'out_of_stock' ? 'text-red-600' : activeVendorInfo.stockStatus === 'low_stock' ? 'text-amber-600' : 'text-emerald-700'}`}>
-                                  {activeVendorInfo.statusBadgeText}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Shipping & Delivery Info */}
-                          <div className="bg-gradient-to-r from-blue-50/80 to-indigo-50/80 rounded-lg p-2 mb-2 border border-blue-100 flex items-center justify-between text-xs">
-                            <div className="flex items-center gap-1 text-blue-800 font-medium text-[11px]">
-                              <Truck className="w-3.5 h-3.5 text-blue-600" />
-                              <span>Fulfillment / Delivery:</span>
-                            </div>
-                            <span className="font-bold text-blue-900 text-[11px]">
-                              {activeVendorInfo.deliveryText}
-                            </span>
-                          </div>
-
-                          {/* Pricing Breakdown */}
-                          <div className="grid grid-cols-2 gap-2 mb-2 text-xs">
-                            <div className="bg-gray-50 rounded p-1.5 border border-gray-100">
-                              <div className="text-[10px] text-gray-500">Unit Base Cost</div>
-                              <div className="font-semibold text-gray-800">${(item.baseCost || 0).toFixed(2)}</div>
-                            </div>
-                            <div className="bg-emerald-50 rounded p-1.5 border border-emerald-100">
-                              <div className="text-[10px] text-emerald-600">Customer Price (+{item.markupPercentage || 30}%)</div>
-                              <div className="font-bold text-emerald-800">${(item.unitPrice || 0).toFixed(2)}</div>
-                            </div>
-                          </div>
-
-                          {/* Pre-fetched Supplier Price & Stock Comparison Grid */}
-                          <div className="text-[10px] font-extrabold text-gray-400 uppercase tracking-wider mb-1">Supplier Price & Stock Comparison</div>
-                          <div className="space-y-1 max-h-40 overflow-y-auto">
-                            {/* Active Selected Vendor */}
-                            <div className="flex items-center justify-between px-2.5 py-1.5 bg-blue-50/90 rounded-lg border border-blue-200 text-[11px] font-semibold text-blue-900">
-                              <div className="flex items-center gap-1 min-w-0">
-                                <CheckCircle2 className="w-3 h-3 text-blue-600 shrink-0" />
-                                {activeVendorInfo.isLocal && (
-                                  <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-800 px-1 py-0.2 rounded shrink-0">
-                                    Local
-                                  </span>
-                                )}
-                                <span className="truncate">{item.vendorName || 'Selected Vendor'}</span>
-                              </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                                  activeVendorInfo.stockStatus === 'out_of_stock'
-                                    ? 'bg-red-100 text-red-700'
-                                    : activeVendorInfo.isLocal
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-blue-100 text-blue-800'
-                                }`}>
-                                  {activeVendorInfo.statusBadgeText}
-                                </span>
-                                <span className="font-bold text-blue-950">${(item.baseCost || 0).toFixed(2)}</span>
-                              </div>
-                            </div>
-
-                            {/* Alternate Vendors */}
-                            {(item.alternateVendors || [])
-                              .filter(av => av.vendorName !== item.vendorName)
-                              .map((av, idx) => {
-                                const altInfo = getVendorStockDetails(av.vendorName, av.stockQuantity, av.isLocalVendor, av.localDistanceMiles);
-
-                                return (
-                                  <div key={idx} className="flex items-center justify-between px-2.5 py-1.5 bg-gray-50 hover:bg-gray-100/80 rounded-lg text-[11px] text-gray-700 transition-colors border border-gray-100">
-                                    <div className="flex items-center gap-1 min-w-0">
-                                      {altInfo.isLocal && (
-                                        <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-800 px-1 py-0.2 rounded shrink-0">
-                                          Local
-                                        </span>
-                                      )}
-                                      <span className="font-medium truncate">{av.vendorName}</span>
-                                    </div>
-                                    <div className="flex items-center gap-2 shrink-0">
-                                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                                        altInfo.stockStatus === 'out_of_stock'
-                                          ? 'bg-red-100 text-red-700'
-                                          : altInfo.isLocal
-                                          ? 'bg-emerald-100 text-emerald-800'
-                                          : 'bg-gray-200 text-gray-700'
-                                      }`}>
-                                        {altInfo.statusBadgeText}
+                          return (
+                            <div className="absolute left-1/4 top-full mt-1 z-50 w-84 bg-white/95 backdrop-blur-md rounded-xl shadow-2xl border border-blue-200 p-3.5 animate-in fade-in zoom-in-95 duration-150 pointer-events-none">
+                              <div className="flex items-start gap-3 border-b border-gray-100 pb-2.5 mb-2.5">
+                                <div className="w-10 h-10 rounded-lg bg-blue-50 border border-blue-100 flex items-center justify-center shrink-0">
+                                  <Package className="w-5 h-5 text-blue-600" />
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <div className="text-xs font-bold text-gray-900 truncate">{item.description}</div>
+                                  <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                    <span className="inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 bg-blue-50 text-blue-800 rounded border border-blue-200">
+                                      <Store className="w-2.5 h-2.5 mr-0.5" /> {item.vendorName || 'Active Supplier'}
+                                    </span>
+                                    {activeVendorInfo.isLocal && (
+                                      <span className="inline-flex items-center text-[9px] font-extrabold px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300">
+                                        <MapPin className="w-2.5 h-2.5 mr-0.5" /> Local Store
                                       </span>
-                                      <span className="font-semibold text-gray-900">${av.unitCost.toFixed(2)}</span>
-                                    </div>
+                                    )}
+                                    <span className={`text-[10px] font-bold ${activeVendorInfo.stockStatus === 'out_of_stock' ? 'text-red-600' : activeVendorInfo.stockStatus === 'low_stock' ? 'text-amber-600' : 'text-emerald-700'}`}>
+                                      {activeVendorInfo.statusBadgeText}
+                                    </span>
                                   </div>
-                                );
-                              })}
+                                </div>
+                              </div>
+
+                              {/* Shipping & Delivery Info */}
+                              <div className="bg-gradient-to-r from-blue-50/80 to-indigo-50/80 rounded-lg p-2 mb-2 border border-blue-100 flex items-center justify-between text-xs">
+                                <div className="flex items-center gap-1 text-blue-800 font-medium text-[11px]">
+                                  <Truck className="w-3.5 h-3.5 text-blue-600" />
+                                  <span>Fulfillment / Delivery:</span>
+                                </div>
+                                <span className="font-bold text-blue-900 text-[11px]">
+                                  {activeVendorInfo.deliveryText}
+                                </span>
+                              </div>
+
+                              {/* Pricing Breakdown */}
+                              <div className="grid grid-cols-2 gap-2 mb-2 text-xs">
+                                <div className="bg-gray-50 rounded p-1.5 border border-gray-100">
+                                  <div className="text-[10px] text-gray-500">Unit Base Cost</div>
+                                  <div className="font-semibold text-gray-800">${(item.baseCost || 0).toFixed(2)}</div>
+                                </div>
+                                <div className="bg-emerald-50 rounded p-1.5 border border-emerald-100">
+                                  <div className="text-[10px] text-emerald-600">Customer Price (+{item.markupPercentage || 30}%)</div>
+                                  <div className="font-bold text-emerald-800">${(item.unitPrice || 0).toFixed(2)}</div>
+                                </div>
+                              </div>
+
+                              {/* Pre-fetched Supplier Price & Stock Comparison Grid */}
+                              <div className="text-[10px] font-extrabold text-gray-400 uppercase tracking-wider mb-1">Supplier Price & Stock Comparison</div>
+                              <div className="space-y-1 max-h-40 overflow-y-auto">
+                                {/* Active Selected Vendor */}
+                                <div className="flex items-center justify-between px-2.5 py-1.5 bg-blue-50/90 rounded-lg border border-blue-200 text-[11px] font-semibold text-blue-900">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <CheckCircle2 className="w-3 h-3 text-blue-600 shrink-0" />
+                                    {activeVendorInfo.isLocal && (
+                                      <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-800 px-1 py-0.2 rounded shrink-0">
+                                        Local
+                                      </span>
+                                    )}
+                                    <span className="truncate">{item.vendorName || 'Selected Vendor'}</span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${activeVendorInfo.stockStatus === 'out_of_stock'
+                                        ? 'bg-red-100 text-red-700'
+                                        : activeVendorInfo.isLocal
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-blue-100 text-blue-800'
+                                      }`}>
+                                      {activeVendorInfo.statusBadgeText}
+                                    </span>
+                                    <span className="font-bold text-blue-950">${(item.baseCost || 0).toFixed(2)}</span>
+                                  </div>
+                                </div>
+
+                                {/* Alternate Vendors */}
+                                {(item.alternateVendors || [])
+                                  .filter(av => av.vendorName !== item.vendorName)
+                                  .map((av, idx) => {
+                                    const altInfo = getVendorStockDetails(av.vendorName, av.stockQuantity, av.isLocalVendor, av.localDistanceMiles);
+
+                                    return (
+                                      <div key={idx} className="flex items-center justify-between px-2.5 py-1.5 bg-gray-50 hover:bg-gray-100/80 rounded-lg text-[11px] text-gray-700 transition-colors border border-gray-100">
+                                        <div className="flex items-center gap-1 min-w-0">
+                                          {altInfo.isLocal && (
+                                            <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-800 px-1 py-0.2 rounded shrink-0">
+                                              Local
+                                            </span>
+                                          )}
+                                          <span className="font-medium truncate">{av.vendorName}</span>
+                                        </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${altInfo.stockStatus === 'out_of_stock'
+                                              ? 'bg-red-100 text-red-700'
+                                              : altInfo.isLocal
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : 'bg-gray-200 text-gray-700'
+                                            }`}>
+                                            {altInfo.statusBadgeText}
+                                          </span>
+                                          <span className="font-semibold text-gray-900">${av.unitCost.toFixed(2)}</span>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        <div className="flex items-center gap-3">
+                          {/* Type icon */}
+                          <div className="flex-shrink-0">{getTypeIcon(item.type)}</div>
+
+                          {/* Description + metadata row */}
+                          <div className="flex-1 min-w-0">
+                            {isEditing ? (
+                              <input
+                                value={item.description}
+                                onChange={e => updateLineItem(item.id, 'description', e.target.value)}
+                                className="w-full text-sm border border-blue-200 rounded px-2 py-1 focus:ring-1 focus:ring-blue-300"
+                                placeholder="Description..."
+                                autoFocus
+                              />
+                            ) : (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm text-gray-800 font-medium">{item.description}</span>
+                                {item.isOptional && <span className="text-[10px] text-amber-600 font-medium">(optional)</span>}
+                                {priceBadge}
+                                {stockBadge}
+
+                                {/* Interactive Rich Vendor Selector Dropdown */}
+                                {item.type === 'material' && (
+                                  <RichVendorDropdown
+                                    activeVendorName={item.vendorName}
+                                    activeBaseCost={item.baseCost}
+                                    activeStockQuantity={item.stockQuantity}
+                                    activeProductUrl={item.vendorProductUrl}
+                                    alternateVendors={item.alternateVendors}
+                                    orgVendors={orgVendors}
+                                    itemDescription={item.description}
+                                    onSelectVendor={(val) => handleVendorSelectForLineItem(item.id, val)}
+                                    className="ml-1"
+                                  />
+                                )}
+
+                                {productLink && !isEditing && (
+                                  <a
+                                    href={productLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-0.5 text-[10px] font-medium text-indigo-600 hover:text-indigo-800 hover:underline transition-colors"
+                                    title={item.vendorProductUrl ? `View on ${item.vendorName || 'vendor site'}` : 'Search Google Shopping'}
+                                  >
+                                    {item.vendorProductUrl ? (
+                                      <><ExternalLink className="w-2.5 h-2.5" /> View Product</>
+                                    ) : (
+                                      <><Search className="w-2.5 h-2.5" /> Look Up Price</>
+                                    )}
+                                  </a>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Qty */}
+                          <div className="w-16 flex-shrink-0">
+                            {isEditing ? (
+                              <input
+                                type="number" step="0.25" min="0"
+                                value={item.quantity}
+                                onChange={e => updateLineItem(item.id, 'quantity', parseFloat(e.target.value) || 0)}
+                                className="w-full text-sm border border-blue-200 rounded px-1.5 py-1 text-right focus:ring-1 focus:ring-blue-300"
+                              />
+                            ) : (
+                              <span className="text-xs text-gray-500">{item.quantity} {item.unit}</span>
+                            )}
+                          </div>
+
+                          {/* Unit Price */}
+                          <div className="w-24 flex-shrink-0">
+                            {isEditing ? (
+                              <input
+                                type="number" step="0.01" min="0"
+                                value={item.unitPrice}
+                                onChange={e => updateLineItem(item.id, 'unitPrice', parseFloat(e.target.value) || 0)}
+                                className="w-full text-sm border border-blue-200 rounded px-1.5 py-1 text-right focus:ring-1 focus:ring-blue-300"
+                              />
+                            ) : (
+                              <div className="text-right">
+                                <span className="text-xs text-gray-500">${item.unitPrice.toFixed(2)}/{item.unit}</span>
+                                {hasMarkup && (
+                                  <div className="text-[10px] text-gray-400 leading-tight">
+                                    cost ${item.baseCost!.toFixed(2)} +{item.markupPercentage}%
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Total */}
+                          <div className="w-20 flex-shrink-0 text-right">
+                            <span className="text-sm font-bold text-gray-800">${(item.total || 0).toFixed(2)}</span>
+                          </div>
+
+                          {/* Actions */}
+                          <div className="flex items-center gap-1 flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+                            {isEditing ? (
+                              <button onClick={() => setEditingItemId(null)}
+                                className="p-1 text-green-600 hover:bg-green-50 rounded">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              </button>
+                            ) : (
+                              <button onClick={() => setEditingItemId(item.id)}
+                                className="p-1 text-blue-500 hover:bg-blue-50 rounded">
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button onClick={() => removeLineItem(item.id)}
+                              className="p-1 text-red-400 hover:bg-red-50 rounded">
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
-                      );
-                    })()}
-
-                    <div className="flex items-center gap-3">
-                      {/* Type icon */}
-                      <div className="flex-shrink-0">{getTypeIcon(item.type)}</div>
-
-                      {/* Description + metadata row */}
-                      <div className="flex-1 min-w-0">
-                        {isEditing ? (
-                          <input
-                            value={item.description}
-                            onChange={e => updateLineItem(item.id, 'description', e.target.value)}
-                            className="w-full text-sm border border-blue-200 rounded px-2 py-1 focus:ring-1 focus:ring-blue-300"
-                            placeholder="Description..."
-                            autoFocus
-                          />
-                        ) : (
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm text-gray-800 font-medium">{item.description}</span>
-                            {item.isOptional && <span className="text-[10px] text-amber-600 font-medium">(optional)</span>}
-                            {priceBadge}
-                            {stockBadge}
-
-                            {/* Interactive Rich Vendor Selector Dropdown */}
-                            {item.type === 'material' && (
-                              <RichVendorDropdown
-                                activeVendorName={item.vendorName}
-                                activeBaseCost={item.baseCost}
-                                activeStockQuantity={item.stockQuantity}
-                                activeProductUrl={item.vendorProductUrl}
-                                alternateVendors={item.alternateVendors}
-                                orgVendors={orgVendors}
-                                itemDescription={item.description}
-                                onSelectVendor={(val) => handleVendorSelectForLineItem(item.id, val)}
-                                className="ml-1"
-                              />
-                            )}
-
-                            {productLink && !isEditing && (
-                              <a
-                                href={productLink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-0.5 text-[10px] font-medium text-indigo-600 hover:text-indigo-800 hover:underline transition-colors"
-                                title={item.vendorProductUrl ? `View on ${item.vendorName || 'vendor site'}` : 'Search Google Shopping'}
-                              >
-                                {item.vendorProductUrl ? (
-                                  <><ExternalLink className="w-2.5 h-2.5" /> View Product</>
-                                ) : (
-                                  <><Search className="w-2.5 h-2.5" /> Look Up Price</>
-                                )}
-                              </a>
-                            )}
-                          </div>
-                        )}
                       </div>
-
-                      {/* Qty */}
-                      <div className="w-16 flex-shrink-0">
-                        {isEditing ? (
-                          <input
-                            type="number" step="0.25" min="0"
-                            value={item.quantity}
-                            onChange={e => updateLineItem(item.id, 'quantity', parseFloat(e.target.value) || 0)}
-                            className="w-full text-sm border border-blue-200 rounded px-1.5 py-1 text-right focus:ring-1 focus:ring-blue-300"
-                          />
-                        ) : (
-                          <span className="text-xs text-gray-500">{item.quantity} {item.unit}</span>
-                        )}
-                      </div>
-
-                      {/* Unit Price */}
-                      <div className="w-24 flex-shrink-0">
-                        {isEditing ? (
-                          <input
-                            type="number" step="0.01" min="0"
-                            value={item.unitPrice}
-                            onChange={e => updateLineItem(item.id, 'unitPrice', parseFloat(e.target.value) || 0)}
-                            className="w-full text-sm border border-blue-200 rounded px-1.5 py-1 text-right focus:ring-1 focus:ring-blue-300"
-                          />
-                        ) : (
-                          <div className="text-right">
-                            <span className="text-xs text-gray-500">${item.unitPrice.toFixed(2)}/{item.unit}</span>
-                            {hasMarkup && (
-                              <div className="text-[10px] text-gray-400 leading-tight">
-                                cost ${item.baseCost!.toFixed(2)} +{item.markupPercentage}%
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Total */}
-                      <div className="w-20 flex-shrink-0 text-right">
-                        <span className="text-sm font-bold text-gray-800">${(item.total || 0).toFixed(2)}</span>
-                      </div>
-
-                      {/* Actions */}
-                      <div className="flex items-center gap-1 flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-                        {isEditing ? (
-                          <button onClick={() => setEditingItemId(null)}
-                            className="p-1 text-green-600 hover:bg-green-50 rounded">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          </button>
-                        ) : (
-                          <button onClick={() => setEditingItemId(item.id)}
-                            className="p-1 text-blue-500 hover:bg-blue-50 rounded">
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <button onClick={() => removeLineItem(item.id)}
-                          className="p-1 text-red-400 hover:bg-red-50 rounded">
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-              </>
+                    );
+                  })}
+                </>
               )}
             </div>
 
@@ -2543,17 +2649,31 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                 <span className="font-bold text-gray-700 uppercase tracking-wide">Quote Display Settings</span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-gray-600 mb-1">Presentation Mode</label>
-                  <select
-                    value={presentationMode}
-                    onChange={e => setPresentationMode(e.target.value as any)}
-                    className="w-full border border-gray-300 rounded px-2 py-1.5 focus:ring-1 focus:ring-blue-300"
-                  >
-                    <option value="detailed">Detailed (Line by Line)</option>
-                    <option value="category_rollup">Category Roll-up</option>
-                    <option value="single_price">Single Price Summary</option>
-                  </select>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-gray-600 mb-1">Presentation Mode</label>
+                    <select
+                      value={presentationMode}
+                      onChange={e => setPresentationMode(e.target.value as QuotePresentationModeValue)}
+                      className="w-full border border-gray-300 rounded px-2 py-1.5 focus:ring-1 focus:ring-blue-300"
+                    >
+                      {QUOTE_PRESENTATION_MODE_OPTIONS.map(opt => (
+                        <option key={opt.value} value={opt.value}>{opt.shortLabel}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-gray-600 mb-1">Text &amp; Email Details</label>
+                    <select
+                      value={messageDetailMode}
+                      onChange={e => setMessageDetailMode(e.target.value as QuoteMessageDetailModeValue)}
+                      className="w-full border border-gray-300 rounded px-2 py-1.5 focus:ring-1 focus:ring-blue-300"
+                    >
+                      {QUOTE_MESSAGE_DETAIL_OPTIONS.map(opt => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-gray-600 mb-1">Tax Settings</label>
@@ -2585,11 +2705,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 ml-1" />
                     )}
                     {!loadingTaxLookup && taxSourceInfo && (
-                      <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ml-2 ${
-                        taxSourceInfo.source === 'settings'
+                      <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ml-2 ${taxSourceInfo.source === 'settings'
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                           : 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                      }`} title={taxSourceInfo.justification}>
+                        }`} title={taxSourceInfo.justification}>
                         {taxSourceInfo.source === 'settings' ? 'Settings Rate' : 'AI Resolved'}
                       </span>
                     )}
@@ -2720,7 +2839,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               {((ticket && ticket.autoQuoteId) || (job && job.active_quote_id)) && onNavigateToQuote && (
                 <button
                   onClick={() => onNavigateToQuote(
-                    (ticket ? ticket.autoJobId : job.id)!, 
+                    (ticket ? ticket.autoJobId : job.id)!,
                     (ticket ? ticket.autoQuoteId : job.active_quote_id)!
                   )}
                   className="flex items-center gap-1.5 px-3 py-2 text-gray-500 text-xs font-medium hover:text-gray-700 hover:bg-gray-50 rounded-lg transition-colors"
@@ -2733,11 +2852,10 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               <button
                 onClick={() => setShowSendOptions(!showSendOptions)}
                 disabled={sending || lineItems.length === 0}
-                className={`flex items-center gap-2 px-5 py-2.5 text-sm font-bold rounded-lg transition-all shadow-md hover:shadow-lg disabled:opacity-50 ${
-                  isAlreadySent
+                className={`flex items-center gap-2 px-5 py-2.5 text-sm font-bold rounded-lg transition-all shadow-md hover:shadow-lg disabled:opacity-50 ${isAlreadySent
                     ? 'bg-slate-200 hover:bg-slate-300 text-slate-700 border border-slate-300'
                     : 'bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white'
-                }`}
+                  }`}
                 title={isAlreadySent ? `Previously sent on ${sentDate ? format(sentDate, 'MMM d, yyyy') : ''} via ${formatSendMethod(sentVia)}` : 'Send Quote'}
               >
                 {sending ? (
@@ -2754,49 +2872,49 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
               {showSendOptions && (() => {
                 const pref = jobData?.request?.contactPreference || (ticket as any)?.collectedInfo?.contactPreference;
                 return (
-                <>
-                  <div className="fixed inset-0 z-10" onClick={() => setShowSendOptions(false)} />
-                  <div className="absolute right-0 bottom-full mb-2 w-56 bg-white rounded-lg shadow-xl ring-1 ring-black ring-opacity-5 overflow-hidden z-20 divide-y divide-gray-100 origin-bottom-right animate-in fade-in slide-in-from-bottom-2">
-                    {/* Show preferred method first with highlight */}
-                    {pref === 'call' && (
+                  <>
+                    <div className="fixed inset-0 z-10" onClick={() => setShowSendOptions(false)} />
+                    <div className="absolute right-0 bottom-full mb-2 w-56 bg-white rounded-lg shadow-xl ring-1 ring-black ring-opacity-5 overflow-hidden z-20 divide-y divide-gray-100 origin-bottom-right animate-in fade-in slide-in-from-bottom-2">
+                      {/* Show preferred method first with highlight */}
+                      {pref === 'call' && (
+                        <button
+                          onClick={() => onInitiateSend('voice')}
+                          className="w-full text-left px-4 py-3 bg-purple-50 hover:bg-purple-100 text-sm font-medium text-purple-800 transition-colors flex items-center gap-2"
+                        >
+                          <Phone className="w-4 h-4" /> AI Voice Callback
+                          <span className="ml-auto text-[10px] bg-purple-200 text-purple-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>
+                        </button>
+                      )}
                       <button
-                        onClick={() => onInitiateSend('voice')}
-                        className="w-full text-left px-4 py-3 bg-purple-50 hover:bg-purple-100 text-sm font-medium text-purple-800 transition-colors flex items-center gap-2"
+                        onClick={() => onInitiateSend('email')}
+                        className={`w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2 ${pref === 'email' ? 'bg-emerald-50/50' : ''}`}
                       >
-                        <Phone className="w-4 h-4" /> AI Voice Callback
-                        <span className="ml-auto text-[10px] bg-purple-200 text-purple-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>
+                        <Mail className="w-4 h-4" /> Send via Email
+                        {pref === 'email' && <span className="ml-auto text-[10px] bg-emerald-200 text-emerald-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>}
                       </button>
-                    )}
-                    <button
-                      onClick={() => onInitiateSend('email')}
-                      className={`w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2 ${pref === 'email' ? 'bg-emerald-50/50' : ''}`}
-                    >
-                      <Mail className="w-4 h-4" /> Send via Email
-                      {pref === 'email' && <span className="ml-auto text-[10px] bg-emerald-200 text-emerald-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>}
-                    </button>
-                    <button
-                      onClick={() => onInitiateSend('sms')}
-                      className={`w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2 ${pref === 'text' ? 'bg-blue-50/50' : ''}`}
-                    >
-                      <MessageSquare className="w-4 h-4" /> Send via SMS
-                      {pref === 'text' && <span className="ml-auto text-[10px] bg-blue-200 text-blue-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>}
-                    </button>
-                    <button
-                      onClick={() => onInitiateSend('both')}
-                      className="w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2"
-                    >
-                      <Send className="w-4 h-4" /> Send via Both
-                    </button>
-                    {pref !== 'call' && (
                       <button
-                        onClick={() => onInitiateSend('voice')}
-                        className="w-full text-left px-4 py-3 hover:bg-purple-50 text-sm font-medium text-purple-700 hover:text-purple-800 transition-colors flex items-center gap-2"
+                        onClick={() => onInitiateSend('sms')}
+                        className={`w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2 ${pref === 'text' ? 'bg-blue-50/50' : ''}`}
                       >
-                        <Phone className="w-4 h-4" /> Queue AI Voice Callback
+                        <MessageSquare className="w-4 h-4" /> Send via SMS
+                        {pref === 'text' && <span className="ml-auto text-[10px] bg-blue-200 text-blue-800 px-1.5 py-0.5 rounded-full font-bold">Requested</span>}
                       </button>
-                    )}
-                  </div>
-                </>
+                      <button
+                        onClick={() => onInitiateSend('both')}
+                        className="w-full text-left px-4 py-3 hover:bg-emerald-50 text-sm font-medium text-gray-700 hover:text-emerald-700 transition-colors flex items-center gap-2"
+                      >
+                        <Send className="w-4 h-4" /> Send via Both
+                      </button>
+                      {pref !== 'call' && (
+                        <button
+                          onClick={() => onInitiateSend('voice')}
+                          className="w-full text-left px-4 py-3 hover:bg-purple-50 text-sm font-medium text-purple-700 hover:text-purple-800 transition-colors flex items-center gap-2"
+                        >
+                          <Phone className="w-4 h-4" /> Queue AI Voice Callback
+                        </button>
+                      )}
+                    </div>
+                  </>
                 );
               })()}
             </div>
@@ -2805,7 +2923,7 @@ export const InlineAIQuotePanel: React.FC<InlineAIQuotePanelProps> = ({
           {/* ═══════════ RESEND CONFIRMATION MODAL ═══════════ */}
           {showResendConfirmation && (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-              <div 
+              <div
                 className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-lg overflow-hidden animate-in zoom-in-95 duration-150"
                 onClick={e => e.stopPropagation()}
               >

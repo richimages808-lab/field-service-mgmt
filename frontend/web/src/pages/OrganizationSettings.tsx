@@ -104,6 +104,12 @@ import {
     resolveQuoteTerms,
     getConfiguredRegions,
     appendRegionVersionSnapshot,
+    QUOTE_PRESENTATION_MODE_OPTIONS,
+    QUOTE_MESSAGE_DETAIL_OPTIONS,
+    normalizeQuotePresentationMode,
+    normalizeQuoteMessageDetailMode,
+    type QuotePresentationModeValue,
+    type QuoteMessageDetailModeValue,
     type OrgTermsConfig,
     type TermSectionOverride,
     type TermCategory,
@@ -237,6 +243,8 @@ interface OrgSettings {
     materialMarkup: number;
     equipmentQuotePolicy?: 'one_time_only' | 'all' | 'internal_only';
     autoQueueEquipmentPO?: boolean;
+    defaultQuotePresentationMode?: QuotePresentationModeValue;
+    defaultQuoteMessageDetailMode?: QuoteMessageDetailModeValue;
     driveTimeCharge: number;
     defaultDriveTimeMinutes?: number;
     serviceLocations: { id: string; state: string; taxName: string; taxRate: number; }[];
@@ -380,6 +388,8 @@ export const OrganizationSettings: React.FC = () => {
         materialMarkup: 30,
         equipmentQuotePolicy: 'one_time_only',
         autoQueueEquipmentPO: true,
+        defaultQuotePresentationMode: 'detailed',
+        defaultQuoteMessageDetailMode: 'link_only',
         driveTimeCharge: 0,
         defaultDriveTimeMinutes: 0,
         serviceLocations: [],
@@ -653,6 +663,8 @@ export const OrganizationSettings: React.FC = () => {
                     materialMarkup: d.rateCard?.materialMarkup ?? 30,
                     equipmentQuotePolicy: d.settings?.equipmentQuotePolicy || 'one_time_only',
                     autoQueueEquipmentPO: d.settings?.autoQueueEquipmentPO ?? true,
+                    defaultQuotePresentationMode: normalizeQuotePresentationMode(d.settings?.defaultQuotePresentationMode),
+                    defaultQuoteMessageDetailMode: normalizeQuoteMessageDetailMode(d.settings?.defaultQuoteMessageDetailMode),
                     driveTimeCharge: d.rateCard?.driveTimeCharge ?? d.rateCard?.driveTimeCost ?? d.settings?.driveTimeCharge ?? 0,
                     defaultDriveTimeMinutes: d.rateCard?.defaultDriveTimeMinutes ?? d.settings?.defaultDriveTimeMinutes ?? 0,
                     serviceLocations: d.settings?.serviceLocations || [],
@@ -964,6 +976,8 @@ export const OrganizationSettings: React.FC = () => {
                 'settings.materialMarkup': settings.materialMarkup,
                 'settings.equipmentQuotePolicy': settings.equipmentQuotePolicy || 'one_time_only',
                 'settings.autoQueueEquipmentPO': settings.autoQueueEquipmentPO ?? true,
+                'settings.defaultQuotePresentationMode': settings.defaultQuotePresentationMode || 'detailed',
+                'settings.defaultQuoteMessageDetailMode': settings.defaultQuoteMessageDetailMode || 'link_only',
                 'rateCard.driveTimeCharge': settings.driveTimeCharge,
                 'rateCard.driveTimeCost': settings.driveTimeCharge,
                 'rateCard.defaultDriveTimeMinutes': settings.defaultDriveTimeMinutes || 0,
@@ -2867,6 +2881,44 @@ export const OrganizationSettings: React.FC = () => {
                                         </div>
                                     );
                                 })()}
+                            </SettingsSectionAccordion>
+
+                            <SettingsSectionAccordion
+                                id="setting-field-quoteCommunication"
+                                title="5. Quote Display & Messaging Defaults"
+                                subtitle="Control how labor and parts pricing appear on customer quote portals, emails, and SMS texts"
+                                summary={`${QUOTE_PRESENTATION_MODE_OPTIONS.find(o => o.value === settings.defaultQuotePresentationMode)?.shortLabel || 'Detailed Line Items'} • ${settings.defaultQuoteMessageDetailMode === 'email_and_sms' ? 'Email & SMS Details' : settings.defaultQuoteMessageDetailMode === 'email_only' ? 'Email Details' : settings.defaultQuoteMessageDetailMode === 'sms_only' ? 'SMS Details' : 'Link Only'}`}
+                                icon={<FileText className="w-5 h-5" />}
+                                iconBgClassName="bg-blue-50 text-blue-600"
+                                defaultOpen={false}
+                                forceOpen={highlightParam === 'quoteCommunication' || highlightParam === 'defaultQuotePresentationMode'}
+                                highlighted={highlightParam === 'quoteCommunication' || highlightParam === 'defaultQuotePresentationMode'}
+                            >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <SettingsSelectRow
+                                        id="policy-quote-presentation-mode"
+                                        label="Default Quote Presentation Mode"
+                                        value={settings.defaultQuotePresentationMode || 'detailed'}
+                                        onChange={(val) => handleInputChange('defaultQuotePresentationMode', val)}
+                                        options={QUOTE_PRESENTATION_MODE_OPTIONS.map(opt => ({
+                                            value: opt.value,
+                                            label: opt.label,
+                                            description: opt.description,
+                                        }))}
+                                    />
+
+                                    <SettingsSelectRow
+                                        id="policy-quote-message-detail-mode"
+                                        label="Default Text & Email Quote Details"
+                                        value={settings.defaultQuoteMessageDetailMode || 'link_only'}
+                                        onChange={(val) => handleInputChange('defaultQuoteMessageDetailMode', val)}
+                                        options={QUOTE_MESSAGE_DETAIL_OPTIONS.map(opt => ({
+                                            value: opt.value,
+                                            label: opt.label,
+                                            description: opt.description,
+                                        }))}
+                                    />
+                                </div>
                             </SettingsSectionAccordion>
                         </div>
                     )}

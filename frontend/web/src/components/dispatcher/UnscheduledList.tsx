@@ -36,8 +36,8 @@ const DraggableJobCard = ({ job, onQuickAssign, onJobSelect, isSelected, onDragS
     const [{ isDragging }, drag] = useDrag(() => ({
         type: 'JOB',
         item: () => {
-            onDragStart?.(job);
-            return { id: job.id, type: 'UNSCHEDULED' };
+            setTimeout(() => onDragStart?.(job), 0);
+            return { id: job.id, type: 'UNSCHEDULED', job };
         },
         end: () => {
             onDragEnd?.();
@@ -45,7 +45,7 @@ const DraggableJobCard = ({ job, onQuickAssign, onJobSelect, isSelected, onDragS
         collect: (monitor) => ({
             isDragging: !!monitor.isDragging(),
         }),
-    }));
+    }), [job, onDragStart, onDragEnd]);
 
     // Format availability windows for display
     const availabilitySummary = useMemo(() => {
@@ -240,10 +240,9 @@ const DraggableJobCard = ({ job, onQuickAssign, onJobSelect, isSelected, onDragS
                             <div className="flex items-center gap-1.5 text-[10px]">
                                 <Star className="w-3 h-3 text-amber-500" />
                                 <span className="text-gray-600">Complexity:</span>
-                                <span className={`font-bold capitalize ${
-                                    aiRec.complexity === 'complex' ? 'text-red-600' :
-                                    aiRec.complexity === 'medium' ? 'text-amber-600' : 'text-green-600'
-                                }`}>{aiRec.complexity}</span>
+                                <span className={`font-bold capitalize ${aiRec.complexity === 'complex' ? 'text-red-600' :
+                                        aiRec.complexity === 'medium' ? 'text-amber-600' : 'text-green-600'
+                                    }`}>{aiRec.complexity}</span>
                             </div>
                         )}
                         {/* View Full Job button */}
@@ -412,9 +411,8 @@ export const UnscheduledList: React.FC<UnscheduledListProps> = ({ jobs, onQuickA
                 </button>
                 <div className="mt-3 flex flex-col items-center gap-2">
                     <AlertCircle className="w-4 h-4 text-gray-400" />
-                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                        jobs.length > 0 ? 'bg-blue-600 text-white' : 'bg-gray-200 text-gray-500'
-                    }`}>
+                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${jobs.length > 0 ? 'bg-blue-600 text-white' : 'bg-gray-200 text-gray-500'
+                        }`}>
                         {jobs.length}
                     </span>
                     {criticalCount > 0 && (
@@ -431,10 +429,9 @@ export const UnscheduledList: React.FC<UnscheduledListProps> = ({ jobs, onQuickA
     }
 
     return (
-        <div ref={dropRef} className={`h-full flex flex-col border-r border-gray-200 transition-all ${
-            isOver && canDrop ? 'bg-amber-50 ring-2 ring-amber-400 ring-inset' :
-            canDrop ? 'bg-amber-50/30' : 'bg-gray-50'
-        }`}>
+        <div ref={dropRef} className={`h-full flex flex-col border-r border-gray-200 transition-all ${isOver && canDrop ? 'bg-amber-50 ring-2 ring-amber-400 ring-inset' :
+                canDrop ? 'bg-amber-50/30' : 'bg-gray-50'
+            }`}>
             {/* Header */}
             <div className="p-4 border-b border-gray-200 bg-white space-y-3">
                 <div className="flex justify-between items-center">
@@ -503,15 +500,14 @@ export const UnscheduledList: React.FC<UnscheduledListProps> = ({ jobs, onQuickA
                         <button
                             key={p}
                             onClick={() => setPriorityFilter(p)}
-                            className={`px-2 py-0.5 text-[10px] font-medium rounded-full transition-colors capitalize ${
-                                priorityFilter === p
+                            className={`px-2 py-0.5 text-[10px] font-medium rounded-full transition-colors capitalize ${priorityFilter === p
                                     ? p === 'critical' ? 'bg-red-600 text-white'
                                         : p === 'high' ? 'bg-orange-500 text-white'
                                             : p === 'medium' ? 'bg-blue-500 text-white'
                                                 : p === 'low' ? 'bg-gray-500 text-white'
                                                     : 'bg-gray-800 text-white'
                                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                            }`}
+                                }`}
                         >
                             {p} {priorityCounts[p] > 0 && <span className="ml-0.5">({priorityCounts[p]})</span>}
                         </button>
@@ -540,9 +536,8 @@ export const UnscheduledList: React.FC<UnscheduledListProps> = ({ jobs, onQuickA
                                     <button
                                         key={opt.value}
                                         onClick={() => { setSortBy(opt.value); setShowSortMenu(false); }}
-                                        className={`block w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 ${
-                                            sortBy === opt.value ? 'text-blue-600 font-semibold bg-blue-50' : 'text-gray-700'
-                                        }`}
+                                        className={`block w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 ${sortBy === opt.value ? 'text-blue-600 font-semibold bg-blue-50' : 'text-gray-700'
+                                            }`}
                                     >
                                         {opt.label}
                                     </button>
@@ -557,9 +552,8 @@ export const UnscheduledList: React.FC<UnscheduledListProps> = ({ jobs, onQuickA
             <div className="flex-1 overflow-y-auto p-3 custom-scrollbar">
                 {/* Drop-to-unschedule indicator */}
                 {canDrop && (
-                    <div className={`mb-3 flex items-center justify-center gap-2 py-3 px-4 rounded-lg border-2 border-dashed transition-all ${
-                        isOver ? 'border-amber-500 bg-amber-100 text-amber-800' : 'border-amber-300 bg-amber-50 text-amber-600'
-                    }`}>
+                    <div className={`mb-3 flex items-center justify-center gap-2 py-3 px-4 rounded-lg border-2 border-dashed transition-all ${isOver ? 'border-amber-500 bg-amber-100 text-amber-800' : 'border-amber-300 bg-amber-50 text-amber-600'
+                        }`}>
                         <Undo2 className="w-4 h-4" />
                         <span className="text-xs font-semibold">
                             {isOver ? 'Release to unschedule job' : 'Drop here to unschedule'}

@@ -7,11 +7,13 @@ const assert = require("node:assert/strict");
 
 const {
     applyGreetingTemplate,
+    buildCustomerQuoteBreakdown,
     buildDynamicSttHints,
     buildKnowledgeAndWorkflowPromptSection,
     buildQuoteSmsBody,
     buildStarterVoiceConfig,
     formatCustomerScopeOfWork,
+    getQuoteModificationSummary,
     isAutoQuoteDraftEnabled,
     isFullQuoteAutomationEnabled,
     isLowConfidenceNoise,
@@ -24,6 +26,8 @@ const {
     shouldAutoSendQuote,
     syncOrgDetailsToVoiceConfig,
 } = require("../lib/twilio/voiceConfig");
+const { buildQuoteEmailToCustomer } = require("../lib/email/quoteNotifications");
+const { buildQuoteSpeech } = require("../lib/twilio/outboundCall");
 
 test("voiceConfig: merges org_vapi_config + org industry & servicesOffered and includes trade STT hints", () => {
     const resolved = resolveVoiceAgentSettings({
@@ -274,4 +278,135 @@ test("voiceConfig: formatCustomerScopeOfWork hides step-by-step tech instruction
         formatCustomerScopeOfWork("Proposed Work:\nStep 1: Pull toilet\nCustomer Request: Replace wax ring"),
         "Replace wax ring"
     );
+
+    const diagPolluted = "Can you fix my outlet for the oven? It is shocking me\n\nDiagnosis: High-probability ground fault.\n\nRecommended Solution: 1. Perform LOTO.\n2. Use a True RMS Multimeter.";
+    const diagSummary = formatCustomerScopeOfWork({ customerScopeSummary: diagPolluted, scopeOfWork: diagPolluted });
+    assert.doesNotMatch(diagSummary, /Diagnosis|Recommended Solution|LOTO|Multimeter/i);
+    assert.equal(diagSummary, "Can you fix my outlet for the oven? It is shocking me");
+});
+
+test("voiceConfig: getQuoteModificationSummary extracts concise original quote and customer change metadata", () => {
+    const unmodified = getQuoteModificationSummary({
+        id: "q1",
+        quoteNumber: "Q-2026-8197",
+        total: 556.47,
+        previousVersions: [],
+    });
+    assert.equal(unmodified.isModified, false);
+    assert.equal(unmodified.requestedChange, null);
+
+    const modified = getQuoteModificationSummary({
+        id: "HXWJTPfYZMuKCSRAdBvV",
+        quoteNumber: "Q-2026-8197",
+        total: 792.23,
+        previousVersions: [
+            {
+                version: 2,
+                quoteNumber: "Q-2026-8197",
+                total: 556.47,
+                updatedAt: "2026-12-22T22:05:00.000Z",
+            },
+        ],
+        customerNotes: [
+            {
+                author: "customer",
+                text: "Lets also add a 120 volt 30 foot run",
+                createdAt: "2026-12-22T22:10:46.975Z",
+            },
+        ],
+    }, "Pacific/Honolulu");
+
+    assert.equal(modified.isModified, true);
+    assert.equal(modified.originalQuoteNumber, "Q-2026-8197");
+    assert.equal(modified.originalTotal, 556.47);
+    assert.equal(modified.previousTotal, 556.47);
+    assert.ok(modified.requestedChange);
+    assert.equal(modified.requestedChange.text, "Lets also add a 120 volt 30 foot run");
+    assert.equal(modified.requestedChange.requestedAtIso, "2026-12-22T22:10:46.975Z");
+    assert.match(modified.requestedChange.requestedAtLabel, /Dec 22, 2026.*12:10 PM/);
+});
+
+test("quote communication: labor_itemized_parts_total hides individual part prices across SMS, Email, and Voice", () => {
+    const sampleQuote = {
+        quoteNumber: "Q-2026-9002",
+        presentationMode: "labor_itemized_parts_total",
+        messageDetailMode: "email_and_sms",
+        subtotal: 709.05,
+        taxRate: 4.712,
+        taxAmount: 13.38,
+        discount: 0,
+        total: 722.43,
+        lineItems: [
+            { id: "l1", type: "labor", description: "Diagnostic", quantity: 0.5, unit: "hours", unitPrice: 100, total: 50 },
+            { id: "l2", type: "labor", description: "Outlet & Circuit Installation", quantity: 3.75, unit: "hours", unitPrice: 100, total: 375 },
+            { id: "p1", type: "material", description: "30A Breaker (Home Depot)", quantity: 1, unit: "each", unitPrice: 29.25, total: 29.25 },
+            { id: "p2", type: "material", description: "10/3 NM Cable (50 ft)", quantity: 2, unit: "roll", unitPrice: 127.40, total: 254.80 },
+            { id: "t1", type: "equipment", description: "Voltage Tester (Shop Tool)", quantity: 1, unit: "day", unitPrice: 0, total: 0, equipmentBillingType: "company_expense" },
+        ],
+    };
+
+    const breakdown = buildCustomerQuoteBreakdown(sampleQuote, { isInternal: false });
+    assert.equal(breakdown.hidePartPrices, true);
+    assert.equal(breakdown.partsTotal, 284.05);
+    assert.equal(breakdown.partItems.length, 2);
+    assert.equal("unitPrice" in breakdown.partItems[0], false);
+
+    // 1. SMS text includes labor hrs/cost + parts list + single parts total, NO individual part costs
+    const sms = buildQuoteSmsBody({
+        orgName: "Techwire Solutions",
+        quoteNumber: "Q-2026-9002",
+        total: 722.43,
+        quoteUrl: "https://sb.dispatch-box.com/t/TOKEN9002",
+        quote: sampleQuote,
+    });
+    assert.match(sms, /Diagnostic \(0\.5 hrs @ \$100\.00\): \$50\.00/);
+    assert.match(sms, /Outlet & Circuit Installation \(3\.75 hrs @ \$100\.00\): \$375\.00/);
+    assert.match(sms, /Parts Needed \(Parts Total: \$284\.05\):/);
+    assert.match(sms, /30A Breaker/);
+    assert.match(sms, /10\/3 NM Cable \(50 ft\) \(2 roll\)/);
+    assert.doesNotMatch(sms, /\$29\.25|\$127\.40|\$254\.80|Home Depot|Voltage Tester/);
+
+    // 2. Link-only SMS stays brief
+    const shortSms = buildQuoteSmsBody({
+        orgName: "Techwire Solutions",
+        quoteNumber: "Q-2026-9002",
+        total: 722.43,
+        quoteUrl: "https://sb.dispatch-box.com/t/TOKEN9002",
+        quote: { ...sampleQuote, messageDetailMode: "email_only" },
+    });
+    assert.doesNotMatch(shortSms, /Parts Needed|Parts Total/);
+    assert.match(shortSms, /for \$722\.43 is ready for review!/);
+
+    // 3. Email HTML & text include labor hrs/cost + parts list + combined parts total, NO per-part prices
+    const email = buildQuoteEmailToCustomer({
+        customerName: "Rich",
+        quoteNumber: "Q-2026-9002",
+        total: 722.43,
+        scopeOfWork: "Dedicated 240V dryer circuit and 120V run.",
+        quoteLink: "https://sb.dispatch-box.com/t/TOKEN9002",
+        validUntil: "January 21, 2027",
+        companyName: "Techwire Solutions",
+        primaryColor: "#2563eb",
+        logoUrl: "",
+        breakdown,
+        rawLineItems: sampleQuote.lineItems,
+    });
+    assert.match(email.html, /Labor \(Hours &amp; Cost\)/);
+    assert.match(email.html, /0\.5 hrs × \$100\.00/);
+    assert.match(email.html, /Parts Total: \$284\.05/);
+    assert.match(email.html, /30A Breaker/);
+    assert.doesNotMatch(email.html, /\$29\.25|\$127\.40|\$254\.80|Home Depot/);
+    assert.match(email.text, /Parts Needed \(Parts Total: \$284\.05\):/);
+    assert.doesNotMatch(email.text, /\$29\.25|\$127\.40|\$254\.80|Home Depot/);
+
+    // 4. Voice callback speech speaks labor hours/cost + combined parts total, NO individual part prices
+    const speech = buildQuoteSpeech("labor_itemized_parts_total", "$722.43", [
+        { type: "labor", description: "Diagnostic", quantity: 0.5, unit: "hours", unitPrice: 100, total: 50 },
+        { type: "labor", description: "Installation", quantity: 3.75, unit: "hours", unitPrice: 100, total: 375 },
+        { type: "material", description: "30A Breaker", quantity: 1, unit: "each", unitPrice: 29.25, total: 29.25 },
+        { type: "material", description: "10/3 Cable", quantity: 2, unit: "roll", unitPrice: 127.40, total: 254.80 },
+    ]);
+    assert.match(speech, /Diagnostic \(0\.5 hours\) at \$50\.00/);
+    assert.match(speech, /combined parts total of \$284\.05/);
+    assert.doesNotMatch(speech, /\$29\.25|\$127\.40|\$254\.80/);
 });

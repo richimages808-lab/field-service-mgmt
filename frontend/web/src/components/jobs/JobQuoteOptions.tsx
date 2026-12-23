@@ -100,7 +100,7 @@ export const JobQuoteOptions: React.FC<JobQuoteOptionsProps> = ({ job, onJobUpda
   };
 
   const handleManualQuote = () => {
-    navigate(`/quotes/new/${job.id}`);
+    navigate(`/quotes/new/${job.id}?manual=true`);
   };
 
   const handlePerformInspection = async () => {

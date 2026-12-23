@@ -6,7 +6,16 @@ import { db, functions } from '../firebase';
 import { useAuth } from '../auth/AuthProvider';
 import { Job, Quote, QuoteLineItem, MaterialItem, DEFAULT_OVERRUN_PROTECTION, Customer, RateCardMatrix, AlternateVendor } from '../types';
 import { sanitizeForFirestore, resolveOrgHourlyRate, resolveOrgMaterialMarkup } from '../lib/aiQuoteGenerator';
-import { ALL_JURISDICTIONS, formatCustomerScopeOfWork } from '../lib/quoteTerms';
+import {
+    ALL_JURISDICTIONS,
+    formatCustomerScopeOfWork,
+    normalizeQuoteMessageDetailMode,
+    normalizeQuotePresentationMode,
+    QUOTE_MESSAGE_DETAIL_OPTIONS,
+    QUOTE_PRESENTATION_MODE_OPTIONS,
+    type QuoteMessageDetailModeValue,
+    type QuotePresentationModeValue,
+} from '../lib/quoteTerms';
 import { recalculateDepositForQuote, createJobFromQuote } from '../lib/quoteService';
 import { useOrgWorkflow } from '../lib/workflowSettings';
 import { BillingTypePicker } from '../components/quote/BillingTypePicker';
@@ -52,7 +61,6 @@ import { findBestMatchingMaterial, buildAllVendorPricing, selectVendorByOrgPrior
 import { isLocalVendor } from '../utils/vendorStock';
 import toast from 'react-hot-toast';
 import { dispatchQuoteDelivery } from '../lib/quoteService';
-import { generateAIScopeModification } from '../lib/aiScopeModifier';
 
 const LINE_ITEM_TYPES = [
     { value: 'labor', label: 'Labor', icon: Clock },
@@ -113,6 +121,7 @@ export const CreateQuote: React.FC = () => {
     const [searchParams] = useSearchParams();
     const quoteId = routeQuoteId || searchParams.get('quoteId');
     const targetJobId = jobId || searchParams.get('jobId') || undefined;
+    const isManualMode = searchParams.get('manual') === 'true' || searchParams.get('new') === 'true';
     const navigate = useNavigate();
     const { user, organization } = useAuth();
     const effectiveOrgSlug = routeOrgSlug || organization?.slug;
@@ -125,6 +134,7 @@ export const CreateQuote: React.FC = () => {
     const [orgTools, setOrgTools] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
 
     // Material Lookup Modal State
     const [isLookupModalOpen, setIsLookupModalOpen] = useState(false);
@@ -136,7 +146,12 @@ export const CreateQuote: React.FC = () => {
     const [scopeOfWork, setScopeOfWork] = useState('');
     const [lineItems, setLineItems] = useState<QuoteLineItem[]>([]);
     const [taxRate, setTaxRate] = useState(0);
-    const [presentationMode, setPresentationMode] = useState<'detailed' | 'category_rollup' | 'single_price'>('detailed');
+    const [presentationMode, setPresentationMode] = useState<QuotePresentationModeValue>(() =>
+        normalizeQuotePresentationMode((organization?.settings as any)?.defaultQuotePresentationMode)
+    );
+    const [messageDetailMode, setMessageDetailMode] = useState<QuoteMessageDetailModeValue>(() =>
+        normalizeQuoteMessageDetailMode((organization?.settings as any)?.defaultQuoteMessageDetailMode)
+    );
     const [displayTax, setDisplayTax] = useState(true);
     const [discountType, setDiscountType] = useState<'percentage' | 'fixed'>('fixed');
     const [discountValue, setDiscountValue] = useState(0);
@@ -221,6 +236,7 @@ export const CreateQuote: React.FC = () => {
     const [aiError, setAiError] = useState('');
     const [aiModificationNote, setAiModificationNote] = useState('');
     const [aiRevisionProposal, setAiRevisionProposal] = useState<any | null>(null);
+    const [aiRevisionApplied, setAiRevisionApplied] = useState(false);
     const [orgVendors, setOrgVendors] = useState<any[]>([]);
 
     // Equipment Quoting & Procurement Policy ('one_time_only' | 'all' | 'internal_only')
@@ -278,188 +294,245 @@ export const CreateQuote: React.FC = () => {
                 let currentJobId = targetJobId;
 
                 let loadedQuoteData: Quote | null = null;
+                const applyLoadedQuoteState = (quoteData: Quote) => {
+                    loadedQuoteData = quoteData;
+                    setExistingQuote(quoteData);
+                    if (quoteData.job_id) {
+                        currentJobId = quoteData.job_id;
+                    }
+                    if (quoteData.customer) {
+                        setStandaloneCustomerName(quoteData.customer.name || '');
+                        setStandaloneCustomerEmail(quoteData.customer.email || '');
+                        setStandaloneCustomerPhone(quoteData.customer.phone || '');
+                        setStandaloneCustomerAddress(quoteData.customer.address || '');
+                    }
+                    if (quoteData.customer_id) {
+                        setSelectedCustomerId(quoteData.customer_id);
+                    }
+                    setScopeOfWork(quoteData.scopeOfWork || '');
+                    if (quoteData.estimatedDuration) {
+                        setEstimatedDuration(quoteData.estimatedDuration);
+                    }
+                    if (quoteData.validUntil) {
+                        const validUntilDate = quoteData.validUntil.toDate ? quoteData.validUntil.toDate() : new Date(quoteData.validUntil);
+                        const today = new Date();
+                        const diffDays = Math.ceil((validUntilDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+                        setValidDays(diffDays > 0 ? diffDays : 30);
+                    }
+                    setLineItems(quoteData.lineItems || []);
+                    setTaxRate(quoteData.taxRate || 0);
+                    if (quoteData.billingType) {
+                        setBillingType(quoteData.billingType);
+                        setBillingTypeTouched(true);
+                    }
+                    if (quoteData.tmTerms) setTmTerms(quoteData.tmTerms);
+                    setPresentationMode(
+                        quoteData.presentationMode
+                            ? normalizeQuotePresentationMode(quoteData.presentationMode)
+                            : normalizeQuotePresentationMode((organization?.settings as any)?.defaultQuotePresentationMode)
+                    );
+                    setMessageDetailMode(
+                        quoteData.messageDetailMode
+                            ? normalizeQuoteMessageDetailMode(quoteData.messageDetailMode)
+                            : normalizeQuoteMessageDetailMode((organization?.settings as any)?.defaultQuoteMessageDetailMode)
+                    );
+                    setDisplayTax(quoteData.displayTax !== false); // Default to true
+                    setDiscountType(quoteData.discountType || 'fixed');
+                    setDiscountValue(quoteData.discountValue || quoteData.discount || 0);
+                    if (quoteData.agreement) {
+                        setRequiresDeposit(quoteData.agreement.requiresDeposit || false);
+                        if (quoteData.agreement.depositAmount) {
+                            setDepositAmount(quoteData.agreement.depositAmount);
+                            if (!quoteData.depositCondition) {
+                                setDepositCondition('custom');
+                            }
+                        }
+                        if (quoteData.agreement.signatureRequired !== undefined) {
+                            setSignatureRequired(quoteData.agreement.signatureRequired);
+                        }
+                        if (quoteData.agreement.termsRequired !== undefined) {
+                            setTermsRequired(quoteData.agreement.termsRequired);
+                        }
+                        if (quoteData.agreement.termsOverridden) {
+                            setTermsOverridden(true);
+                        }
+                    }
+                    if (quoteData.depositCondition) {
+                        const isDraftOrReview = quoteData.status === 'draft' || quoteData.status === 'tech_review';
+                        if (isDraftOrReview && quoteData.depositCondition !== 'custom' && quoteData.depositCondition !== 'none') {
+                            setDepositCondition('policy');
+                        } else {
+                            setDepositCondition(quoteData.depositCondition);
+                        }
+                    }
+                    if (quoteData.overrunProtection) {
+                        setOverrunSettings(quoteData.overrunProtection);
+                    }
+                    if (quoteData.agreement?.jurisdictionState) {
+                        setJurisdictionState(quoteData.agreement.jurisdictionState);
+                    }
+                    if (quoteData.status === 'tech_review' && quoteData.customerNotes && quoteData.customerNotes.length > 0) {
+                        const latestCustNote = [...quoteData.customerNotes].reverse().find(n => n.author === 'customer');
+                        if (latestCustNote?.text) {
+                            setAiModificationNote(latestCustNote.text);
+                        }
+                    }
+                    setAiRevisionApplied(false);
+                    if (quoteData.aiRevisionProposal) {
+                        setAiRevisionProposal(quoteData.aiRevisionProposal);
+                    } else {
+                        setAiRevisionProposal(null);
+                    }
+                    if (quoteData.deliveryMethods && quoteData.deliveryMethods.length > 0) {
+                        setDeliveryChannels({
+                            email: quoteData.deliveryMethods.includes('email'),
+                            sms: quoteData.deliveryMethods.includes('sms'),
+                            call: quoteData.deliveryMethods.includes('call')
+                        });
+                    }
+                };
+
                 if (quoteId) {
                     const quoteDoc = await getDoc(doc(db, 'quotes', quoteId));
                     if (quoteDoc.exists()) {
                         const quoteData = { id: quoteDoc.id, ...quoteDoc.data() } as Quote;
-                        loadedQuoteData = quoteData;
-                        setExistingQuote(quoteData);
-                        currentJobId = quoteData.job_id;
-                        if (quoteData.customer) {
-                            setStandaloneCustomerName(quoteData.customer.name || '');
-                            setStandaloneCustomerEmail(quoteData.customer.email || '');
-                            setStandaloneCustomerPhone(quoteData.customer.phone || '');
-                            setStandaloneCustomerAddress(quoteData.customer.address || '');
-                        }
-                        if (quoteData.customer_id) {
-                            setSelectedCustomerId(quoteData.customer_id);
-                        }
-                        setScopeOfWork(quoteData.scopeOfWork || '');
-                        if (quoteData.estimatedDuration) {
-                            setEstimatedDuration(quoteData.estimatedDuration);
-                        }
-                        if (quoteData.validUntil) {
-                            const validUntilDate = quoteData.validUntil.toDate ? quoteData.validUntil.toDate() : new Date(quoteData.validUntil);
-                            const today = new Date();
-                            const diffDays = Math.ceil((validUntilDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-                            setValidDays(diffDays > 0 ? diffDays : 30);
-                        }
-                        setLineItems(quoteData.lineItems || []);
-                        setTaxRate(quoteData.taxRate || 0);
-                        if (quoteData.billingType) {
-                            setBillingType(quoteData.billingType);
-                            setBillingTypeTouched(true);
-                        }
-                        if (quoteData.tmTerms) setTmTerms(quoteData.tmTerms);
-                        setPresentationMode(quoteData.presentationMode || 'detailed');
-                        setDisplayTax(quoteData.displayTax !== false); // Default to true
-                        setDiscountType(quoteData.discountType || 'fixed');
-                        setDiscountValue(quoteData.discountValue || quoteData.discount || 0);
-                        if (quoteData.agreement) {
-                            setRequiresDeposit(quoteData.agreement.requiresDeposit || false);
-                            if (quoteData.agreement.depositAmount) {
-                                setDepositAmount(quoteData.agreement.depositAmount);
-                                if (!quoteData.depositCondition) {
-                                    setDepositCondition('custom');
-                                }
-                            }
-                            if (quoteData.agreement.signatureRequired !== undefined) {
-                                setSignatureRequired(quoteData.agreement.signatureRequired);
-                            }
-                            if (quoteData.agreement.termsRequired !== undefined) {
-                                setTermsRequired(quoteData.agreement.termsRequired);
-                            }
-                            if (quoteData.agreement.termsOverridden) {
-                                setTermsOverridden(true);
-                            }
-                        }
-                        if (quoteData.depositCondition) {
-                            const isDraftOrReview = quoteData.status === 'draft' || quoteData.status === 'tech_review';
-                            if (isDraftOrReview && quoteData.depositCondition !== 'custom' && quoteData.depositCondition !== 'none') {
-                                setDepositCondition('policy');
-                            } else {
-                                setDepositCondition(quoteData.depositCondition);
-                            }
-                        }
-                        if (quoteData.overrunProtection) {
-                            setOverrunSettings(quoteData.overrunProtection);
-                        }
-                        if (quoteData.agreement?.jurisdictionState) {
-                            setJurisdictionState(quoteData.agreement.jurisdictionState);
-                        }
-                        if (quoteData.status === 'tech_review' && quoteData.customerNotes && quoteData.customerNotes.length > 0) {
-                            const latestCustNote = [...quoteData.customerNotes].reverse().find(n => n.author === 'customer');
-                            if (latestCustNote?.text) {
-                                setAiModificationNote(latestCustNote.text);
-                            }
-                        }
-                        if (quoteData.aiRevisionProposal) {
-                            setAiRevisionProposal(quoteData.aiRevisionProposal);
-                        }
-                        if (quoteData.deliveryMethods && quoteData.deliveryMethods.length > 0) {
-                            setDeliveryChannels({
-                                email: quoteData.deliveryMethods.includes('email'),
-                                sms: quoteData.deliveryMethods.includes('sms'),
-                                call: quoteData.deliveryMethods.includes('call')
-                            });
-                        }
+                        applyLoadedQuoteState(quoteData);
                     }
                 }
 
                 if (currentJobId) {
-                    // Load job
-                    const jobDoc = await getDoc(doc(db, 'jobs', currentJobId));
-                    if (jobDoc.exists()) {
-                        const jobData = { id: jobDoc.id, ...jobDoc.data() } as Job;
-                        setJob(jobData);
-                        if (!quoteId) {
-                            setScopeOfWork(jobData.request?.description || '');
-                            if (jobData.estimated_duration) {
-                                setEstimatedDuration(jobData.estimated_duration);
-                            }
-                            if ((jobData as any).aiRecommendation) {
-                                setAiRecommendation((jobData as any).aiRecommendation);
-                            }
-                            if ((jobData as any).costBreakdown) {
-                                const cb = (jobData as any).costBreakdown;
-                                const loadedItems: QuoteLineItem[] = [];
-                                if (cb.labor?.hours > 0) {
-                                    loadedItems.push({
-                                        id: `item-labor-${Date.now()}`,
-                                        type: 'labor',
-                                        description: `Labor: Service & Installation (${cb.labor.hours} hr${cb.labor.hours > 1 ? 's' : ''})`,
-                                        quantity: cb.labor.hours,
-                                        unit: 'hours',
-                                        unitPrice: cb.labor.rate || 85,
-                                        total: cb.labor.hours * (cb.labor.rate || 85),
-                                        taxable: true,
-                                        isOptional: false,
-                                    });
+                    try {
+                        // Load job
+                        const jobDoc = await getDoc(doc(db, 'jobs', currentJobId));
+                        if (jobDoc.exists()) {
+                            const jobData = { id: jobDoc.id, ...jobDoc.data() } as Job;
+                            setJob(jobData);
+
+                            // If opened with jobId but no explicit quoteId (unless explicitly manual/new),
+                            // automatically load any pre-generated or active quote for this job so staff
+                            // immediately see the AI draft instead of an empty screen.
+                            if (!loadedQuoteData && !isManualMode) {
+                                const linkedQuoteId = (jobData as any).latestQuoteId || (jobData as any).active_quote_id || (jobData as any).quoteId;
+                                if (linkedQuoteId && linkedQuoteId !== 'skipped') {
+                                    const linkedSnap = await getDoc(doc(db, 'quotes', linkedQuoteId)).catch(() => null);
+                                    if (linkedSnap && linkedSnap.exists()) {
+                                        applyLoadedQuoteState({ id: linkedSnap.id, ...linkedSnap.data() } as Quote);
+                                    }
                                 }
-                                if (Array.isArray(cb.parts)) {
-                                    cb.parts.forEach((p: any, idx: number) => {
+                                if (!loadedQuoteData) {
+                                    const jobQuotesSnap = await getDocs(query(
+                                        collection(db, 'quotes'),
+                                        where('org_id', '==', orgId),
+                                        where('job_id', '==', currentJobId)
+                                    )).catch(() => null);
+                                    if (jobQuotesSnap && !jobQuotesSnap.empty) {
+                                        const toMs = (raw: any) => raw?.toMillis?.() ?? (typeof raw?.seconds === 'number' ? raw.seconds * 1000 : new Date(raw || 0).getTime()) ?? 0;
+                                        const candidates = jobQuotesSnap.docs
+                                            .map(d => ({ id: d.id, ...d.data() } as Quote))
+                                            .filter(q => q.status !== 'declined' && (q.status as string) !== 'rejected')
+                                            .sort((a, b) => (toMs(b.updatedAt || b.createdAt) || 0) - (toMs(a.updatedAt || a.createdAt) || 0));
+                                        if (candidates.length > 0) {
+                                            applyLoadedQuoteState(candidates[0]);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!loadedQuoteData) {
+                                setScopeOfWork(jobData.request?.description || '');
+                                if (jobData.estimated_duration) {
+                                    setEstimatedDuration(jobData.estimated_duration);
+                                }
+                                if ((jobData as any).aiRecommendation) {
+                                    setAiRecommendation((jobData as any).aiRecommendation);
+                                }
+                                if ((jobData as any).costBreakdown) {
+                                    const cb = (jobData as any).costBreakdown;
+                                    const loadedItems: QuoteLineItem[] = [];
+                                    if (cb.labor?.hours > 0) {
                                         loadedItems.push({
-                                            id: `item-part-${Date.now()}-${idx}`,
-                                            type: 'material',
-                                            description: p.name,
-                                            quantity: p.quantity || 1,
-                                            unit: 'each',
-                                            unitPrice: p.customerPrice || 0,
-                                            baseCost: p.baseCost,
-                                            markupPercentage: p.markupPercent,
-                                            total: (p.quantity || 1) * (p.customerPrice || 0),
+                                            id: `item-labor-${Date.now()}`,
+                                            type: 'labor',
+                                            description: `Labor: Service & Installation (${cb.labor.hours} hr${cb.labor.hours > 1 ? 's' : ''})`,
+                                            quantity: cb.labor.hours,
+                                            unit: 'hours',
+                                            unitPrice: cb.labor.rate || 85,
+                                            total: cb.labor.hours * (cb.labor.rate || 85),
                                             taxable: true,
                                             isOptional: false,
-                                            priceSource: p.vendorName ? 'vendor' : 'ai_estimate',
-                                            vendorName: p.vendorName,
-                                            vendorProductUrl: p.vendorProductUrl,
-                                            alternateVendors: p.alternateVendors
                                         });
-                                    });
+                                    }
+                                    if (Array.isArray(cb.parts)) {
+                                        cb.parts.forEach((p: any, idx: number) => {
+                                            loadedItems.push({
+                                                id: `item-part-${Date.now()}-${idx}`,
+                                                type: 'material',
+                                                description: p.name,
+                                                quantity: p.quantity || 1,
+                                                unit: 'each',
+                                                unitPrice: p.customerPrice || 0,
+                                                baseCost: p.baseCost,
+                                                markupPercentage: p.markupPercent,
+                                                total: (p.quantity || 1) * (p.customerPrice || 0),
+                                                taxable: true,
+                                                isOptional: false,
+                                                priceSource: p.vendorName ? 'vendor' : 'ai_estimate',
+                                                vendorName: p.vendorName,
+                                                vendorProductUrl: p.vendorProductUrl,
+                                                alternateVendors: p.alternateVendors
+                                            });
+                                        });
+                                    }
+                                    if (loadedItems.length > 0) {
+                                        setLineItems(loadedItems);
+                                    }
                                 }
-                                if (loadedItems.length > 0) {
-                                    setLineItems(loadedItems);
+                            }
+                            if (jobData.customer_id) {
+                                const custDoc = await getDoc(doc(db, 'customers', jobData.customer_id));
+                                if (custDoc.exists()) {
+                                    const customer = { id: custDoc.id, ...custDoc.data() } as Customer;
+                                    setCustomerData(customer);
+
+                                    // Auto-resolve tax rate based on location/address for new quotes
+                                    if (!loadedQuoteData) {
+                                        const primaryAddr = customer.addresses?.find((a: any) => a.isDefault) || customer.addresses?.[0];
+                                        const customerAddressStr = primaryAddr ? `${primaryAddr.street || ''}, ${primaryAddr.city || ''}, ${primaryAddr.state || ''} ${primaryAddr.zip || ''}`.trim() : '';
+                                        const jobAddress = jobData.customer?.address || customerAddressStr || '';
+                                        if (jobAddress) {
+                                            try {
+                                                const { httpsCallable } = await import('firebase/functions');
+                                                const { functions } = await import('../firebase');
+                                                const lookupFn = httpsCallable(functions, 'lookupLocationTaxRate');
+                                                const res = await lookupFn({
+                                                    address: jobAddress,
+                                                    orgId: orgId
+                                                });
+                                                const resData = res.data as any;
+                                                if (resData && resData.taxRate !== undefined) {
+                                                    setTaxRate(resData.taxRate);
+                                                }
+                                            } catch (e) {
+                                                console.error('Error auto-resolving tax rate for quote location:', e);
+                                            }
+                                        }
+
+                                        // Auto-detect jurisdiction from customer address for T&C
+                                        if (!loadedQuoteData) {
+                                            const addrForJurisdiction = jobAddress || customerAddressStr || '';
+                                            const detectedState = extractJurisdictionFromAddress(addrForJurisdiction, primaryAddr);
+                                            if (detectedState) {
+                                                setJurisdictionState(detectedState);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        if (jobData.customer_id) {
-                            const custDoc = await getDoc(doc(db, 'customers', jobData.customer_id));
-                            if (custDoc.exists()) {
-                                const customer = { id: custDoc.id, ...custDoc.data() } as Customer;
-                                setCustomerData(customer);
-
-                                // Auto-resolve tax rate based on location/address for new quotes
-                                if (!quoteId) {
-                                    const primaryAddr = customer.addresses?.find((a: any) => a.isDefault) || customer.addresses?.[0];
-                                    const customerAddressStr = primaryAddr ? `${primaryAddr.street || ''}, ${primaryAddr.city || ''}, ${primaryAddr.state || ''} ${primaryAddr.zip || ''}`.trim() : '';
-                                    const jobAddress = jobData.customer?.address || customerAddressStr || '';
-                                    if (jobAddress) {
-                                        try {
-                                            const { httpsCallable } = await import('firebase/functions');
-                                            const { functions } = await import('../firebase');
-                                            const lookupFn = httpsCallable(functions, 'lookupLocationTaxRate');
-                                            const res = await lookupFn({
-                                                address: jobAddress,
-                                                orgId: orgId
-                                            });
-                                            const resData = res.data as any;
-                                            if (resData && resData.taxRate !== undefined) {
-                                                setTaxRate(resData.taxRate);
-                                            }
-                                        } catch (e) {
-                                            console.error('Error auto-resolving tax rate for quote location:', e);
-                                        }
-                                    }
-
-                                    // Auto-detect jurisdiction from customer address for T&C
-                                    if (!quoteId) {
-                                        const addrForJurisdiction = jobAddress || customerAddressStr || '';
-                                        const detectedState = extractJurisdictionFromAddress(addrForJurisdiction, primaryAddr);
-                                        if (detectedState) {
-                                            setJurisdictionState(detectedState);
-                                        }
-                                    }}
-                            }
+                    } catch (jobErr: any) {
+                        console.error('Error loading linked job:', jobErr);
+                        if (jobErr?.code === 'permission-denied') {
+                            setLoadError('You do not have permission to edit this job or quote. Please sign in with a technician or dispatcher account.');
                         }
                     }
                 }
@@ -550,16 +623,29 @@ export const CreateQuote: React.FC = () => {
                                 setCustomJurisdictions(customJ);
                             }
                             const orgRequiresTerms = orgData.settings?.termsConfig?.requireTermsAgreement !== false;
-                            if (!quoteId || !termsOverridden) {
-                                setTermsRequired(prev => (quoteId ? prev : orgRequiresTerms));
+                            if (!loadedQuoteData || !termsOverridden) {
+                                setTermsRequired(prev => (loadedQuoteData ? prev : orgRequiresTerms));
                             }
                             
-                            // Auto-apply upfront payment policy for new quotes
-                            if (!quoteId) {
+                            // Auto-apply upfront payment policy & quote display defaults for new quotes
+                            if (!loadedQuoteData) {
+                                if (orgData.settings?.defaultQuotePresentationMode) {
+                                    setPresentationMode(normalizeQuotePresentationMode(orgData.settings.defaultQuotePresentationMode));
+                                }
+                                if (orgData.settings?.defaultQuoteMessageDetailMode) {
+                                    setMessageDetailMode(normalizeQuoteMessageDetailMode(orgData.settings.defaultQuoteMessageDetailMode));
+                                }
                                 const hasRules = policy?.defaultRules?.length > 0 || (policy?.defaultRule && policy.defaultRule !== 'none');
                                 if (policy?.enabled && hasRules) {
                                     setDepositCondition('policy');
                                     setRequiresDeposit(true);
+                                }
+                            } else {
+                                if (!loadedQuoteData.presentationMode && orgData.settings?.defaultQuotePresentationMode) {
+                                    setPresentationMode(normalizeQuotePresentationMode(orgData.settings.defaultQuotePresentationMode));
+                                }
+                                if (!loadedQuoteData.messageDetailMode && orgData.settings?.defaultQuoteMessageDetailMode) {
+                                    setMessageDetailMode(normalizeQuoteMessageDetailMode(orgData.settings.defaultQuoteMessageDetailMode));
                                 }
                             }
                         }
@@ -931,82 +1017,21 @@ export const CreateQuote: React.FC = () => {
             }
         }
 
-        // Fast-path: When refining/adjusting an existing quote, use instant intelligent scope modifier
-        if (lineItems.length > 0 && modNote) {
-            setAiLoading(true);
-            setAiError('');
-            try {
-                const hourlyRate = resolveOrgHourlyRate(rateCard, organization, 100);
-                const markup = resolveOrgMaterialMarkup(rateCard, organization, 30);
-                const sourcingStrategy = (organization?.settings as any)?.sourcingStrategy || 'lowest_cost';
-                const defaultTargetVendor = organization?.settings?.defaultVendorId || (orgVendors[0]?.name) || 'Home Depot';
-
-                const adjustmentResult = await generateAIScopeModification({
-                    originalScope: scopeOfWork,
-                    currentLineItems: lineItems,
-                    changeDiscovery: modNote,
-                    tradeCategory: (job as any)?.trade || 'Plumbing',
-                    hourlyRate,
-                    sourcingStrategy,
-                    preferredVendorId: defaultTargetVendor,
-                    markup,
-                    orgVendors: orgVendors || [],
-                });
-
-                // Update line items with combined items (preserving all existing + adding/adjusting)
-                setLineItems(adjustmentResult.combinedLineItems);
-
-                // Update Scope of Work
-                if (adjustmentResult.newScopeDescription) {
-                    setScopeOfWork(adjustmentResult.newScopeDescription);
-                } else {
-                    setScopeOfWork(prev => `${prev}\n\n[Adjustment: ${modNote}]`.trim());
-                }
-
-                // Store new snapshot
-                const newTotal = adjustmentResult.combinedLineItems.reduce((sum, item) => sum + (item.total || 0), 0);
-                const newSnapshot = {
-                    id: `snap-${Date.now()}`,
-                    label: `Adjusted: "${modNote.length > 25 ? modNote.slice(0, 25) + '...' : modNote}"`,
-                    lineItems: adjustmentResult.combinedLineItems,
-                    total: newTotal,
-                    timestamp: Date.now(),
-                    recommendation: aiRecommendation,
-                    estimatedDuration,
-                    scope: adjustmentResult.newScopeDescription || scopeOfWork,
-                    modNote
-                };
-                setStoredAiQuote(newSnapshot);
-                try {
-                    sessionStorage.setItem(`stored_ai_quote_${quoteId || targetJobId || 'new'}`, JSON.stringify(newSnapshot));
-                } catch (e) {
-                    console.warn('Failed to cache AI quote snapshot in sessionStorage', e);
-                }
-
-                setAiModificationNote('');
-                const parts: string[] = [];
-                if (adjustmentResult.removedItemIds && adjustmentResult.removedItemIds.length > 0) {
-                    parts.push(`removed ${adjustmentResult.removedItemIds.length} item(s)`);
-                }
-                if (adjustmentResult.addedItems && adjustmentResult.addedItems.length > 0) {
-                    parts.push(`added ${adjustmentResult.addedItems.length} item(s)`);
-                }
-                const actionSummary = parts.length > 0 ? parts.join(', ') : 'refined';
-                const deltaFormatted = (adjustmentResult.deltaCost >= 0 ? '+' : '') + `$${adjustmentResult.deltaCost.toFixed(2)}`;
-                toast.success(`✨ Quote adjusted: ${actionSummary} (${deltaFormatted})`);
-                return;
-            } catch (err: any) {
-                console.error('Local scope modification error, falling back to cloud estimate:', err);
-            } finally {
-                setAiLoading(false);
-            }
-        }
+        const hourlyRateDefault = resolveOrgHourlyRate(rateCard, organization, 100);
+        const markupDefault = resolveOrgMaterialMarkup(rateCard, organization, 30);
+        const currentLaborHours = lineItems
+            .filter(item => item.type === 'labor')
+            .reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
 
         // Build existing quote payload so AI modifies the baseline quote rather than starting from scratch
         const previousEstimatePayload = lineItems.length > 0 ? {
             diagnosis: aiRecommendation?.diagnosis || storedAiQuote?.diagnosis,
             solution: aiRecommendation?.solution || storedAiQuote?.solution,
-            estimatedDuration: estimatedDuration || storedAiQuote?.estimatedDuration || 60,
+            hourlyRate: hourlyRateDefault,
+            materialMarkup: markupDefault,
+            estimatedDuration: currentLaborHours > 0
+                ? Math.round(currentLaborHours * 60)
+                : (estimatedDuration || storedAiQuote?.estimatedDuration || 60),
             partsNeeded: aiRecommendation?.partsNeeded || storedAiQuote?.partsNeeded || [],
             toolsNeeded: aiRecommendation?.toolsNeeded || storedAiQuote?.toolsNeeded || [],
             existingLineItems: lineItems.map(item => ({
@@ -1017,7 +1042,19 @@ export const CreateQuote: React.FC = () => {
                 unit: item.unit,
                 unitPrice: item.unitPrice,
                 baseCost: item.baseCost,
+                markupPercentage: item.markupPercentage,
                 vendorName: item.vendorName,
+                vendorProductUrl: item.vendorProductUrl,
+                stockQuantity: item.stockQuantity,
+                alternateVendors: item.alternateVendors,
+                materialId: item.materialId,
+                equipmentUsageType: item.equipmentUsageType,
+                equipmentBillingType: item.equipmentBillingType,
+                queuedForProcurement: item.queuedForProcurement,
+                priceSource: item.priceSource,
+                taxable: item.taxable,
+                isOptional: item.isOptional,
+                notes: item.notes,
                 total: item.total,
             })),
             modificationRequest: modNote || undefined,
@@ -1053,7 +1090,7 @@ export const CreateQuote: React.FC = () => {
             // CRITICAL GUARD: If the AI failed or returned an empty diagnosis while we already have line items,
             // DO NOT destroy the existing quote!
             const isFailedAnalysis = (rec.diagnosis && rec.diagnosis.includes('AI analysis could not be completed')) ||
-                                     (!rec.partsNeeded?.length && !rec.solution && lineItems.length > 0);
+                                     (!rec.partsNeeded?.length && !rec.revisedLineItems?.length && !rec.solution && lineItems.length > 0);
 
             if (isFailedAnalysis) {
                 toast.error('AI was unable to refine the quote with this request. Your existing quote has been kept intact.');
@@ -1062,9 +1099,130 @@ export const CreateQuote: React.FC = () => {
 
             setAiRecommendation(rec);
 
+            const formattedSolution = Array.isArray(rec.solution) ? rec.solution.join('\n') : rec.solution;
+
             // Update estimated duration
             if (rec.estimatedDuration) {
                 setEstimatedDuration(rec.estimatedDuration);
+            }
+
+            // If refining an existing quote and backend returned tech-aware revisedLineItems,
+            // preserve every technician-edited item/rate/vendor and enrich any newly added materials.
+            if (lineItems.length > 0 && Array.isArray(rec.revisedLineItems) && rec.revisedLineItems.length > 0) {
+                const markup = resolveOrgMaterialMarkup(rateCard, organization, 30);
+                const existingMap = new Map(lineItems.map(li => [li.id, li]));
+
+                const finalRevisedItems: QuoteLineItem[] = rec.revisedLineItems.map((revItem: any) => {
+                    const orig = existingMap.get(revItem.id);
+                    if (orig) {
+                        const qty = Number(revItem.quantity) || orig.quantity || 1;
+                        const unitPrice = typeof revItem.unitPrice === 'number' ? revItem.unitPrice : orig.unitPrice;
+                        const signedTotal = orig.type === 'discount'
+                            ? -Math.abs(Math.round(qty * unitPrice * 100) / 100)
+                            : Math.round(qty * unitPrice * 100) / 100;
+                        return {
+                            ...orig,
+                            description: revItem.description || orig.description,
+                            quantity: qty,
+                            unitPrice,
+                            total: signedTotal,
+                            ...(revItem.notes ? { notes: revItem.notes } : {}),
+                        };
+                    }
+
+                    // Enrich brand-new material line items with multi-vendor dropdown matrix if needed
+                    if (revItem.type === 'material' && (!Array.isArray(revItem.alternateVendors) || revItem.alternateVendors.length === 0)) {
+                        const matchedMat = findBestMatchingMaterial(revItem.description, materials);
+                        const baseCost = revItem.baseCost || matchedMat?.unitCost || (revItem.unitPrice ? Math.round((revItem.unitPrice / (1 + markup / 100)) * 100) / 100 : 12);
+                        const initialAlternates: AlternateVendor[] = Array.isArray(matchedMat?.vendors)
+                            ? matchedMat!.vendors.map((v: any) => ({
+                                vendorId: v.vendorId || v.vendorName,
+                                vendorName: v.vendorName,
+                                unitCost: v.unitCost,
+                                vendorProductUrl: v.vendorProductUrl,
+                                vendorProductTitle: v.vendorProductTitle,
+                                stockQuantity: v.stockQuantity,
+                                isLocalVendor: v.isLocalVendor,
+                            }))
+                            : [];
+                        const allVendorOptions = buildAllVendorPricing(revItem.description, baseCost, initialAlternates, orgVendors);
+                        const { selectedVendor, priorityReason } = selectVendorByOrgPriorities(allVendorOptions, organization?.settings);
+                        const winningVendor = selectedVendor || allVendorOptions[0];
+                        const finalBaseCost = winningVendor ? winningVendor.unitCost : baseCost;
+                        const qty = Number(revItem.quantity) || 1;
+                        const customerPrice = Math.round(finalBaseCost * (1 + markup / 100) * 100) / 100;
+                        const alternates = allVendorOptions.filter(v => v.vendorName !== winningVendor?.vendorName);
+
+                        return {
+                            ...revItem,
+                            baseCost: finalBaseCost,
+                            markupPercentage: markup,
+                            unitPrice: customerPrice,
+                            total: Math.round(qty * customerPrice * 100) / 100,
+                            priceSource: winningVendor ? 'vendor' : (revItem.priceSource || 'ai_estimate'),
+                            vendorName: winningVendor?.vendorName || revItem.vendorName,
+                            vendorProductUrl: winningVendor?.vendorProductUrl || revItem.vendorProductUrl,
+                            stockQuantity: winningVendor?.stockQuantity ?? revItem.stockQuantity,
+                            alternateVendors: alternates,
+                            notes: priorityReason ? `Selected by ${priorityReason}` : revItem.notes,
+                        };
+                    }
+
+                    return revItem as QuoteLineItem;
+                });
+
+                const updatedLaborMins = Math.round(
+                    finalRevisedItems
+                        .filter(i => i.type === 'labor')
+                        .reduce((sum, i) => sum + (Number(i.quantity) || 0), 0) * 60
+                );
+                if (updatedLaborMins > 0) {
+                    setEstimatedDuration(updatedLaborMins);
+                } else if (rec.estimatedDuration) {
+                    setEstimatedDuration(rec.estimatedDuration);
+                }
+
+                const nextScope = rec.updatedScopeOfWork
+                    ? rec.updatedScopeOfWork
+                    : (modNote && !scopeOfWork.includes(modNote)
+                        ? `${scopeOfWork}\n\n[Modification Request: ${modNote}]`.trim()
+                        : scopeOfWork);
+                setScopeOfWork(nextScope);
+                if (modNote) {
+                    setAiModificationNote('');
+                    setAiRevisionApplied(true);
+                    setAiRevisionProposal(null);
+                }
+                setLineItems(finalRevisedItems);
+
+                const newTotal = finalRevisedItems.reduce((sum, item) => sum + (item.total || 0), 0);
+                const newSnapshot = {
+                    id: `snap-${Date.now()}`,
+                    label: modNote ? `Modified: "${modNote.length > 25 ? modNote.slice(0, 25) + '...' : modNote}"` : 'AI Refined Quote',
+                    lineItems: finalRevisedItems,
+                    total: newTotal,
+                    timestamp: Date.now(),
+                    recommendation: rec,
+                    estimatedDuration: updatedLaborMins || rec.estimatedDuration || estimatedDuration,
+                    scope: nextScope,
+                    diagnosis: rec.diagnosis,
+                    solution: formattedSolution,
+                    partsNeeded: rec.partsNeeded,
+                    toolsNeeded: rec.toolsNeeded || rec.requiredTools || [],
+                    modNote: modNote || undefined,
+                };
+                setStoredAiQuote(newSnapshot);
+                try {
+                    sessionStorage.setItem(`stored_ai_quote_${quoteId || targetJobId || 'new'}`, JSON.stringify(newSnapshot));
+                } catch (e) {
+                    console.warn('Failed to cache AI quote snapshot in sessionStorage', e);
+                }
+
+                const summaryMsg = rec.modificationSummary
+                    ? `✨ ${rec.modificationSummary}`
+                    : (modNote ? `✨ AI Quote refined (${finalRevisedItems.length} items, $${newTotal.toFixed(2)})` : `✨ AI Quote updated (${finalRevisedItems.length} items)`);
+                toast.success(summaryMsg);
+                return;
             }
 
                 // If a modification note was processed, document it in Scope of Work
@@ -1076,11 +1234,13 @@ export const CreateQuote: React.FC = () => {
                         return prev;
                     });
                     setAiModificationNote('');
-                } else if (rec.diagnosis && rec.solution) {
+                    setAiRevisionApplied(true);
+                    setAiRevisionProposal(null);
+                } else if (rec.diagnosis && formattedSolution) {
                     // Append diagnosis & recommended solution to Scope of Work if not already present
                     setScopeOfWork(prev => {
                         if (!prev.includes('Recommended Solution:')) {
-                            return `${prev}\n\nDiagnosis: ${rec.diagnosis}\n\nRecommended Solution: ${rec.solution}`.trim();
+                            return `${prev}\n\nDiagnosis: ${rec.diagnosis}\n\nRecommended Solution: ${formattedSolution}`.trim();
                         }
                         return prev;
                     });
@@ -1334,14 +1494,57 @@ export const CreateQuote: React.FC = () => {
     const handleApplyAiRevisionProposal = () => {
         const proposal = aiRevisionProposal || existingQuote?.aiRevisionProposal;
         if (!proposal) return;
+
+        if (lineItems.length > 0) {
+            const currentTotal = lineItems.reduce((sum, item) => sum + (item.total || 0), 0);
+            const snapshot = {
+                id: `snap-${Date.now()}`,
+                label: 'Before AI Revision',
+                lineItems: [...lineItems],
+                total: currentTotal,
+                timestamp: Date.now(),
+                recommendation: aiRecommendation,
+                estimatedDuration,
+                scope: scopeOfWork,
+            };
+            setAiQuoteHistory(prev => [snapshot, ...prev.slice(0, 8)]);
+        }
+
         if (proposal.lineItems && proposal.lineItems.length > 0) {
             setLineItems(proposal.lineItems);
+            const laborMins = Math.round(
+                proposal.lineItems
+                    .filter((i: any) => i.type === 'labor')
+                    .reduce((sum: number, i: any) => sum + (Number(i.quantity) || 0), 0) * 60
+            );
+            if (laborMins > 0) {
+                setEstimatedDuration(laborMins);
+            } else if (proposal.estimatedDuration) {
+                setEstimatedDuration(proposal.estimatedDuration);
+            }
         }
         if (proposal.scopeOfWork) {
             setScopeOfWork(proposal.scopeOfWork);
         }
-        toast.success('✨ Applied AI Revision Proposal to quote!');
+
+        setAiRevisionApplied(true);
+        setAiRevisionProposal(null);
+        setAiModificationNote('');
+        setExistingQuote(prev => (prev ? { ...prev, aiRevisionProposal: undefined } : prev));
+        toast.success('✨ AI Revision Proposal applied — review updated items below and click Save or Send when ready.');
     };
+
+    // Automatically load AI quote the first time a job quote opens without line items
+    const autoGeneratedRef = useRef(false);
+    useEffect(() => {
+        if (loading || aiLoading || autoGeneratedRef.current) return;
+        if (isManualMode) return;
+        if (!targetJobId || !job) return;
+        if (existingQuote || lineItems.length > 0 || aiRecommendation) return;
+        if (scopeOfWork.trim().length < 3) return;
+        autoGeneratedRef.current = true;
+        handleGenerateAIQuote();
+    }, [loading, aiLoading, isManualMode, targetJobId, job, existingQuote, lineItems.length, aiRecommendation, scopeOfWork]);
 
     // Automatic refinement when navigated with ?autoRefine=true
     const autoRefinedRef = useRef(false);
@@ -1432,9 +1635,12 @@ export const CreateQuote: React.FC = () => {
                 quoteNumber: currentQuoteNumber,
                 version: (existingQuote?.version || 0) + 1,
                 scopeOfWork,
-                customerScopeSummary: (existingQuote && scopeOfWork === existingQuote.scopeOfWork && existingQuote.customerScopeSummary)
-                    ? existingQuote.customerScopeSummary
-                    : formatCustomerScopeOfWork(scopeOfWork),
+                customerScopeSummary: formatCustomerScopeOfWork({
+                    customerScopeSummary: (aiRecommendation as any)?.customerSummary
+                        || (scopeOfWork === existingQuote?.scopeOfWork ? existingQuote?.customerScopeSummary : undefined),
+                    scopeOfWork,
+                    customerDescription: job?.request?.description,
+                }),
                 lineItems,
                 subtotal,
                 taxRate,
@@ -1443,6 +1649,7 @@ export const CreateQuote: React.FC = () => {
                 discountType,
                 discountValue,
                 presentationMode,
+                messageDetailMode,
                 displayTax,
                 discountReason: discountAmount > 0 ? discountReason : '',
                 total,
@@ -1491,7 +1698,17 @@ export const CreateQuote: React.FC = () => {
                     });
                 }
 
-                if (sendToCustomer && existingQuote.status === 'tech_review') {
+                if (aiRevisionApplied) {
+                    updateData.aiRevisionProposal = deleteField();
+                }
+
+                const shouldArchiveRevision = sendToCustomer && existingQuote && (
+                    existingQuote.status === 'tech_review' ||
+                    ((existingQuote.status === 'sent' || existingQuote.status === 'viewed') &&
+                        (Math.abs(total - (existingQuote.total || 0)) > 0.01 || scopeOfWork !== (existingQuote.scopeOfWork || '')))
+                );
+
+                if (shouldArchiveRevision) {
                     const techLabel = user.displayName || user.email || 'Technician';
                     nextNotes.push({
                         text: `Quote revised and resent by ${techLabel} — awaiting customer response`,
@@ -1515,6 +1732,16 @@ export const CreateQuote: React.FC = () => {
             } else {
                 const docRef = await addDoc(collection(db, 'quotes'), sanitizeForFirestore(quoteData));
                 docId = docRef.id;
+                if (job?.id) {
+                    try {
+                        await updateDoc(doc(db, 'jobs', job.id), {
+                            latestQuoteId: docId,
+                            active_quote_id: docId
+                        });
+                    } catch (linkErr) {
+                        console.warn('Could not update job latestQuoteId (non-fatal):', linkErr);
+                    }
+                }
             }
 
             return docId;
@@ -1581,7 +1808,13 @@ export const CreateQuote: React.FC = () => {
         }
 
         // Save quote to Firestore as 'sent'
-        const wasTechReview = existingQuote?.status === 'tech_review';
+        const wasRevision = Boolean(
+            existingQuote && (
+                existingQuote.status === 'tech_review' ||
+                ((existingQuote.status === 'sent' || existingQuote.status === 'viewed') &&
+                    (Math.abs(total - (existingQuote.total || 0)) > 0.01 || scopeOfWork !== (existingQuote.scopeOfWork || '')))
+            )
+        );
         const docId = await saveQuoteToFirestore(true);
         if (!docId) return;
 
@@ -1590,6 +1823,11 @@ export const CreateQuote: React.FC = () => {
             setSaving(true);
             const currentQuoteNumber = existingQuote?.quoteNumber || generatedQuoteNumber;
             const orgId = (user as any)?.org_id || organization?.id || 'demo-org';
+            const customerFacingSummary = formatCustomerScopeOfWork({
+                customerScopeSummary: (aiRecommendation as any)?.customerSummary || existingQuote?.customerScopeSummary,
+                scopeOfWork,
+                customerDescription: job?.request?.description,
+            }, 'Service and repair as requested.');
             const result = await dispatchQuoteDelivery({
                 quoteId: docId,
                 quoteNumber: currentQuoteNumber,
@@ -1599,10 +1837,12 @@ export const CreateQuote: React.FC = () => {
                 customerPhone: effectiveCustomer.phone,
                 orgId,
                 jobId: job?.id,
-                scopeOfWork,
+                scopeOfWork: customerFacingSummary,
                 channels: deliveryChannels,
                 sentBy: user.displayName || user.email || 'Dispatcher',
-                isRevision: wasTechReview
+                isRevision: wasRevision,
+                presentationMode,
+                messageDetailMode,
             });
 
             const channelLabels = channelsToSend.map(c => c === 'sms' ? 'SMS Text' : c === 'call' ? 'AI Call' : 'Email').join(' & ');
@@ -1636,12 +1876,12 @@ export const CreateQuote: React.FC = () => {
         );
     }
 
-    if (!job && !isStandalone) {
+    if (loadError || (!job && !isStandalone && !existingQuote)) {
         return (
             <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-                <div className="text-center">
+                <div className="text-center max-w-md px-4">
                     <AlertTriangle className="w-12 h-12 text-amber-500 mx-auto mb-4" />
-                    <p className="text-gray-600">Job not found</p>
+                    <p className="text-gray-600">{loadError || 'Job not found'}</p>
                     <button
                         onClick={() => navigate(-1)}
                         className="mt-4 text-blue-600 hover:text-blue-700"
@@ -2190,7 +2430,7 @@ export const CreateQuote: React.FC = () => {
                     </div>
 
                     {/* AI Revision Proposal Pending Review Banner */}
-                    {((existingQuote?.status === 'tech_review' && (existingQuote?.aiRevisionProposal || aiRevisionProposal)) || aiRevisionProposal) && (
+                    {!aiRevisionApplied && ((existingQuote?.status === 'tech_review' && (existingQuote?.aiRevisionProposal || aiRevisionProposal)) || aiRevisionProposal) && (
                         <div className="mb-3 p-3.5 bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-indigo-500/10 border border-amber-300 rounded-xl shadow-2xs">
                             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                                 <div className="flex items-start gap-2.5">
@@ -2223,7 +2463,7 @@ export const CreateQuote: React.FC = () => {
                     )}
 
                     {/* Customer Requested Changes Note (shown just above AI Refine) */}
-                    {customerRequestedNote && !aiRevisionProposal && (
+                    {customerRequestedNote && !aiRevisionProposal && !aiRevisionApplied && (
                         <div className="mb-2.5 p-2.5 bg-amber-50 border border-amber-300/80 rounded-xl flex items-start gap-2.5 shadow-2xs">
                             <MessageSquare className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                             <div className="flex-1 text-xs">
@@ -2266,7 +2506,7 @@ export const CreateQuote: React.FC = () => {
                                     className="flex-1 px-3 py-2 bg-white border border-purple-300 focus:border-purple-600 rounded-lg text-xs text-gray-900 placeholder:text-gray-400 focus:ring-1 focus:ring-purple-300 shadow-2xs"
                                 />
                                 <div className="flex items-center gap-1.5 shrink-0">
-                                    {customerRequestedNote && (
+                                    {customerRequestedNote && !aiRevisionApplied && (
                                         <button
                                             type="button"
                                             onClick={() => handleApplyQuickAdjustment(customerRequestedNote)}
@@ -2760,20 +3000,40 @@ export const CreateQuote: React.FC = () => {
                     {/* Presentation & Discount Settings */}
                     {lineItems.length > 0 && (
                         <div className="mt-4 pt-3 border-t">
-                            <h3 className="text-sm font-semibold text-gray-900 mb-2.5">Quote Display Settings</h3>
+                            <h3 className="text-sm font-semibold text-gray-900 mb-2.5">Quote Display &amp; Communication Settings</h3>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                <div>
-                                    <label className="block text-xs font-semibold text-gray-700 mb-1">Presentation Mode</label>
-                                    <select
-                                        value={presentationMode}
-                                        onChange={(e) => setPresentationMode(e.target.value as any)}
-                                        className="w-full border border-gray-300 rounded-lg p-2 text-xs focus:ring-2 focus:ring-blue-500"
-                                    >
-                                        <option value="detailed">Detailed Line Items</option>
-                                        <option value="category_rollup">Roll-up by Category</option>
-                                        <option value="single_price">Single Price Summary</option>
-                                    </select>
-                                    <label className="flex items-center gap-2 mt-2 cursor-pointer select-none">
+                                <div className="space-y-2.5">
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">Presentation Mode (How Quote Shows to Customer)</label>
+                                        <select
+                                            value={presentationMode}
+                                            onChange={(e) => setPresentationMode(e.target.value as QuotePresentationModeValue)}
+                                            className="w-full border border-gray-300 rounded-lg p-2 text-xs focus:ring-2 focus:ring-blue-500"
+                                        >
+                                            {QUOTE_PRESENTATION_MODE_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                        <p className="text-[11px] text-gray-500 mt-1 leading-snug">
+                                            {QUOTE_PRESENTATION_MODE_OPTIONS.find(o => o.value === presentationMode)?.description}
+                                        </p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">Text &amp; Email Details</label>
+                                        <select
+                                            value={messageDetailMode}
+                                            onChange={(e) => setMessageDetailMode(e.target.value as QuoteMessageDetailModeValue)}
+                                            className="w-full border border-gray-300 rounded-lg p-2 text-xs focus:ring-2 focus:ring-blue-500"
+                                        >
+                                            {QUOTE_MESSAGE_DETAIL_OPTIONS.map(opt => (
+                                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
+                                        </select>
+                                        <p className="text-[11px] text-gray-500 mt-1 leading-snug">
+                                            {QUOTE_MESSAGE_DETAIL_OPTIONS.find(o => o.value === messageDetailMode)?.description}
+                                        </p>
+                                    </div>
+                                    <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
                                         <input
                                             type="checkbox"
                                             checked={displayTax}

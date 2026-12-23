@@ -1,11 +1,11 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { db, storage } from '../../firebase';
-import { collection, query, where, getDocs } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import toast from 'react-hot-toast';
 import { resolveCustomDomainTenant } from '../../lib/customDomainHelper';
+import { fetchPublicPortalOrg } from '../../lib/publicPortalLookup';
 import { Mail, Phone, Clock, CreditCard, ChevronRight, CheckCircle2, Star, ChevronDown, Globe, Facebook, Instagram, MapPin, Award, ArrowRight, Send, Shield, Zap, Calendar, AlertTriangle, DollarSign, Search, ClipboardList, Camera, X, Upload, ImageIcon } from 'lucide-react';
 
 /* ═══════════════════════════════════════════════════
@@ -307,25 +307,14 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
 
                 let loadedData: any = null;
 
-                if (effectiveSlug) {
-                    // Try unified slug first, then fall back to portalConfig.slug
-                    let querySnapshot = await getDocs(
-                        query(collection(db, 'organizations'), where('slug', '==', effectiveSlug))
-                    );
-
-                    if (querySnapshot.empty) {
-                        querySnapshot = await getDocs(
-                            query(
-                                collection(db, 'organizations'),
-                                where('portalConfig.isActive', '==', true),
-                                where('portalConfig.slug', '==', effectiveSlug)
-                            )
-                        );
-                    }
-
-                    if (!querySnapshot.empty) {
-                        const docSnap = querySnapshot.docs[0];
-                        loadedData = { id: docSnap.id, ...docSnap.data() };
+                if (effectiveSlug || overrideOrgId) {
+                    const lookupRes = await fetchPublicPortalOrg({
+                        slug: effectiveSlug,
+                        orgId: overrideOrgId,
+                        requireActivePortal: !customTenantFallback,
+                    });
+                    if (lookupRes.found && lookupRes.organization) {
+                        loadedData = lookupRes.organization;
                     }
                 }
 
@@ -406,14 +395,17 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
         setPhotoPreviews(prev => prev.filter((_, i) => i !== index));
     };
 
+    const effectiveOrgSlug = portalSlug || overrideSlug || orgData?.slug || orgData?.portalConfig?.slug || '';
+
     const uploadPortalPhotos = async (): Promise<string[]> => {
         if (selectedPhotos.length === 0) return [];
         setUploadingPhotos(true);
         const uploadId = Date.now().toString(36);
         const urls: string[] = [];
+        const uploadSlug = effectiveOrgSlug || orgData?.id || 'portal';
         for (let i = 0; i < selectedPhotos.length; i++) {
             const file = selectedPhotos[i];
-            const path = `portal_uploads/${portalSlug}/${uploadId}/${i}_${file.name}`;
+            const path = `portal_uploads/${uploadSlug}/${uploadId}/${i}_${file.name}`;
             const storageRef = ref(storage, path);
             await uploadBytes(storageRef, file);
             const url = await getDownloadURL(storageRef);
@@ -444,7 +436,7 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
             const fullAddress = getFullAddress();
 
             const result = await submitBooking({
-                slug: portalSlug,
+                slug: effectiveOrgSlug,
                 ...bookingForm,
                 address: fullAddress,
                 street: bookingForm.street.trim(),
@@ -489,7 +481,7 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
             try {
                 const result = await lookup({
                     phone: trimmed,
-                    slug: portalSlug,
+                    slug: effectiveOrgSlug,
                     candidatePhones: variations
                 });
                 const data = result.data as any;
@@ -505,7 +497,7 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
                 const fallbacks = variations.filter(v => v !== trimmed);
                 for (const candidate of fallbacks) {
                     try {
-                        const fallbackRes = await lookup({ phone: candidate, slug: portalSlug });
+                        const fallbackRes = await lookup({ phone: candidate, slug: effectiveOrgSlug });
                         const data = fallbackRes.data as any;
                         if (data?.appointments && data.appointments.length > 0) {
                             resultData = data;
@@ -553,7 +545,7 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
         try {
             const functions = getFunctions();
             const checkAvail = httpsCallable(functions, 'checkPortalAvailability');
-            const result = await checkAvail({ slug: portalSlug, date });
+            const result = await checkAvail({ slug: effectiveOrgSlug, date });
             const data = result.data as any;
             setAvailabilitySlots(data.slots || []);
             setAvailabilityMessage(data.message || '');
@@ -588,7 +580,7 @@ export const PublicPortalLayout: React.FC<{ overrideSlug?: string; overrideOrgId
             const fullAddress = getFullAddress();
 
             const result = await submitScheduled({
-                slug: portalSlug,
+                slug: effectiveOrgSlug,
                 ...bookingForm,
                 address: fullAddress,
                 street: bookingForm.street.trim(),

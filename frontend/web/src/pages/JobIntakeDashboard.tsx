@@ -47,9 +47,12 @@ export const JobIntakeDashboard: React.FC = () => {
     };
 
     const handleQuoteRequested = (job: Job) => {
-        // Navigate to quote creation page for this job
-        console.log('[JobIntakeDashboard] Navigating to quote creation for job:', job.id);
-        navigate(`/quotes/new/${job.id}`);
+        // Navigate to quote creation page for this job, preserving any existing auto-quote ID
+        const linkedQuoteId = (job as any).latestQuoteId || (job as any).active_quote_id || (job as any).quoteId;
+        console.log('[JobIntakeDashboard] Navigating to quote creation for job:', job.id, 'quote:', linkedQuoteId);
+        navigate(linkedQuoteId && linkedQuoteId !== 'skipped'
+            ? `/quotes/new/${job.id}?quoteId=${linkedQuoteId}`
+            : `/quotes/new/${job.id}`);
     };
 
     return (

@@ -6,6 +6,7 @@ import {
     Send, ChevronDown, ChevronUp, User, Wrench, Bot, Loader2, CreditCard,
     Mail, MessageSquare, Phone, Link, Package
 } from 'lucide-react';
+import { formatCustomerLineItemDescription, isInternalOnlyLineItem } from '../lib/quoteTerms';
 import { InlineAIQuotePanel } from './InlineAIQuotePanel';
 
 export interface TimelineEvent {
@@ -373,7 +374,8 @@ function formatTimeAgo(d: Date): string {
 
 export const TimelineRow: React.FC<{
     event: TimelineEvent;
-}> = ({ event }) => {
+    isInternal?: boolean;
+}> = ({ event, isInternal = true }) => {
     const [isOpen, setIsOpen] = useState(false);
 
     const getEventStyle = () => {
@@ -538,7 +540,9 @@ export const TimelineRow: React.FC<{
                                 AI Quote Breakdown
                             </h4>
                             <div className="divide-y divide-gray-100 border border-gray-100 rounded-md overflow-hidden bg-gray-50/20">
-                                {event.meta.lineItems.map((item: any) => (
+                                {event.meta.lineItems
+                                    .filter((item: any) => isInternal || !isInternalOnlyLineItem(item))
+                                    .map((item: any) => (
                                     <div key={item.id} className="p-2 flex items-center justify-between text-xs hover:bg-gray-50/30 transition-colors">
                                         <div className="flex items-center gap-2 min-w-0">
                                             <span className="p-1 rounded bg-white border border-gray-150 flex-shrink-0 flex items-center justify-center">
@@ -548,7 +552,7 @@ export const TimelineRow: React.FC<{
                                                 {item.type === 'travel' && <Clock className="w-3 h-3 text-amber-500" />}
                                             </span>
                                             <div className="min-w-0">
-                                                <p className="font-semibold text-gray-850 truncate">{item.description}</p>
+                                                <p className="font-semibold text-gray-850 truncate">{isInternal ? item.description : formatCustomerLineItemDescription(item.description)}</p>
                                                 <p className="text-gray-450 text-[10px] mt-0.5">
                                                     {item.quantity} {item.unit || 'qty'} × ${item.unitPrice.toFixed(2)}
                                                 </p>
@@ -753,7 +757,7 @@ export const QuoteJobTimeline: React.FC<QuoteJobTimelineProps> = ({
     return (
         <div className="space-y-1 mt-2">
             {filteredEvents.map((evt) => (
-                <TimelineRow key={evt.id} event={evt} />
+                <TimelineRow key={evt.id} event={evt} isInternal={isInternal} />
             ))}
 
             {isInternal && quote && (quote.status === 'tech_review' || quote.status === 'draft') && (

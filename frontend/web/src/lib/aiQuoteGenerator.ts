@@ -1001,6 +1001,8 @@ export async function generateAIDefaultQuote(
     version,
     scopeOfWork,
     customerScopeSummary,
+    presentationMode: orgData?.settings?.defaultQuotePresentationMode || 'detailed',
+    messageDetailMode: orgData?.settings?.defaultQuoteMessageDetailMode || 'link_only',
     workCategory: matchedWorkCat,
     workSubcategory: matchedSubCat,
     // Carry an unresolved out-of-scope flag from the job so the quote is held for review

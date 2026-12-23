@@ -15,8 +15,9 @@ import {
 import { httpsCallable } from 'firebase/functions';
 import { getAuth } from 'firebase/auth';
 import { db, functions } from '../firebase';
-import { Quote, Job, Invoice, QuoteLineItem } from '../types';
+import { Quote, Job, Invoice, QuoteLineItem, QuotePresentationMode, QuoteMessageDetailMode } from '../types';
 import { logOutboundEmail, logInternalNote } from './communicationsService';
+import { buildCustomerQuoteSubmissionEntries, formatCustomerScopeOfWork } from './quoteTerms';
 
 /**
  * Safely log an internal note — skips silently if the user is not authenticated.
@@ -371,6 +372,8 @@ export interface DispatchQuoteDeliveryParams {
     isRevision?: boolean;
     termsRequired?: boolean;
     termsOverridden?: boolean;
+    presentationMode?: QuotePresentationMode;
+    messageDetailMode?: QuoteMessageDetailMode;
 }
 
 export interface DispatchDeliveryResult {
@@ -400,7 +403,9 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
         sentBy = 'dispatcher',
         isRevision = false,
         termsRequired,
-        termsOverridden
+        termsOverridden,
+        presentationMode,
+        messageDetailMode
     } = params;
 
     const quoteRef = doc(db, 'quotes', quoteId);
@@ -417,7 +422,7 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
     const errors: Record<string, string> = {};
     const newLogEntries: NonNullable<Quote['deliveryLog']> = [];
 
-    // 1. Sync updated customer email/phone to quote doc if provided
+    // 1. Sync updated customer email/phone and chosen quote formatting to quote doc before dispatching
     const customerUpdates: Record<string, any> = {};
     if (customerEmail && customerEmail !== quote.customer?.email) {
         customerUpdates['customer.email'] = customerEmail.trim();
@@ -428,9 +433,18 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
     if (customerName && customerName !== quote.customer?.name) {
         customerUpdates['customer.name'] = customerName.trim();
     }
+    if (presentationMode && presentationMode !== quote.presentationMode) {
+        customerUpdates.presentationMode = presentationMode;
+    }
+    if (messageDetailMode && messageDetailMode !== quote.messageDetailMode) {
+        customerUpdates.messageDetailMode = messageDetailMode;
+    }
     if (Object.keys(customerUpdates).length > 0) {
         await updateDoc(quoteRef, customerUpdates);
     }
+
+    const effectivePresentationMode = presentationMode || quote.presentationMode;
+    const effectiveMessageDetailMode = messageDetailMode || quote.messageDetailMode;
 
     // 2. Dispatch Email
     if (channels.email) {
@@ -442,7 +456,9 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
                 const sendQuoteEmailFn = httpsCallable(functions, 'sendQuoteEmail');
                 const emailRes = await sendQuoteEmailFn({
                     quoteId,
-                    baseUrl: portalBase
+                    baseUrl: portalBase,
+                    ...(effectivePresentationMode ? { presentationMode: effectivePresentationMode } : {}),
+                    ...(effectiveMessageDetailMode ? { messageDetailMode: effectiveMessageDetailMode } : {}),
                 });
                 const emailData = emailRes.data as { success?: boolean; message?: string; quoteLink?: string; trackingCode?: string } | undefined;
                 if (emailData?.trackingCode) {
@@ -504,7 +520,9 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
                     total,
                     accessToken: resolvedToken,
                     isRevision,
-                    baseUrl: portalBase
+                    baseUrl: portalBase,
+                    ...(effectivePresentationMode ? { presentationMode: effectivePresentationMode } : {}),
+                    ...(effectiveMessageDetailMode ? { messageDetailMode: effectiveMessageDetailMode } : {}),
                 });
                 const smsData = smsRes.data as { sid?: string; body?: string; quoteUrl?: string; accessToken?: string } | undefined;
                 if (smsData?.accessToken) resolvedToken = smsData.accessToken;
@@ -546,7 +564,10 @@ export async function dispatchQuoteDelivery(params: DispatchQuoteDeliveryParams)
                     customerName: customerName || quote.customer?.name || 'Customer',
                     quoteId,
                     jobId: jobId || quote.job_id || '',
-                    jobDescription: scopeOfWork || quote.scopeOfWork || `Quote ${quoteNumber}`,
+                    jobDescription: formatCustomerScopeOfWork({
+                        scopeOfWork: scopeOfWork || quote.scopeOfWork,
+                        customerScopeSummary: quote.customerScopeSummary,
+                    }, `Quote ${quoteNumber}`),
                     type: 'quote_ready',
                     status: 'pending',
                     createdAt: serverTimestamp(),
@@ -807,15 +828,16 @@ export async function requestOverrunApproval(params: OverrunRequestParams): Prom
 export interface ProposeQuoteChangesParams {
     quoteId: string;
     customerNotes: string;
+    technicianNote?: string;
 }
 
 /**
- * Handle a customer proposing changes to a quote
+ * Handle a customer proposing changes to a quote (optionally with an accompanying technician note)
  * - Updates quote status to 'tech_review'
- * - Adds customer's note to quote
+ * - Adds customer's note(s) to quote
  */
 export async function proposeQuoteChanges(params: ProposeQuoteChangesParams): Promise<void> {
-    const { quoteId, customerNotes } = params;
+    const { quoteId, customerNotes, technicianNote } = params;
 
     // Get quote
     const quoteDoc = await getDoc(doc(db, 'quotes', quoteId));
@@ -825,27 +847,16 @@ export async function proposeQuoteChanges(params: ProposeQuoteChangesParams): Pr
 
     const quote = { id: quoteDoc.id, ...quoteDoc.data() } as Quote;
 
-    const newNote = {
-        text: customerNotes.trim(),
-        createdAt: new Date().toISOString(),
-        author: 'customer' as const,
-        type: 'message' as const,
-    };
-
-    const statusNote = {
-        text: 'Change requested by customer — awaiting technician review',
-        createdAt: new Date().toISOString(),
-        author: 'system' as const,
-        type: 'status_change' as const,
-        waitingFor: 'tech' as const,
-    };
-
-    const existingNotes = quote.customerNotes || [];
+    const submission = buildCustomerQuoteSubmissionEntries({
+        existingNotes: quote.customerNotes,
+        technicianNote,
+        proposedChange: customerNotes,
+    });
 
     // Update quote status and notes
     await updateDoc(doc(db, 'quotes', quoteId), {
-        status: 'tech_review',
-        customerNotes: [...existingNotes, newNote, statusNote],
+        status: submission.nextStatus || 'tech_review',
+        customerNotes: submission.nextNotes,
         updatedAt: serverTimestamp()
     });
 

@@ -195,6 +195,92 @@ export async function generateAIScopeModification(
     return defaultQty;
   }
 
+  // ──── 3b. Additive Scaling of Existing Quoted Work ("add 1 more outlet", "add another faucet", "double it") ────
+  const additiveScaleMatch = discoveryLower.match(/\badd\s+(\d+|one|another|a|two|three)\s+(?:more|additional|extra)\s+([a-z0-9\s-]{2,40}?)(?:\s+(?:to|in|on|for)\b|$)/i)
+    || discoveryLower.match(/\b(\d+|one|two|three)\s+(?:more|additional|extra)\s+([a-z0-9\s-]{2,40}?)(?:\s+(?:to|in|on|for)\b|$)/i);
+
+  if (additiveScaleMatch && isAdditive && currentLineItems.length > 0 && removedIds.length === 0) {
+    const rawCountWord = additiveScaleMatch[1].toLowerCase();
+    const extraCount = rawCountWord === 'one' || rawCountWord === 'a' || rawCountWord === 'another'
+      ? 1
+      : rawCountWord === 'two' ? 2 : rawCountWord === 'three' ? 3 : Math.max(1, parseInt(rawCountWord, 10) || 1);
+    const nounRaw = (additiveScaleMatch[2] || '').trim();
+    const nounTokens = nounRaw.split(/\s+/).filter(w => w.length > 2 && !['the', 'quote', 'room', 'separate', 'seperate', 'please'].includes(w));
+
+    const synonymMap: Record<string, string[]> = {
+      outlet: ['outlet', 'receptacle', 'plate', 'wall plate', 'gfci', 'duplex'],
+      receptacle: ['receptacle', 'outlet', 'plate', 'wall plate'],
+      switch: ['switch', 'dimmer', 'wall plate'],
+      faucet: ['faucet', 'supply line', 'drain'],
+      toilet: ['toilet', 'wax', 'bolt', 'supply line'],
+      fixture: ['fixture', 'light', 'sconce'],
+      camera: ['camera', 'mount', 'cable'],
+    };
+
+    const expandedKeywords = new Set<string>(nounTokens);
+    for (const tok of nounTokens) {
+      for (const [k, syns] of Object.entries(synonymMap)) {
+        if (tok.includes(k)) syns.forEach(s => expandedKeywords.add(s));
+      }
+    }
+
+    const matchingMaterials = currentLineItems.filter(it => {
+      if (it.type !== 'material' && it.type !== 'equipment') return false;
+      const d = it.description.toLowerCase();
+      // Exclude bulk tape/sealants from per-unit scaling
+      if (/\b(?:tape|putty|caulk|silicone|primer|cement|glue)\b/i.test(d)) return false;
+      return Array.from(expandedKeywords).some(kw => d.includes(kw));
+    });
+
+    if (matchingMaterials.length > 0) {
+      const baseUnits = Math.max(1, Math.min(...matchingMaterials.map(m => Number(m.quantity) || 1)));
+      const newUnits = baseUnits + extraCount;
+      const scaleRatio = newUnits / baseUnits;
+
+      const scaledItems: QuoteLineItem[] = currentLineItems.map(it => {
+        if (it.type === 'labor') {
+          const baseHrs = Number(it.quantity) || 1;
+          const nextHrs = Math.round(baseHrs * scaleRatio * 4) / 4;
+          return {
+            ...it,
+            quantity: nextHrs,
+            total: Math.round(nextHrs * (Number(it.unitPrice) || hourlyRate) * 100) / 100,
+          };
+        }
+        if (matchingMaterials.some(m => m.id === it.id)) {
+          const nextQty = Math.round((Number(it.quantity) || 1) * scaleRatio);
+          return {
+            ...it,
+            quantity: nextQty,
+            total: Math.round(nextQty * (Number(it.unitPrice) || 0) * 100) / 100,
+          };
+        }
+        return it;
+      });
+
+      const deltaCost = Math.round((scaledItems.reduce((s, it) => s + (it.total || 0), 0) - baseTotal) * 100) / 100;
+      const cleanOrig = (originalScope || '').trim().replace(/\.\s*$/, '');
+      const addedList = matchingMaterials.filter(m => m.type === 'material');
+
+      return {
+        newScopeDescription: cleanOrig
+          ? `${cleanOrig}. Expanded quantity to ${newUnits} unit${newUnits === 1 ? '' : 's'} per request: "${changeDiscovery}".`
+          : `Expanded quoted scope to ${newUnits} unit${newUnits === 1 ? '' : 's'} (${changeDiscovery}).`,
+        combinedLineItems: scaledItems,
+        addedItems: addedList,
+        removedItemIds: [],
+        reasoning: `Scaled existing technician labor hours and matching material quantities by ${scaleRatio}x (${baseUnits} → ${newUnits} units) while keeping existing fixture selections and rates intact.`,
+        deltaCost,
+        isAdditive: true,
+        recommendedApproval: {
+          requiredFrom: approvalPolicy?.requireApproval === 'never' ? 'none' : (deltaCost > (approvalPolicy?.costThreshold ?? 100) ? (approvalPolicy?.defaultApprover || 'both') : 'none'),
+          reason: `Scaled quote quantities proportionally by ${scaleRatio}x (+$${deltaCost.toFixed(2)}).`,
+          isOverThreshold: deltaCost > (approvalPolicy?.costThreshold ?? 100),
+        },
+      };
+    }
+  }
+
   // ──── 4. Trade Pattern Recognition & Blueprint Generation ────
   let blueprint: TradeBlueprint;
 

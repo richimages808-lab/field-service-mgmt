@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { collection, query, where, onSnapshot, doc, updateDoc, Timestamp } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -6,7 +6,7 @@ import { useAuth } from '../auth/AuthProvider';
 import { Job, UserProfile } from '../types';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
-import { format, addDays, startOfWeek, isSameDay, setHours, setMinutes, addMinutes, parse, addMonths, differenceInDays } from 'date-fns';
+import { format, addDays, startOfWeek, isSameDay, setHours, setMinutes, addMinutes, parse, addMonths } from 'date-fns';
 import { TechnicianMap } from '../components/dispatcher/TechnicianMap';
 import { optimizeSchedule, getSmartDuration } from '../lib/scheduler';
 import { autoAssignJobs } from '../lib/smartScheduler';
@@ -15,6 +15,13 @@ import { EditJobModal } from '../components/EditJobModal';
 import { QuickCreateJobModal } from '../components/QuickCreateJobModal';
 import { TechMonthView } from '../components/TechMonthView';
 import { useOrgWorkflow } from '../lib/workflowSettings';
+import {
+    getPreferredScheduleFocusDate,
+    getJobAvailabilityWindows,
+    isAvailabilityMatchForHour,
+    getMatchingAvailabilitySummaryForDate,
+    getPreferredDropDateTime,
+} from '../lib/jobStage';
 
 const HOUR_HEIGHT = 60; // pixels per hour
 const START_HOUR = 7; // 7am
@@ -28,13 +35,23 @@ interface JobCardProps {
 }
 
 const JobCard: React.FC<JobCardProps> = ({ job, onClick }) => {
-    const [{ isDragging }, drag] = useDrag({
+    const [{ isDragging }, drag] = useDrag(() => ({
         type: 'JOB',
-        item: { job },
+        item: () => {
+            if (typeof window !== 'undefined') {
+                setTimeout(() => window.dispatchEvent(new CustomEvent('jobDragStart', { detail: job })), 0);
+            }
+            return { job };
+        },
+        end: () => {
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('jobDragEnd'));
+            }
+        },
         collect: (monitor) => ({
             isDragging: monitor.isDragging(),
         }),
-    });
+    }), [job]);
 
     const priorityColors = {
         critical: 'border-l-4 border-red-600 bg-red-50',
@@ -64,7 +81,7 @@ const JobCard: React.FC<JobCardProps> = ({ job, onClick }) => {
                 zIndex: 10,
             }}
         >
-        <div className="p-2 text-xs h-full overflow-hidden">
+            <div className="p-2 text-xs h-full overflow-hidden">
                 <div className="font-semibold truncate">{job.customer.name}</div>
                 {job.assigned_tech_name && (
                     <div className="text-gray-600 truncate flex items-center gap-1 mt-1">
@@ -263,22 +280,22 @@ interface TimeSlotProps {
     onDrop: (job: Job, newTime: Date, techId: string | null) => void;
     onJobClick: (job: Job) => void;
     onEmptyClick?: (date: Date, hour: number, techId: string | null) => void;
+    focusedJob?: Job | null;
 }
 
-const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, techId, jobs, unassignedJobs, onDrop, onJobClick, onEmptyClick }) => {
+const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, techId, jobs, unassignedJobs, onDrop, onJobClick, onEmptyClick, focusedJob }) => {
     const slotTime = setMinutes(setHours(date, hour), 0);
 
-    const [{ isOver, canDrop, draggedItem }, drop] = useDrop({
+    const [{ isOver, draggedItem }, drop] = useDrop(() => ({
         accept: 'JOB',
         drop: (item: { job: Job }) => {
             onDrop(item.job, slotTime, techId);
         },
         collect: (monitor) => ({
             isOver: monitor.isOver(),
-            canDrop: monitor.canDrop(),
             draggedItem: monitor.getItem() as { job: Job } | null,
         }),
-    });
+    }), [date.getTime(), hour, techId, onDrop]);
 
     // Find jobs that start in this hour slot
     const slotJobs = jobs.filter(job => {
@@ -287,79 +304,22 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, techId, jobs, unassigne
         return isSameDay(jobTime, date) && jobTime.getHours() === hour && job.assigned_tech_id === techId;
     });
 
-    // Check if the specific dragged job requested this time window
+    const activeTargetJob = draggedItem?.job || focusedJob || null;
+
+    // Highlight if the dragged or focused job requested this time window
     const isDraggedJobPreferred = useMemo(() => {
-        if (!draggedItem?.job) return false;
-        const targetJob = draggedItem.job;
-        const windows = targetJob.request?.availabilityWindows || (targetJob as any).agreement?.availabilityWindows;
-        if (!windows || windows.length === 0) return false;
-
-        const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-        const currentDayName = dayNames[date.getDay()];
-
-        return windows.some((w: any) => {
-            const windowDay = (w.day || '').trim().toLowerCase();
-            let dayMatches = false;
-            if (windowDay === format(date, 'yyyy-MM-dd')) {
-                dayMatches = true;
-            } else if (windowDay === currentDayName || (windowDay.length >= 3 && currentDayName.startsWith(windowDay))) {
-                dayMatches = true;
-            } else if (!w.day) {
-                dayMatches = true;
-            }
-            if (!dayMatches) return false;
-
-            if (w.startTime && w.endTime) {
-                const [startH] = w.startTime.split(':').map(Number);
-                const [endH] = w.endTime.split(':').map(Number);
-                return hour >= startH && hour < endH;
-            }
-            if (w.preferredTime === 'morning') return hour >= 8 && hour < 12;
-            if (w.preferredTime === 'afternoon') return hour >= 12 && hour < 16;
-            if (w.preferredTime === 'evening') return hour >= 16 && hour < 20;
-            return false;
-        });
-    }, [draggedItem?.job, date, hour]);
+        if (!activeTargetJob) return false;
+        return getJobAvailabilityWindows(activeTargetJob).some(w =>
+            isAvailabilityMatchForHour(w, date, hour)
+        );
+    }, [activeTargetJob, date, hour]);
 
     // Check if any unassigned job has availability window matching this time slot
-    const hasCustomerAvailability = unassignedJobs.some(job => {
-        if (!job.request?.availabilityWindows || job.request.availabilityWindows.length === 0) {
-            return false;
-        }
-
-        const now = new Date();
-        const slotEnd = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour + 1, 0, 0, 0);
-        if (slotEnd <= now) {
-            return false;
-        }
-
-        return job.request.availabilityWindows.some(window => {
-            try {
-                const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-                const windowDay = (window.day || '').trim().toLowerCase();
-                const currentDayName = dayNames[date.getDay()];
-
-                let dayMatches = false;
-                if (windowDay === format(date, 'yyyy-MM-dd')) {
-                    dayMatches = true;
-                } else if (windowDay === currentDayName || (windowDay.length >= 3 && currentDayName.startsWith(windowDay))) {
-                    const daysDiff = differenceInDays(date, now);
-                    if (daysDiff >= 0 && daysDiff <= 14) {
-                        dayMatches = true;
-                    }
-                }
-                if (!dayMatches) return false;
-
-                const [startHour, startMin = 0] = window.startTime.split(':').map(Number);
-                const [endHour, endMin = 0] = window.endTime.split(':').map(Number);
-
-                return hour >= startHour && hour < endHour;
-            } catch (error) {
-                console.error('Error parsing availability window:', error);
-                return false;
-            }
-        });
-    });
+    const hasCustomerAvailability = unassignedJobs.some(job =>
+        getJobAvailabilityWindows(job).some(window =>
+            isAvailabilityMatchForHour(window, date, hour)
+        )
+    );
 
     const isEmpty = slotJobs.length === 0;
 
@@ -375,19 +335,18 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, techId, jobs, unassigne
         <div
             ref={drop}
             onClick={handleClick}
-            className={`border-b border-r border-gray-200 relative group transition-colors ${
-                isOver && isDraggedJobPreferred
+            className={`border-b border-r border-gray-200 relative group transition-colors ${isOver && isDraggedJobPreferred
                     ? 'bg-emerald-100 border-2 border-emerald-500'
                     : isOver
-                    ? 'bg-blue-100'
-                    : isDraggedJobPreferred
-                    ? 'bg-emerald-50/90 border-2 border-dashed border-emerald-400'
-                    : hasCustomerAvailability
-                    ? 'bg-green-50 hover:bg-green-100'
-                    : isEmpty && techId
-                    ? 'bg-white hover:bg-violet-50 cursor-pointer'
-                    : 'bg-white hover:bg-gray-50'
-            }`}
+                        ? 'bg-blue-100'
+                        : isDraggedJobPreferred
+                            ? 'bg-emerald-50/90 border-2 border-dashed border-emerald-400'
+                            : hasCustomerAvailability
+                                ? 'bg-green-50 hover:bg-green-100'
+                                : isEmpty && techId
+                                    ? 'bg-white hover:bg-violet-50 cursor-pointer'
+                                    : 'bg-white hover:bg-gray-50'
+                }`}
             style={{ height: `${HOUR_HEIGHT}px` }}
             title={isDraggedJobPreferred ? '⭐ Customer preferred time slot for this job' : hasCustomerAvailability ? 'Customer requested time window' : isEmpty && techId ? 'Click to create a job' : ''}
         >
@@ -428,8 +387,10 @@ const TimeSlot: React.FC<TimeSlotProps> = ({ date, hour, techId, jobs, unassigne
 export const CalendarBoard: React.FC = () => {
     const { user } = useAuth();
     const { workflow } = useOrgWorkflow();
-    const [searchParams] = useSearchParams();
+    const [searchParams, setSearchParams] = useSearchParams();
     const scheduleJobId = searchParams.get('scheduleJobId');
+    const autoOpenedScheduleRef = useRef<string | null>(null);
+    const [draggingJob, setDraggingJob] = useState<Job | null>(null);
     const [jobs, setJobs] = useState<Job[]>([]);
     const [technicians, setTechnicians] = useState<UserProfile[]>([]);
     const [viewDate, setViewDate] = useState<Date>(new Date());
@@ -475,6 +436,24 @@ export const CalendarBoard: React.FC = () => {
         return unsubscribe;
     }, [orgId]);
 
+    // Focus requested order from Quotes / Dashboard (?scheduleJobId=...)
+    useEffect(() => {
+        if (!scheduleJobId) return;
+        const targetJob = jobs.find(j => j.id === scheduleJobId);
+        if (!targetJob) return;
+
+        setShowUnassigned(true);
+        const focusDate = getPreferredScheduleFocusDate(targetJob);
+        if (focusDate) {
+            setViewDate(focusDate);
+            setSelectedDay(focusDate);
+        }
+        if (autoOpenedScheduleRef.current !== scheduleJobId) {
+            autoOpenedScheduleRef.current = scheduleJobId;
+            setEditingJob(targetJob);
+        }
+    }, [scheduleJobId, jobs]);
+
     // Fetch technicians
     useEffect(() => {
         const techsQuery = query(
@@ -513,6 +492,23 @@ export const CalendarBoard: React.FC = () => {
     const unassignedJobs = useMemo(() => {
         return jobs.filter(j => !j.assigned_tech_id && ['pending', 'unscheduled', 'quote_pending'].includes(j.status) && !j.archived);
     }, [jobs]);
+
+    // Track drag start/end for Day/Week/Month highlights across CalendarBoard
+    useEffect(() => {
+        const onStart = (e: Event) => setDraggingJob((e as CustomEvent).detail || null);
+        const onEnd = () => setDraggingJob(null);
+        window.addEventListener('jobDragStart', onStart);
+        window.addEventListener('jobDragEnd', onEnd);
+        return () => {
+            window.removeEventListener('jobDragStart', onStart);
+            window.removeEventListener('jobDragEnd', onEnd);
+        };
+    }, []);
+
+    const focusedOrDraggedJob = useMemo(
+        () => draggingJob || (scheduleJobId ? jobs.find(j => j.id === scheduleJobId) || null : null),
+        [draggingJob, scheduleJobId, jobs]
+    );
 
     // Focused tech data
     const focusedTech = focusedTechId ? technicians.find(t => t.id === focusedTechId) : null;
@@ -644,33 +640,30 @@ export const CalendarBoard: React.FC = () => {
                             <div className="flex bg-gray-100 p-1 rounded-lg">
                                 <button
                                     onClick={() => setTechViewMode('day')}
-                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
-                                        techViewMode === 'day'
+                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${techViewMode === 'day'
                                             ? 'bg-white text-violet-700 shadow-sm'
                                             : 'text-gray-600 hover:text-gray-900'
-                                    }`}
+                                        }`}
                                 >
                                     <Sun size={14} />
                                     Day
                                 </button>
                                 <button
                                     onClick={() => setTechViewMode('week')}
-                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
-                                        techViewMode === 'week'
+                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${techViewMode === 'week'
                                             ? 'bg-white text-violet-700 shadow-sm'
                                             : 'text-gray-600 hover:text-gray-900'
-                                    }`}
+                                        }`}
                                 >
                                     <CalendarDays size={14} />
                                     Week
                                 </button>
                                 <button
                                     onClick={() => setTechViewMode('month')}
-                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
-                                        techViewMode === 'month'
+                                    className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${techViewMode === 'month'
                                             ? 'bg-white text-violet-700 shadow-sm'
                                             : 'text-gray-600 hover:text-gray-900'
-                                    }`}
+                                        }`}
                                 >
                                     <LayoutGrid size={14} />
                                     Month
@@ -717,6 +710,8 @@ export const CalendarBoard: React.FC = () => {
                                 techName={focusedTech.name}
                                 jobs={jobs}
                                 viewDate={viewDate}
+                                focusedJob={focusedOrDraggedJob}
+                                unassignedJobs={unassignedJobs}
                                 onDateChange={setViewDate}
                                 onDayClick={(day) => {
                                     setViewDate(day);
@@ -724,6 +719,10 @@ export const CalendarBoard: React.FC = () => {
                                     setTechViewMode('day');
                                 }}
                                 onJobClick={setEditingJob}
+                                onDropJobOnDay={(droppedJob, day) => {
+                                    const targetTime = getPreferredDropDateTime(droppedJob, day, 9);
+                                    handleJobDrop(droppedJob, targetTime, focusedTechId);
+                                }}
                                 onSlotClick={(day, hour) => handleEmptySlotClick(day, hour, focusedTechId)}
                             />
                         </div>
@@ -805,9 +804,8 @@ export const CalendarBoard: React.FC = () => {
                                         return (
                                             <div
                                                 key={day.toISOString()}
-                                                className={`flex-1 min-w-[140px] border-r border-gray-300 p-2 text-center cursor-pointer hover:bg-violet-50 transition-colors ${
-                                                    isToday ? 'bg-violet-50' : 'bg-white'
-                                                }`}
+                                                className={`flex-1 min-w-[140px] border-r border-gray-300 p-2 text-center cursor-pointer hover:bg-violet-50 transition-colors ${isToday ? 'bg-violet-50' : 'bg-white'
+                                                    }`}
                                                 onClick={() => { setSelectedDay(day); setTechViewMode('day'); }}
                                                 title={`Click to view ${format(day, 'EEEE')} details`}
                                             >
@@ -818,9 +816,8 @@ export const CalendarBoard: React.FC = () => {
                                                     {format(day, 'd')}
                                                 </div>
                                                 {dayJobCount > 0 && (
-                                                    <span className={`inline-block px-1.5 py-0.5 rounded-full text-[10px] font-bold mt-0.5 ${
-                                                        isToday ? 'bg-violet-200 text-violet-700' : 'bg-gray-200 text-gray-600'
-                                                    }`}>
+                                                    <span className={`inline-block px-1.5 py-0.5 rounded-full text-[10px] font-bold mt-0.5 ${isToday ? 'bg-violet-200 text-violet-700' : 'bg-gray-200 text-gray-600'
+                                                        }`}>
                                                         {dayJobCount} job{dayJobCount !== 1 ? 's' : ''}
                                                     </span>
                                                 )}
@@ -846,6 +843,7 @@ export const CalendarBoard: React.FC = () => {
                                                     onDrop={handleJobDrop}
                                                     onJobClick={setEditingJob}
                                                     onEmptyClick={handleEmptySlotClick}
+                                                    focusedJob={focusedOrDraggedJob}
                                                 />
                                             </div>
                                         ))}
@@ -859,6 +857,7 @@ export const CalendarBoard: React.FC = () => {
                     {editingJob && (
                         <EditJobModal
                             job={editingJob}
+                            focusSchedule={editingJob.id === scheduleJobId}
                             onClose={() => setEditingJob(null)}
                         />
                     )}
@@ -940,6 +939,42 @@ export const CalendarBoard: React.FC = () => {
                     </div>
                 </div>
 
+                {/* Focused Order Banner */}
+                {scheduleJobId && (() => {
+                    const focusedJob = jobs.find(j => j.id === scheduleJobId);
+                    if (!focusedJob) return null;
+                    return (
+                        <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 text-emerald-950 font-semibold">
+                                <Calendar size={15} className="text-emerald-600" />
+                                <span>
+                                    Scheduling Order: <strong>{focusedJob.customer?.name || 'Customer'}</strong>
+                                </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setEditingJob(focusedJob)}
+                                    className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md font-bold cursor-pointer"
+                                >
+                                    Schedule / Edit Time
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const next = new URLSearchParams(searchParams);
+                                        next.delete('scheduleJobId');
+                                        setSearchParams(next, { replace: true });
+                                    }}
+                                    className="px-2.5 py-1 bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-900 rounded-md font-semibold cursor-pointer"
+                                >
+                                    Clear Focus
+                                </button>
+                            </div>
+                        </div>
+                    );
+                })()}
+
                 {/* Main Content: Calendar + Map */}
                 <div className="flex-1 flex overflow-hidden">
                     {/* Calendar View */}
@@ -974,20 +1009,35 @@ export const CalendarBoard: React.FC = () => {
                         {/* Day Selector Tabs */}
                         <div className="bg-white border-b border-gray-200 px-4 py-2 flex items-center gap-3 overflow-x-auto">
                             <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider whitespace-nowrap">Active Day:</span>
-                            <div className="flex bg-gray-100 p-1 rounded-lg">
+                            <div className="flex bg-gray-100 p-1 rounded-lg gap-1">
                                 {weekDays.map(day => {
                                     const isSelected = isSameDay(day, selectedDay);
+                                    const daySummary = focusedOrDraggedJob
+                                        ? getMatchingAvailabilitySummaryForDate(focusedOrDraggedJob, day, { start: START_HOUR, end: END_HOUR })
+                                        : null;
+                                    const isAvail = Boolean(daySummary?.matched);
                                     return (
                                         <button
                                             key={day.toISOString()}
                                             onClick={() => setSelectedDay(day)}
-                                            className={`px-4 py-1.5 rounded-md text-xs font-bold transition-all whitespace-nowrap ${
-                                                isSelected
-                                                    ? 'bg-white text-violet-700 shadow-sm'
-                                                    : 'text-gray-600 hover:text-gray-900'
+                                            className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                                                isAvail && isSelected
+                                                    ? 'bg-emerald-600 text-white shadow-sm'
+                                                    : isAvail
+                                                        ? 'bg-emerald-100 text-emerald-900 border border-emerald-400 hover:bg-emerald-200'
+                                                        : isSelected
+                                                            ? 'bg-white text-violet-700 shadow-sm'
+                                                            : 'text-gray-600 hover:text-gray-900'
                                             }`}
                                         >
-                                            {format(day, 'EEEE')} ({format(day, 'MMM d')})
+                                            <span>{format(day, 'EEEE')} ({format(day, 'MMM d')})</span>
+                                            {isAvail && daySummary?.rangeLabel && (
+                                                <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                                                    isSelected ? 'bg-white/20 text-white' : 'bg-emerald-600 text-white'
+                                                }`}>
+                                                    ✓ {daySummary.rangeLabel}
+                                                </span>
+                                            )}
                                         </button>
                                     );
                                 })}
@@ -1048,6 +1098,7 @@ export const CalendarBoard: React.FC = () => {
                                                     unassignedJobs={unassignedJobs}
                                                     onDrop={handleJobDrop}
                                                     onJobClick={setEditingJob}
+                                                    focusedJob={focusedOrDraggedJob}
                                                 />
                                             </div>
                                         )}
@@ -1064,6 +1115,7 @@ export const CalendarBoard: React.FC = () => {
                                                     onDrop={handleJobDrop}
                                                     onJobClick={setEditingJob}
                                                     onEmptyClick={handleEmptySlotClick}
+                                                    focusedJob={focusedOrDraggedJob}
                                                 />
                                             </div>
                                         ))}
@@ -1106,6 +1158,7 @@ export const CalendarBoard: React.FC = () => {
                 {editingJob && (
                     <EditJobModal
                         job={editingJob}
+                        focusSchedule={editingJob.id === scheduleJobId}
                         onClose={() => setEditingJob(null)}
                     />
                 )}
